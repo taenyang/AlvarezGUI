@@ -17,7 +17,6 @@ from alvarezgui.minicpm_training import (
     load_dataset, load_perception_head, main,
     train, train_perception,
 )
-from alvarezgui.policy_output import make_plan, policy_instruction
 
 
 class MiniCPMTrainingTest(unittest.TestCase):
@@ -60,38 +59,21 @@ class MiniCPMTrainingTest(unittest.TestCase):
             with self.assertRaises(DatasetValidationError):
                 load_dataset(self._dataset(directory, [unsafe]))
 
-    def _plan_row(self, image: Path) -> dict:
-        row = self._row(image)
-        row.update(output_format="sokoban-plan-v1", instruction="Solve Sokoban.")
-        row["conversations"][-2]["content"] = policy_instruction(row["instruction"], row["output_format"])
-        board = ["########", "#      #", "# @$ . #", "#      #", "#      #", "########"]
-        row["conversations"][-1]["content"] = json.dumps(make_plan(board, "right"))
-        return row
-
     def test_protocol_validation_accepts_legacy_and_rejects_mismatched_data(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             image = Path(directory, "screen.png")
             image.write_bytes(b"png")
-            legacy, plan = self._row(image), self._plan_row(image)
-            rows = load_dataset(self._dataset(directory, [legacy, plan]))
+            legacy = self._row(image)
+            rows = load_dataset(self._dataset(directory, [legacy]))
             self.assertNotIn("output_format", rows[0])
-            self.assertEqual(rows[1]["output_format"], "sokoban-plan-v1")
-            for mutation in ("format", "instruction", "prompt", "completion", "missing_instruction", "legacy_prompt"):
-                row = self._plan_row(image)
+            for mutation in ("format", "removed_format", "instruction"):
+                row = self._row(image)
                 if mutation == "format":
                     row["output_format"] = "unknown"
-                elif mutation == "instruction":
-                    row["instruction"] = "Different instruction"
-                elif mutation == "prompt":
-                    row["conversations"][-2]["content"] = policy_instruction(row["instruction"])
-                elif mutation == "completion":
-                    row["conversations"][-1]["content"] = '{"type":"back"}'
-                elif mutation == "missing_instruction":
-                    del row["instruction"]
+                elif mutation == "removed_format":
+                    row["output_format"] = "sokoban-plan-v1"
                 else:
-                    row["output_format"] = "action-v1"
-                    del row["instruction"]
-                    row["conversations"][-1]["content"] = '{"type":"back"}'
+                    row["instruction"] = "Different instruction"
                 with self.subTest(mutation=mutation), self.assertRaises(DatasetValidationError):
                     load_dataset(self._dataset(directory, [row]))
             for completion in ('prefix {"type":"back"}', '{"type":"back","type":"wait"}', '{"type":"back"} trailing'):
@@ -111,10 +93,9 @@ class MiniCPMTrainingTest(unittest.TestCase):
     def test_unsupported_training_and_protocol_mismatch_fail_before_imports(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch("alvarezgui.minicpm_training._imports") as imports:
             cases = [
-                ("gigpo", {"output_format": "sokoban-plan-v1"}),
                 ("sft", {"finetuning_method": "other"}),
                 ("sft", {"output_format": "other"}),
-                ("sft", {"output_format": "sokoban-plan-v1"}),
+                ("sft", {"output_format": "sokoban-plan-v1"}),  # removed protocol
                 ("sft", {"seed": -1}),
                 *[("sft", {"batch_size": size}) for size in (0, -1, True, 1.5, "2")],
                 ("sft", {"cache_preprocessed": "false"}),
@@ -135,12 +116,6 @@ class MiniCPMTrainingTest(unittest.TestCase):
             for algorithm, kwargs in cases:
                 with self.subTest(algorithm=algorithm, kwargs=kwargs), self.assertRaises(ValueError):
                     train(algorithm, "unused-model", [self._row(Path("unused"))], directory, **kwargs)
-            plan = self._plan_row(Path("unused"))
-            with self.assertRaises(DatasetValidationError):
-                train("sft", "unused-model", [plan], directory)
-            plan["conversations"][-2]["content"] += " Extra incompatible instruction."
-            with self.assertRaises(DatasetValidationError):
-                train("sft", "unused-model", [plan], directory, output_format="sokoban-plan-v1")
             Path(directory, "adapter_config.json").write_text(json.dumps({
                 "peft_type": "LORA", "base_model_name_or_path": "original-base",
             }))
@@ -149,7 +124,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 train("sft", directory, [self._row(Path("unused"))], directory)
             imports.assert_not_called()
 
-    def test_masking_preserves_plan_tokens_and_masks_prompt_and_padding(self) -> None:
+    def test_masking_preserves_completion_tokens_and_masks_prompt_and_padding(self) -> None:
         try:
             import torch
         except ImportError:
@@ -161,7 +136,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 return self["input_ids"]
 
         processor = SimpleNamespace(tokenizer=SimpleNamespace(pad_token_id=0))
-        for output_format in ("action-v1", "sokoban-plan-v1"):
+        for output_format in ("action-v1",):
             batch = Batch(input_ids=torch.tensor([[1, 2, 3, 4, 5, 0]]), tgt_sizes=torch.tensor([1]))
             prompt = Batch(input_ids=torch.tensor([[1, 2, 3]]))
             with self.subTest(output_format=output_format), patch(
@@ -570,12 +545,12 @@ class MiniCPMTrainingTest(unittest.TestCase):
                     (base_path, Path(directory, "repeated"), True),
                     (base_path, Path(directory, "no-checkpointing"), False))
             for source, output, checkpointing in runs:
-                rows = [self._plan_row(Path("unused")) for _ in range(3)]
+                rows = [self._row(Path("unused")) for _ in range(3)]
                 with patch("alvarezgui.minicpm_training._imports", return_value=imports), patch(
                     "alvarezgui.minicpm_training._masked_batch", return_value=({"features": features}, labels)
                 ), patch("alvarezgui.minicpm_training._lora_model", side_effect=lora_model):
                     metrics = train("sft", source, rows, output, learning_rate=.01, gradient_accumulation=2,
-                                    finetuning_method="lora", output_format="sokoban-plan-v1",
+                                    finetuning_method="lora", output_format="action-v1",
                                     gradient_checkpointing=checkpointing)
                 model = saved_models[-1]
                 self.assertEqual(model.is_gradient_checkpointing, checkpointing)
@@ -598,7 +573,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 self.assertEqual(_adapter_base_model(output), base_path)
                 processor.save_pretrained.assert_called_with(output)
                 self.assertEqual(json.loads(Path(output, "policy_config.json").read_text()), {
-                    "output_format": "sokoban-plan-v1", "max_tokens": 512,
+                    "output_format": "action-v1", "max_tokens": 128,
                     "finetuning_method": "lora", "train_merger_mlp": False, "visual_views": "full", "seed": 20261117,
                 })
                 restored = real_lora_model(copy.deepcopy(pristine), torch, str(output))
@@ -1542,6 +1517,15 @@ class MiniCPMTrainingTest(unittest.TestCase):
             run([row(1.0, 1.0, 0.0)])
         with self.assertRaises(ValueError):
             run([row(1.0, 1.0)], clip_epsilon_high=1.5)
+        # SGD at lr 1 moves w by -grad: the one-row grad is 0.5 unclipped, 0.1 with max_grad_norm 0.1.
+        # train/grad_norm reports the norm before clipping either way.
+        free, callbacks = run([row(1.0, 1.0)])
+        capped, capped_callbacks = run([row(1.0, 1.0)], max_grad_norm=0.1)
+        self.assertAlmostEqual(free, 0.5, places=6)
+        self.assertAlmostEqual(capped, 0.1, places=6)
+        self.assertAlmostEqual(capped_callbacks[0]["train/grad_norm"], callbacks[0]["train/grad_norm"], places=6)
+        with self.assertRaises(ValueError):
+            run([row(1.0, 1.0)], max_grad_norm=0)
 
     def test_policy_microbatches_and_cache_match_batch_one(self) -> None:
         """batch_size x gradient_accumulation windows give batch one's gradients, updates and per-row metrics."""

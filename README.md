@@ -98,8 +98,8 @@ sequenceDiagram
 |---|---|
 | 任务与调度 | 幂等创建、查询、取消任务；PostgreSQL 持久化 task/episode/step/lease；Redis consumer group 按 backend 分流；lease 超期回收；每个节点的并发上限在控制台调，约 10 秒生效 |
 | Android runtime | **Firecracker**（默认）：microVM、模板快照克隆、pause/resume、snapshot/restore。**Docker**：Redroid 容器，pause/resume，无 snapshot。episode 记录实际使用的 backend，不静默切换 |
-| 任务 | Settings（检查前台包）、商城（检查 `Order complete`）、推箱子（检查 `Sokoban complete`）；推箱子题目集 `sokoban-train`（48 关）、`sokoban-validation`、`sokoban-test`（各 8 关） |
-| 模型服务 | MiniCPM-V-4.7-1B、Qwen3-VL-8B-Instruct；要求输出单个 JSON 动作，格式错误返回 422；load/unload；LoRA 合并成完整权重；上报每次生成的采样熵 |
+| 任务 | Settings（检查前台包）、商城（检查 `Order complete`）、推箱子（检查 `Sokoban complete`）；推箱子题目集 `sokoban-train`（训练，48 关）、`sokoban-eval`（评测，验证 + 测试共 16 关）；AndroidWorld `android_world-train` / `android_world-eval`（各 84 题，seed 0 / 1000000）。训练只能选训练集，评测（含训练后自动评测）只能选评测集，题数不设上限 |
+| 模型服务 | MiniCPM-V-4.7-1B、Qwen3-VL-8B-Instruct；要求输出单个 JSON 动作，格式错误返回 422；load/unload；LoRA 合并成完整权重；上报每次生成的采样熵。可在 4090 常驻服务上加载，也可单独「上线到 H800」（每个版本一个常驻 Pod，该版本的评测和 rollout 直接复用它），两者互不影响 |
 | SFT | 全参数或 LoRA（rank 16、alpha 32）、视觉 merger、双视图（完整截图 + 棋盘裁剪）、micro-batch、预处理缓存、每 epoch 打乱；H800 上按 epoch 断点续训 |
 | 在线强化学习 | GRPO、DAPO、Dr. GRPO、GiGPO 共用同一套在线 rollout：每轮用上一轮策略在真实沙箱里采样，按算法计算每一步的 advantage 和 loss 权重，PPO-clip 更新；4090 或 H800 训练；H800 上每个 run 常驻一个训练 worker 和一个 sglang rollout 服务，每轮热更新权重，pod 挂了由 livenessProbe 原地重启或 launcher 重建；运行错误用同一 seed 重试最多 3 次；支持 LoRA、micro-batch 和预处理缓存。见[策略优化算法](#策略优化算法) |
 | 评测 | 选模型（可多选）、runtime、推理资源（4090 常驻，或 H800 每个模型一个按需 Pod，哪个模型先就绪就先跑；MiniCPM-V 和 Qwen3-VL 都走 sglang）、单题或题目集，逐题记录成功、步数和输出格式 |
@@ -159,7 +159,7 @@ flowchart LR
 
 ### 1. 准备模型与数据
 
-- **资源**页：查看各节点心跳、并发上限、运行中的 sandbox；模型分"模型""LoRA""Checkpoint"三栏。LoRA 可以一键合并成完整权重（`POST /api/v1/model-versions/{v}/merge`）。
+- **资源**页：查看各节点心跳、并发上限、运行中的 sandbox；模型分"模型""LoRA""Checkpoint"三栏。LoRA 可以一键合并成完整权重（`POST /api/v1/model-versions/{v}/merge`）。每行的"H800"列单独提供"上线到 H800"：给这个版本起一个常驻 Pod（占卡，直到手动下线），此后它的评测和 rollout 直接复用这个服务，不再为每次评测单独部署；与 4090 常驻服务上的"上线 / 下线"互不影响。
 - **数据管理**页：查看离线轨迹数据集和题目集。SFT 数据来自 BFS 求解器给出的最短路径，并在真实 Android 上逐步核对过棋盘和 reward。
 
 ### 2. 新建训练
@@ -182,7 +182,7 @@ flowchart LR
 | 设置 | 默认 | 依据 |
 |---|---|---|
 | 算法 / 资源 | Dr. GRPO / H800 | 多步任务里不按轨迹长度归一；H800 每个实验常驻 2 张卡，rollout 用 sglang |
-| 题目 | `sokoban-train` 训练，`sokoban-validation` 自动评测 | 评测题训练时没见过 |
+| 题目 | `sokoban-train` 训练，`sokoban-eval` 自动评测 | 评测题训练时没见过 |
 | 轮数 × 每轮题数 × group | 20 × 8 × 8 | 每轮 64 条 rollout，48 题每题约练 3.3 次（12 × 4 时每题只练 1 次，`eval_d203e261…` 里两个 RL 模型都没超过 SFT）；group 8 比 4 更容易在组内出现成功和失败 |
 | 步数 / 采样 temperature | 20 / 1.0 | 训练题最优解 4–10 步；组内要有 reward 差异 |
 | 微调 / 学习率 | 全参数 / 1e-6 | 1e-7 时 BF16 几乎舍掉全部更新，1e-5 曾破坏输出格式 |
@@ -190,7 +190,7 @@ flowchart LR
 | 预处理缓存 / 梯度检查点 | 开 / 关 | 预处理时间减半；关检查点训练快约 21%，显存 30 GB |
 | 自动评测 | 每题 1 次，temperature 0 | 贪心解码重复结果基本相同 |
 
-评测表单默认在 H800 上用 `sokoban-validation`、每题 1 次、20 步、temperature 0。每个输入框下的说明写了它的作用和取值依据。
+评测表单默认在 H800 上用 `sokoban-eval`、每题 1 次、20 步、temperature 0。每个输入框下的说明写了它的作用和取值依据。
 
 训练配置是白名单字段，路径和命令只在服务端解析，客户端不能传任意命令。
 
@@ -200,7 +200,7 @@ flowchart LR
 
 ### 4. 评测
 
-在**评测**页展开"新建评测"，选模型（checkpoint 默认折叠，最多 6 个）、runtime、推理资源和题目（单个任务或题目集，最多 48 题）。一次评测最多 2304 个 trial（模型数 × 题数 × 每题次数）。建议主评测用 `temperature=0`，结果可复现，不同模型之间可以直接比较。
+在**评测**页展开"新建评测"，选模型（checkpoint 默认折叠，最多 6 个）、runtime、推理资源和题目（单个任务或题目集，最多 48 题）。一次评测最多 2304 个 trial（模型数 × 题数 × 每题次数）。建议主评测用 `temperature=0`，结果可复现，不同模型之间可以直接比较。选 H800 时每个模型一个按需 Pod；已经"上线到 H800"的版本不再起 Pod，直接用它的常驻服务。
 
 ### 5. API 示例
 

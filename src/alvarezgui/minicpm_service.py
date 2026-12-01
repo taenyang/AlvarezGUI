@@ -21,10 +21,11 @@ from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlparse
 from urllib.request import Request, urlopen
 
-from alvarezgui.action import MODEL_SCREEN_HEIGHT, MODEL_SCREEN_WIDTH, validate_action
+from alvarezgui.action import COORDINATE_SPACE
 from alvarezgui.model_families import model_family
 from alvarezgui.sokoban import ACTIONS
-from alvarezgui.policy_output import OUTPUT_FORMATS, parse_policy_output, policy_instruction
+from alvarezgui.policy_output import (MAX_TOKENS, OUTPUT_FORMATS, history_steps, parse_policy_output,
+                                      policy_instruction, recent)
 from alvarezgui.model import (
     InferenceRequest,
     InferenceResponse,
@@ -54,10 +55,24 @@ def _read_image(uri: str, timeout: float) -> Any:
         raise ValueError("image_uri must use file, http, https, or data scheme")
     from PIL import Image
 
-    image = Image.open(BytesIO(payload)).convert("RGB")
-    if image.size != (MODEL_SCREEN_WIDTH, MODEL_SCREEN_HEIGHT):
-        image = image.resize((MODEL_SCREEN_WIDTH, MODEL_SCREEN_HEIGHT))
-    return image
+    # The screenshot goes to the model at its own resolution; coordinates are normalized.
+    return Image.open(BytesIO(payload)).convert("RGB")
+
+
+# The screenshot travels inline as a base64 PNG: AndroidWorld's 1080x2400 home screen (wallpaper) is
+# 1.35 MB, 1.8 MB encoded. The old 1 MiB cap answered before reading the body, so the client saw a broken
+# pipe and the platform reported the model service as unavailable, at step 0 of every AndroidWorld task.
+MAX_INFER_BODY = 32 * 1024 * 1024
+
+
+def check_coordinate_space(policy: dict[str, Any], path: Any) -> None:
+    """A fine-tuned checkpoint learned one coordinate convention; serving another would misplace
+    every tap. Base models (no policy_config.json) only learn ours from the prompt."""
+    if policy and policy.get("coordinate_space") != COORDINATE_SPACE:
+        raise ValueError(
+            f"checkpoint {path} was trained on {policy.get('coordinate_space', 'pixel-720x1280')} "
+            f"coordinates; this service emits {COORDINATE_SPACE}. Retrain it on current data."
+        )
 
 
 def service_instruction(instruction: str) -> str:
@@ -70,7 +85,7 @@ def token_entropies(torch: Any, logits: Any) -> Any:
     return torch.special.entr(torch.softmax(logits.float(), dim=-1)).sum(dim=-1)
 
 
-def _parse_action(raw_output: str) -> dict[str, Any]:
+def _parse_action(raw_output: str, output_format: str = "action-v1") -> dict[str, Any]:
     decoder = json.JSONDecoder()
     candidates = [raw_output.strip()]
     candidates.extend(
@@ -89,7 +104,9 @@ def _parse_action(raw_output: str) -> dict[str, Any]:
                     key in value and type(value[key]) is not int
                     for key in ("x", "y", "x1", "y1", "x2", "y2", "duration_ms")):
                 continue
-            return validate_action(value)
+            # One parser for both formats: it enforces the thought a thought checkpoint must emit and
+            # rejects one from an action-v1 checkpoint, so neither can silently serve the other's shape.
+            return parse_policy_output(json.dumps(value), output_format)
         except (json.JSONDecodeError, TypeError, ValueError):
             continue
     raise InvalidActionOutputError(
@@ -133,7 +150,7 @@ def load_pretrained(model_path: str) -> tuple[Any, Any, Any]:
         if not isinstance(base_path, str) or not Path(base_path).is_dir():
             raise ValueError("perception checkpoint requires its existing local base model")
     elif adapter.is_file():
-        from peft import PeftConfig, PeftModel
+        from peft import PeftConfig
 
         base_path = PeftConfig.from_pretrained(model_path).base_model_name_or_path
         if not base_path or not Path(base_path).is_dir():
@@ -220,9 +237,15 @@ class MiniCPMService:
         max_loaded: int = 2,
         loader: Loader = load_pretrained,
         checkpoint_root: Path | None = None,
+        output_format: str | None = None,
     ) -> None:
         if max_loaded < 1:
             raise ValueError("max_loaded must be at least 1")
+        if output_format is not None and output_format not in OUTPUT_FORMATS:
+            raise ValueError(f"unsupported output format: {output_format!r}")
+        # Only meaningful for base models, which learn the format from the prompt; a checkpoint keeps
+        # the format it was trained on (enforced in _model).
+        self.forced_output_format = output_format
         self.resolver = resolver
         self.max_loaded = max_loaded
         self.loader = loader
@@ -257,9 +280,13 @@ class MiniCPMService:
         checkpoint = Path(path)
         policy_path = checkpoint / "policy_config.json"
         policy = json.loads(policy_path.read_text()) if policy_path.is_file() else {}
-        output_format = policy.get("output_format", "action-v1")
+        output_format = policy.get("output_format", self.forced_output_format or "action-v1")
         if output_format not in OUTPUT_FORMATS:
             raise ValueError("unsupported checkpoint output format")
+        if self.forced_output_format and output_format != self.forced_output_format:
+            raise ValueError(f"checkpoint {path} was trained on {output_format}; "
+                             f"cannot serve {self.forced_output_format}")
+        check_coordinate_space(policy, path)
         perception_config_path = checkpoint / "perception_config.json"
         perception_config = (
             json.loads(perception_config_path.read_text(encoding="utf-8"))
@@ -270,12 +297,10 @@ class MiniCPMService:
             inference_mode = "perception_direction"
         if inference_mode not in (None, "perception_direction"):
             raise ValueError("unsupported checkpoint inference mode")
-        if inference_mode == "perception_direction" and output_format != "action-v1":
-            raise ValueError("perception direction checkpoints must use action-v1")
         visual_views = policy.get("visual_views", "full")
         if visual_views not in ("full", "full+board-crop"):
             raise ValueError("unsupported checkpoint visual views")
-        max_tokens = policy.get("max_tokens", 512 if output_format == "sokoban-plan-v1" else 128)
+        max_tokens = policy.get("max_tokens", MAX_TOKENS[output_format])
         if type(max_tokens) is not int or not 1 <= max_tokens <= 4096:
             raise ValueError("invalid checkpoint token budget")
         while len(self.models) >= self.max_loaded:
@@ -297,6 +322,7 @@ class MiniCPMService:
             "max_tokens": max_tokens,
             "inference_mode": inference_mode,
             "visual_views": visual_views,
+            "history_steps": history_steps(policy),
         }
         return model, processor
 
@@ -330,7 +356,8 @@ class MiniCPMService:
             self._clear(version)
             return True
 
-    def delete(self, version: str) -> bool:
+    def delete(self, version: str, checkpoint_path: str | None = None) -> bool:
+        # checkpoint_path is for services without a resolver (sglang adapter); this one asks the registry.
         with self.generation_lock:
             if self.checkpoint_root is None:
                 raise ValueError("checkpoint cleanup root is not configured")
@@ -404,15 +431,16 @@ class MiniCPMService:
 
                     images.append(_board_crop_image(image))
                 content = [{"type": "image", "image": value} for value in images]
-                content.append({"type": "text", "text": policy_instruction(request.instruction, output_format)})
+                history = recent(request.history, policy["history_steps"])
+                content.append({"type": "text",
+                                "text": policy_instruction(request.instruction, output_format, history, request.hint)})
                 messages = [{"role": "user", "content": content}]
                 if request.max_tokens is None:
                     request = request.model_copy(update={"max_tokens": policy["max_tokens"]})
                 raw_output, entropy = self._generate(model, processor, messages, request)
         self.requests += 1
         try:
-            action = (_parse_action(raw_output) if output_format == "action-v1"
-                      else parse_policy_output(raw_output, output_format))
+            action = _parse_action(raw_output, output_format)
         except (InvalidActionOutputError, ValueError, TypeError) as exc:
             self.rejected += 1
             raise InvalidActionOutputError(
@@ -597,7 +625,7 @@ class _Handler(BaseHTTPRequestHandler):
                 elif self.path.endswith("/delete"):
                     if not isinstance(version, str) or not version:
                         raise ValueError("model_version is required")
-                    deleted = self.server.service.delete(version)
+                    deleted = self.server.service.delete(version, body.get("checkpoint_path"))
                     self._reply(200, {
                         "deleted": version,
                         "checkpoint_deleted": deleted,
@@ -618,7 +646,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length > 1_048_576:
+            if length <= 0 or length > MAX_INFER_BODY:
                 raise ValueError("invalid request body")
             request = InferenceRequest.model_validate(json.loads(self.rfile.read(length)))
             response = self.server.service.infer(request)

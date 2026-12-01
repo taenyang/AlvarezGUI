@@ -16,7 +16,9 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 import uuid
 
-from alvarezgui.policy_output import OUTPUT_FORMATS, make_plan, parse_policy_output, policy_instruction
+from alvarezgui.policy_output import OUTPUT_FORMATS, parse_policy_output, policy_instruction
+
+SOKOBAN_OUTPUT_FORMATS = ("action-v1",)
 from alvarezgui.minicpm_training import load_dataset
 from alvarezgui.node_agent.android_tasks import SOKOBAN_INSTRUCTION, sokoban_action_allowed
 from alvarezgui.sokoban import ACTIONS, LEVEL_COUNTS, load_levels, parse_board, render_board, solve, transition
@@ -355,8 +357,6 @@ def _validate_teacher_row(row: dict, split: str, *, provenance: bool = False) ->
     direction = next((key for key, value in ACTIONS.items() if action == value), None)
     if direction not in directions or row.get("direction", direction) != direction:
         raise ValueError(f"{row['id']}: incorrect teacher action or direction")
-    if output_format == "sokoban-plan-v1" and json.loads(completion) != make_plan(board, direction):
-        raise ValueError(f"{row['id']}: incorrect teacher plan")
     if "optimal_directions" in row and row["optimal_directions"] != directions:
         raise ValueError(f"{row['id']}: incorrect teacher optimal directions")
     if provenance:
@@ -438,7 +438,7 @@ def _load_collection(source: Path) -> tuple[dict[str, list[dict]], dict[str, str
 
 
 def _paired_row(row: dict, output_format: str) -> dict:
-    label = ACTIONS[row["direction"]] if output_format == "action-v1" else make_plan(row["board"], row["direction"])
+    label = ACTIONS[row["direction"]]
     return {
         **row, "instruction": SOKOBAN_INSTRUCTION, "output_format": output_format,
         "teacher_source": "solver-verified",
@@ -472,7 +472,9 @@ def export_paired(source: Path, output: Path) -> dict:
     datasets["train-small"] = selected
     reports = {}
     contents = {}
-    for output_format in OUTPUT_FORMATS:
+    # Solver-verified Sokoban rows carry no teacher reasoning, so they only export action-v1;
+    # thought-action-v1 datasets come from trajectories that recorded a thought per step.
+    for output_format in SOKOBAN_OUTPUT_FORMATS:
         report = {"status": "complete", "version": "sokoban-sft-v2", "output_format": output_format,
                   "teacher_source": "solver-verified", "source_dir": str(source),
                   "source_files": source_files, "splits": {}}
@@ -576,14 +578,12 @@ def evaluate_states(dataset: Path, model_url: str, models: list[str], temperatur
     with output.open("x", encoding="utf-8") as stream:
         for model in models:
             for temperature in temperatures:
-                counts = Counter(total=len(rows), valid=0, allowed=0, correct=0, board_exact=0,
-                                 next_state_correct=0, effect_correct=0)
+                counts = Counter(total=len(rows), valid=0, allowed=0, correct=0)
                 latencies, lengths, byte_lengths = [], [], []
                 formats = set()
                 for index, row in enumerate(rows):
                     record = {"id": row["id"], "model": model, "temperature": temperature,
-                              "valid": False, "allowed": False, "correct": False,
-                              "board_exact": False, "next_state_correct": False, "effect_correct": False}
+                              "valid": False, "allowed": False, "correct": False}
                     directions, image_uri = prepared[index]
                     started = time.monotonic()
                     try:
@@ -626,33 +626,14 @@ def evaluate_states(dataset: Path, model_url: str, models: list[str], temperatur
                         allowed = valid and sokoban_action_allowed(action)
                         correct = allowed and direction in directions
                         record.update(valid=valid, allowed=allowed, correct=correct)
-                    if record.get("output_format") == "sokoban-plan-v1" and record.get("raw_output") is not None:
-                        try:
-                            plan = json.loads(record["raw_output"])
-                        except ValueError:
-                            plan = None
-                        if isinstance(plan, dict):
-                            record["board_exact"] = plan.get("board") == row["board"]
-                            decision = plan.get("decision")
-                            direction = decision.get("direction") if isinstance(decision, dict) else None
-                            if direction in tuple(ACTIONS):
-                                walls, player, box, _ = parse_board(row["board"])
-                                next_player, next_box = transition(walls, player, box, direction)
-                                expected_state = {"player": list(next_player), "box": list(next_box)}
-                                effect = "push" if next_box != box else "move" if next_player != player else "blocked"
-                                record.update(next_state_correct=plan.get("expected_next_state") == expected_state,
-                                              effect_correct=decision.get("effect") == effect)
                     latencies.append(record["latency_ms"])
                     counts.update({key: int(record[key]) for key in
-                                   ("valid", "allowed", "correct", "board_exact", "next_state_correct", "effect_correct")})
+                                   ("valid", "allowed", "correct")})
                     stream.write(json.dumps(record) + "\n")
                     stream.flush()
-                structured = "sokoban-plan-v1" in formats
                 summaries.append({
                     "model": model, "temperature": temperature, "output_formats": sorted(formats), **counts,
                     **{f"{key}_rate": counts[key] / len(rows) for key in ("valid", "allowed", "correct")},
-                    **{f"{key}_rate": counts[key] / len(rows) if structured else None
-                       for key in ("board_exact", "next_state_correct", "effect_correct")},
                     "latency_ms_mean": sum(latencies) / len(latencies),
                     "output_chars_mean": sum(lengths) / len(lengths) if lengths else None,
                     "output_bytes_mean": sum(byte_lengths) / len(byte_lengths) if byte_lengths else None,

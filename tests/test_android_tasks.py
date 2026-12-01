@@ -12,9 +12,10 @@ from urllib.parse import parse_qsl, urlsplit
 from alvarezgui.node_agent.docker import DockerAndroidRuntime, DockerConfig
 from alvarezgui.sokoban import DIRECTIONS, load_levels, parse_board, render_board, solve, transition
 
-from alvarezgui.node_agent.android import AndroidRuntime
+from alvarezgui.node_agent.android import parse_screen, AndroidRuntime
 from alvarezgui.node_agent.runtime import RuntimeOperationError, Sandbox, SandboxState
-from alvarezgui.action import scale_action_to_screen
+from alvarezgui.action import normalize_point, scale_action_to_screen
+from alvarezgui.sokoban import ACTIONS
 from alvarezgui.node_agent.android import _png_dimensions
 from alvarezgui.node_agent.android_tasks import (
     UnsupportedAndroidTask,
@@ -47,10 +48,10 @@ class AndroidTaskTest(unittest.TestCase):
         self.assertTrue(task.succeeded("org.chromium.webview_shell", {"Sokoban complete"}))
 
     def test_sokoban_actions_stay_inside_direction_controls(self) -> None:
-        self.assertTrue(sokoban_action_allowed({"type": "tap", "x": 360, "y": 836}))
-        self.assertTrue(sokoban_action_allowed({"type": "tap", "x": 176, "y": 980}))
-        self.assertFalse(sokoban_action_allowed({"type": "tap", "x": 360, "y": 700}))
-        self.assertFalse(sokoban_action_allowed({"type": "tap", "x": 176, "y": 1100}))
+        for action in ACTIONS.values():
+            self.assertTrue(sokoban_action_allowed(action))
+        self.assertFalse(sokoban_action_allowed({"type": "tap", "x": 500, "y": 547}))  # above Up
+        self.assertFalse(sokoban_action_allowed({"type": "tap", "x": 244, "y": 859}))  # below Left
         self.assertFalse(sokoban_action_allowed({"type": "swipe", "x1": 0, "y1": 0, "x2": 0, "y2": 1}))
 
     def test_sokoban_instruction_explains_symbols_and_rechecks_board(self) -> None:
@@ -58,31 +59,111 @@ class AndroidTaskTest(unittest.TestCase):
         self.assertIn("@ is the player", instruction)
         self.assertIn("Inspect the current board after every action", instruction)
         self.assertNotIn("Left, Left, Up", instruction)
-        self.assertIn("entire 720x1280 image", instruction)
+        self.assertIn("normalized 0..999 over the entire screenshot", instruction)
 
     def test_png_dimensions_are_read_from_the_screenshot_header(self) -> None:
         png = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\x0dIHDR" + (1080).to_bytes(4, "big") + (1920).to_bytes(4, "big")
         self.assertEqual(_png_dimensions(png), (1080, 1920))
 
-    def test_model_coordinates_scale_to_the_actual_screen(self) -> None:
+    def test_normalized_coordinates_map_to_any_screen(self) -> None:
         self.assertEqual(
-            scale_action_to_screen(
-                {"type": "tap", "x": 176, "y": 1160}, 1080, 1920
-            ),
-            {"type": "tap", "x": 264, "y": 1740},
+            scale_action_to_screen({"type": "tap", "x": 500, "y": 500}, 1080, 2400),
+            {"type": "tap", "x": 540, "y": 1200},
         )
         self.assertEqual(
             scale_action_to_screen(
-                {"type": "swipe", "x1": 10, "y1": 20, "x2": 30, "y2": 40, "duration_ms": 5},
-                360,
-                640,
-            ),
-            {"type": "swipe", "x1": 5, "y1": 10, "x2": 15, "y2": 20, "duration_ms": 5},
+                {"type": "swipe", "x1": 0, "y1": 250, "x2": 999, "y2": 750, "duration_ms": 5}, 720, 1280),
+            {"type": "swipe", "x1": 0, "y1": 320, "x2": 719, "y2": 960, "duration_ms": 5},
         )
+        # Sokoban's buttons were calibrated in 720x1280 pixels; the normalized targets hit them exactly.
+        pixels = {"up": (360, 836), "down": (360, 980), "left": (176, 980), "right": (544, 980)}
+        for direction, action in ACTIONS.items():
+            mapped = scale_action_to_screen(action, 720, 1280)
+            self.assertEqual((mapped["x"], mapped["y"]), pixels[direction])
+            self.assertEqual(normalize_point(*pixels[direction], 720, 1280), (action["x"], action["y"]))
 
-    def test_model_coordinates_outside_the_canvas_are_rejected(self) -> None:
+    def test_coordinates_outside_the_normalized_range_are_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "outside"):
-            scale_action_to_screen({"type": "tap", "x": 720, "y": 100}, 720, 1280)
+            scale_action_to_screen({"type": "tap", "x": 1000, "y": 100}, 720, 1280)
+
+    def test_task_sets_the_device_display_before_starting(self) -> None:
+        self.assertEqual(parse_screen("1080x2400@420"), (1080, 2400, 420))
+        with self.assertRaises(ValueError):
+            parse_screen("1080x2400")
+        runtime = AndroidRuntime(SimpleNamespace(api_timeout=1, android_world_screen="1080x2400@420"))
+        runtime._sandboxes["test"] = Sandbox("test", SandboxState.READY, datetime.now(timezone.utc))
+        runtime._adb = Mock(return_value=b"")
+        frames = iter([(720, 1280), (1080, 2400)])  # screencap lags `wm size` by a frame or so
+
+        def observe(sandbox_id):
+            runtime._screen_sizes[sandbox_id] = next(frames)
+            return {"screen_width": runtime._screen_sizes[sandbox_id][0]}
+
+        runtime.observe = Mock(side_effect=observe)
+        with patch("alvarezgui.node_agent.android.time.sleep"):
+            runtime._set_screen("test", (1080, 2400, 420))
+        self.assertEqual(runtime._adb.call_args_list, [
+            call("test", "shell", "wm", "size", "1080x2400"),
+            call("test", "shell", "wm", "density", "420"),
+        ])
+        self.assertEqual(runtime.observe.call_count, 2)  # Waited until the screenshot had the new size.
+        self.assertEqual(runtime._screen_sizes["test"], (1080, 2400))
+        runtime._set_screen = Mock()
+        # Fixtures keep their calibrated display; android_world takes the configured one.
+        self.assertEqual(resolve_android_task("sokoban", "android-sokoban-v1").screen, (720, 1280, 320))
+        runtime._initialize_android_world = Mock(return_value={})
+        runtime.initialize_task("test", "android_world", "android_world:MarkorCreateFolder:0", "x")
+        self.assertEqual(runtime._initialize_android_world.call_args.args[1].screen, (1080, 2400, 420))
+
+    def test_android_world_task_starts_inside_its_app(self) -> None:
+        runtime = AndroidRuntime(SimpleNamespace(network_enabled=True, api_timeout=1))
+        runtime._adb = Mock()
+        runtime._foreground_package = Mock(return_value="net.gsantner.markor")
+        env = Mock()
+        for app_names, launches in ((("markor", "vlc"), ["markor"]), ((), [])):
+            env.reset.reset_mock()
+            with patch.object(AndroidRuntime, "_wait_for_app_content"), \
+                 patch("alvarezgui.node_agent.android_world_env.make_env", return_value=env), \
+                 patch("alvarezgui.node_agent.android_world_tasks.instantiate",
+                       return_value=SimpleNamespace(app_names=app_names, goal="Create a note.")), \
+                 patch("android_world.env.adb_utils.launch_app") as launch_app:
+                result = runtime._initialize_android_world(
+                    "test", resolve_android_task("android_world", "android_world:MarkorCreateNote:0"), "x")
+            self.assertEqual([c.args[0] for c in launch_app.call_args_list], launches)
+            # The goal actually in effect comes back: some tasks only decide it during initialize_task.
+            self.assertTrue(result["instruction"].startswith("Create a note.\n"))
+            env.reset.assert_called_once_with(go_home=True)
+
+    def test_android_world_waits_for_app_content_after_launch(self) -> None:
+        # The first screenshot used to be the app's splash (35/86 blank), and capable models terminated.
+        element = lambda **kw: SimpleNamespace(**{"is_visible": True, "text": None, "content_description": None,
+                                                  "is_clickable": False, **kw})
+        splash = [element(), element(content_description="logo")]
+        loaded = splash + [element(text=f"row {i}") for i in range(4)]
+        env = Mock()
+        env.controller.get_ui_elements.side_effect = [RuntimeError("dump while drawing"), splash, loaded]
+        with patch("alvarezgui.node_agent.android.time.sleep") as sleep:
+            AndroidRuntime._wait_for_app_content(env)
+        self.assertEqual(env.controller.get_ui_elements.call_count, 3)
+        self.assertEqual(sleep.call_args_list[-1], call(1.0))  # one quiet second once content is there
+        env.controller.get_ui_elements.side_effect = None
+        env.controller.get_ui_elements.return_value = splash
+        with patch("alvarezgui.node_agent.android.time.sleep"), \
+             patch("alvarezgui.node_agent.android.time.monotonic", side_effect=[0, 1, 2, 99]):
+            AndroidRuntime._wait_for_app_content(env, deadline_seconds=10)  # a sparse screen times out quietly
+
+    def test_only_the_bridge_sized_display_uses_the_screen_bridge(self) -> None:
+        runtime = AndroidRuntime(SimpleNamespace(network_enabled=True, api_timeout=1))
+        runtime._sandboxes["test"] = Sandbox("test", SandboxState.READY, datetime.now(timezone.utc))
+        runtime._adb, runtime._screen_bridge_request = Mock(), Mock()
+        runtime._screen_sizes["test"] = (1080, 2400)
+        runtime.execute("test", {"type": "tap", "x": 500, "y": 500})
+        runtime._adb.assert_called_once_with("test", "shell", "input", "tap", "540", "1200")
+        runtime._screen_bridge_request.assert_not_called()
+        runtime._screen_sizes["test"] = (720, 1280)
+        runtime.execute("test", {"type": "tap", "x": 500, "y": 500})
+        runtime._screen_bridge_request.assert_called_once_with(
+            "POST", "/input", {"action": "tap", "x": 360, "y": 640}, sandbox_id="test")
 
     def test_runtime_checks_model_canvas_before_scaling_without_guessing_offsets(self) -> None:
         runtime = AndroidRuntime(SimpleNamespace(network_enabled=False, api_timeout=0))
@@ -90,14 +171,14 @@ class AndroidTaskTest(unittest.TestCase):
         runtime._tasks["test"] = resolve_android_task("sokoban", "android-sokoban-v1")
         runtime._task_state = Mock(return_value=("org.chromium.webview_shell", set()))
         runtime._adb = Mock()
-        for width, height, x, y in ((720, 1280, "176", "980"), (1080, 1920, "264", "1470")):
+        for width, height, x, y in ((720, 1280, "176", "980"), (1080, 1920, "264", "1471")):
             with self.subTest(width=width):
                 runtime._screen_sizes["test"] = (width, height)
-                result = runtime.execute("test", {"type": "tap", "x": 176, "y": 980})
+                result = runtime.execute("test", ACTIONS["left"])
                 self.assertFalse(result["reward"]["invalid_action"])
                 runtime._adb.assert_called_with("test", "shell", "input", "tap", x, y)
                 runtime._adb.reset_mock()
-                result = runtime.execute("test", {"type": "tap", "x": 360, "y": 642})
+                result = runtime.execute("test", {"type": "tap", "x": 500, "y": 502})
                 self.assertTrue(result["reward"]["invalid_action"])
                 runtime._adb.assert_not_called()
 
@@ -159,6 +240,7 @@ class AndroidTaskTest(unittest.TestCase):
         ))
         runtime._sandboxes["test"] = Sandbox("test", SandboxState.READY, datetime.now(timezone.utc))
         runtime._prepare_fixture_network = Mock()
+        runtime._set_screen = Mock()  # Display sizing is tested on its own.
         return runtime
 
     def test_initialize_sokoban_selects_level_and_waits_for_loaded_status(self) -> None:

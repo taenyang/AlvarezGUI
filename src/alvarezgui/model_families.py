@@ -53,7 +53,20 @@ QWEN3_VL = ModelFamily(
     # No prepare_model: the Conv3d-as-matmul patch fixed a 19.8 s patch embedding under torch 2.9; with torch
     # 2.14+ Conv3d takes 0.7-1.8 ms, and the patch changed 18/96 greedy outputs (WORKLOG 11-25).
 )
-FAMILIES = {family.model_type: family for family in (MINICPM_V_4_7, QWEN3_VL)}
+QWEN3_5_MOE = ModelFamily(
+    name="Qwen3.6 MoE",
+    model_type="qwen3_5_moe",
+    # Qwen3-VL's vision stack: patches flattened along dim 0, one grid_thw row per image.
+    image_concat={"pixel_values": 0, "image_grid_thw": 0},
+    # Same Qwen3.5 MoE text tower as MiniCPM-V 4.7: 10 full-attention and 30 linear-attention layers,
+    # so neither module alone covers all 40 (probe 11-27 on the real module tree).
+    attention_modules=("self_attn", "linear_attn"),
+    merger_module="model.visual.merger",
+    # Required, not cosmetic: with thinking on, the template renders the prompt differently with and
+    # without the answer, so the prompt is no longer a prefix and SFT loss masking breaks.
+    chat_template_kwargs={"enable_thinking": False},
+)
+FAMILIES = {family.model_type: family for family in (MINICPM_V_4_7, QWEN3_VL, QWEN3_5_MOE)}
 
 
 def prepare_model(model: Any) -> Any:

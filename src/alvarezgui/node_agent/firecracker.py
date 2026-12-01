@@ -8,7 +8,7 @@ import ipaddress
 import json
 import logging
 import os
-import random
+from random import SystemRandom
 import shutil
 import signal
 import socket
@@ -25,6 +25,7 @@ from alvarezgui.node_agent.runtime import (
     Capabilities,
     Health,
     InvalidStateError,
+    RejectedActionError,
     RuntimeOperationError,
     Sandbox,
     SandboxState,
@@ -77,6 +78,7 @@ class FirecrackerConfig:
     guest_ready_timeout: float = 120.0
     snapshot_timeout: float = 120.0
     shopping_fixture_url: str = "http://192.168.100.1:18090/shopping/"
+    android_world_screen: str = "1080x2400@420"
     sokoban_fixture_url: str = "http://192.168.100.1:18090/sokoban/"
 
 
@@ -141,6 +143,7 @@ class FirecrackerAndroidRuntime(AndroidRuntime):
         super().__init__(config)
         self._snapshots: dict[str, Snapshot] = {}
         self._processes: dict[str, subprocess.Popen[bytes]] = {}
+        self._process_logs: dict[str, BinaryIO] = {}
         self._latest_snapshot: dict[str, str] = {}
         self._network_endpoints: dict[str, _NetworkEndpoint] = {}
         self._adb_ports: dict[str, int] = {}
@@ -152,7 +155,8 @@ class FirecrackerAndroidRuntime(AndroidRuntime):
 
     def create(self, sandbox_id: str) -> Sandbox:
         _validate_id(sandbox_id)
-        if sandbox_id in self._sandboxes:
+        existing = self._sandboxes.get(sandbox_id)
+        if existing is not None and existing.state is not SandboxState.STOPPED:  # a destroyed id may be reused
             raise InvalidStateError(f"sandbox already exists: {sandbox_id}")
         self._check_assets()
         self.config.state_dir.mkdir(parents=True, exist_ok=True)
@@ -489,6 +493,21 @@ class FirecrackerAndroidRuntime(AndroidRuntime):
         *,
         sandbox_id: str,
     ) -> bytes:
+        # GET (screenshot, health) is idempotent: a 1080x2400 screencap in a 2-vCPU guest among ~30 VMs
+        # occasionally passes the timeout, which used to end the trial as a runtime error. POST /input is
+        # never repeated, since a second tap would act twice.
+        attempts = 3 if method == "GET" else 1
+        for attempt in range(attempts):
+            try:
+                return self._screen_bridge_once(method, path, body, sandbox_id=sandbox_id)
+            except RuntimeOperationError as exc:
+                if attempt + 1 == attempts or not isinstance(exc.__cause__, (OSError, http.client.HTTPException)):
+                    raise
+        raise AssertionError("unreachable")
+
+    def _screen_bridge_once(
+        self, method: str, path: str, body: dict[str, Any] | None, *, sandbox_id: str
+    ) -> bytes:
         payload = None if body is None else json.dumps(body).encode()
         endpoint = self._network_endpoint(sandbox_id)
         connection = http.client.HTTPConnection(
@@ -504,9 +523,10 @@ class FirecrackerAndroidRuntime(AndroidRuntime):
             response = connection.getresponse()
             result = response.read()
             if response.status < 200 or response.status >= 300:
-                raise RuntimeOperationError(
-                    f"screen bridge {method} {path} returned {response.status}"
-                )
+                # 400 is the bridge rejecting the payload (off-screen tap, empty/non-ASCII text):
+                # the model's fault, not the sandbox's, so callers can score it as an invalid action.
+                error = RejectedActionError if response.status == 400 else RuntimeOperationError
+                raise error(f"screen bridge {method} {path} returned {response.status}")
             return result
         except (OSError, http.client.HTTPException) as exc:
             raise RuntimeOperationError(f"screen bridge request failed: {path}") from exc
@@ -658,7 +678,7 @@ class FirecrackerAndroidRuntime(AndroidRuntime):
         listed = self._try_run(self.config.adb_binary, "devices")
         known = {line.split()[0] for line in listed.splitlines() if line.strip()}
         while True:
-            port = random.randrange(20_000, 60_000)
+            port = SystemRandom().randrange(20_000, 60_000)
             if f"{guest_ip}:{port}" not in known:
                 return port
 
@@ -695,10 +715,19 @@ class FirecrackerAndroidRuntime(AndroidRuntime):
                 if len(hosts) < 2:
                     continue
                 endpoint = _NetworkEndpoint(str(hosts[0]), str(hosts[1]), subnet_prefix)
-                if endpoint not in used:
+                if endpoint not in used and not self._subnet_claimed(subnet):
                     self._network_endpoints[sandbox_id] = endpoint
                     return endpoint
         raise RuntimeOperationError(f"no network endpoint available for sandbox: {sandbox_id}")
+
+    def _subnet_claimed(self, subnet: ipaddress.IPv4Network) -> bool:
+        """True when another process on this host already routed this subnet.
+
+        The in-process table only covers this runtime. A second process (worker plus a
+        hand-driven session) would otherwise pick the same /30, and the kernel keeps one route
+        for it, so the later sandbox's ADB traffic lands in the older namespace.
+        """
+        return bool(self._try_run(self.config.ip_binary, "-o", "route", "show", str(subnet)).strip())
 
     def _fixture_url(self, sandbox_id: str, url: str) -> str:
         parsed = urlsplit(url)
@@ -842,17 +871,21 @@ class FirecrackerAndroidRuntime(AndroidRuntime):
         try:
             if self.config.network_enabled:
                 drive.touch()
-            process = subprocess.Popen(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            # Keep Firecracker's own output: without it a guest panic or a VM that exits
+            # mid-episode leaves nothing to diagnose but "connection refused" from the caller.
+            log_path = self.config.state_dir / "runs" / f"{sandbox_id}.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log = log_path.open("wb")
+            self._process_logs[sandbox_id] = log
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         except OSError as exc:
             raise RuntimeOperationError("Firecracker binary is unavailable") from exc
         self._processes[sandbox_id] = process
 
     def _stop_process(self, sandbox_id: str) -> None:
+        log = self._process_logs.pop(sandbox_id, None)
+        if log is not None:
+            log.close()
         process = self._processes.pop(sandbox_id, None)
         if process is not None and process.poll() is None:
             process.terminate()

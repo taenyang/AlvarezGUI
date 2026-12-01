@@ -38,6 +38,7 @@ class DockerConfig:
     sokoban_fixture_url: str = "http://192.168.100.1:18090/sokoban/"
     privileged: bool = False
     binderfs_path: Path = Path("/dev/binderfs")
+    android_world_screen: str = "1080x2400@420"
     cpus: float = 2.0
     memory_mib: int = 4096
 
@@ -53,7 +54,8 @@ class DockerAndroidRuntime(AndroidRuntime):
 
     def create(self, sandbox_id: str) -> Sandbox:
         _validate_id(sandbox_id)
-        if sandbox_id in self._sandboxes:
+        existing = self._sandboxes.get(sandbox_id)
+        if existing is not None and existing.state is not SandboxState.STOPPED:  # a destroyed id may be reused
             raise InvalidStateError(f"sandbox already exists: {sandbox_id}")
         self._check_assets()
         bind_binderfs = self._prepare_binderfs()

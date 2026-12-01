@@ -29,7 +29,8 @@ class StubRuntime:
 
     def create(self, sandbox_id: str) -> Sandbox:
         self._validate_id(sandbox_id)
-        if sandbox_id in self._sandboxes:
+        existing = self._sandboxes.get(sandbox_id)
+        if existing is not None and existing.state is not SandboxState.STOPPED:
             raise InvalidStateError(f"sandbox already exists: {sandbox_id}")
         sandbox = Sandbox(sandbox_id, SandboxState.READY, self._now())
         self._sandboxes[sandbox_id] = sandbox

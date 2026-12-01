@@ -3,7 +3,6 @@ import json
 import unittest
 from typing import Any
 
-from alvarezgui.config import Settings
 from testdb import test_settings
 from alvarezgui.db import connect
 from alvarezgui.app import create_app

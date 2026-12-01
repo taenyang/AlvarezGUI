@@ -23,6 +23,7 @@ def runtime_from_settings(settings: Settings) -> Runtime:
                 sokoban_fixture_url=settings.sokoban_fixture_url,
                 privileged=settings.docker_privileged,
                 binderfs_path=settings.docker_binderfs_path,
+                android_world_screen=settings.android_world_screen,
             )
         )
 
@@ -50,5 +51,6 @@ def runtime_from_settings(settings: Settings) -> Runtime:
             sokoban_fixture_url=settings.sokoban_fixture_url,
             adb_binary=settings.adb_binary,
             adb_serial_prefix=settings.adb_serial_prefix,
+            android_world_screen=settings.android_world_screen,
         )
     )

@@ -1,16 +1,17 @@
+import json
 import threading
 import unittest
 import uuid
 from datetime import timedelta
 from unittest.mock import Mock, patch
 
-from alvarezgui.config import Settings
 from alvarezgui.console_store import ConsoleStore, NodeHeartbeat
 from testdb import test_settings
 from alvarezgui.consumer import Consumer
 from alvarezgui.db import connect
 from alvarezgui.model import FakeModelService
-from alvarezgui.node_agent.runtime import SandboxNotFoundError, SandboxState
+from alvarezgui.node_agent.runtime import RuntimeOperationError, SandboxNotFoundError, SandboxState
+from alvarezgui.policy_output import format_history_action
 from runtime_stub import StubRuntime
 from alvarezgui.queue import EPISODE_ID_FIELD, TASK_ID_FIELD, stream_for_backend
 from alvarezgui.scheduler import Scheduler
@@ -110,6 +111,39 @@ class SchedulerTest(unittest.TestCase):
         release.set()
         consumer.close()
         self.assertEqual(consumer._available_slots(), 2)
+
+    def test_reclaimed_message_is_not_processed_twice_while_in_flight(self) -> None:
+        # XAUTOCLAIM returns this consumer's own unacked message once it idles; processing it again
+        # would initialize and then destroy the sandbox the first thread is using.
+        consumer = self.consumer(worker_count=4)
+        release = threading.Event()
+        calls = []
+        consumer._process_and_ack = lambda message_id, fields: (calls.append(message_id), release.wait(timeout=5))
+        self.assertEqual(consumer._submit_batch([("1-0", {"task_id": "task-1"})]), 1)
+        with patch.object(consumer, "cleanup_canceled"), \
+             patch.object(consumer.redis, "xautoclaim", return_value=("0-0", [("1-0", {"task_id": "task-1"})], [])), \
+             patch.object(consumer.redis, "xreadgroup", return_value=[]):
+            consumer.run_once()
+        self.assertEqual(calls, ["1-0"])
+        release.set()
+        consumer.close()
+        self.assertEqual(consumer._active_ids, set())  # finished messages may be reclaimed again
+
+    def test_redispatched_task_is_not_run_twice(self) -> None:
+        # A task still ALLOCATING after 5 minutes (serialized AndroidWorld setup) is dispatched again under
+        # a new message id; running both would share sandbox_<task_id>, one pausing or destroying the other's.
+        consumer = self.consumer(worker_count=4)
+        release = threading.Event()
+        calls = []
+        consumer._process_and_ack = lambda message_id, fields: (calls.append(message_id), release.wait(timeout=5))
+        with patch.object(consumer.redis, "xack") as ack:
+            self.assertEqual(consumer._submit_batch([("1-0", {"task_id": "task-1"})]), 1)
+            consumer._submit_batch([("2-0", {"task_id": "task-1"}), ("3-0", {"task_id": "task-2"})])
+        self.assertEqual(calls, ["1-0", "3-0"])
+        ack.assert_called_once_with(consumer.stream, consumer.group, "2-0")
+        release.set()
+        consumer.close()
+        self.assertEqual(consumer._active_tasks, set())
 
     def test_consumer_worker_count_changes_while_running(self) -> None:
         consumer = self.consumer(worker_count=2)
@@ -436,6 +470,28 @@ class SchedulerTest(unittest.TestCase):
             ).fetchone()["result"]
         self.assertEqual(result, {"error": "runtime unavailable"})
 
+    def test_episode_failure_is_recorded_even_when_cleanup_fails(self) -> None:
+        # The VM died mid-episode and destroy() then failed too ("sandbox has no network"): the task must
+        # still end FAILED with the real error now, not sit on its lease and come back as "unhealthy".
+        created = self.create()
+        self.scheduler().run_once()
+
+        class DyingRuntime(StubRuntime):
+            def observe(inner_self, sandbox_id: str):
+                raise RuntimeOperationError("firecracker API request failed: /vm")
+
+            def destroy(inner_self, sandbox_id: str):
+                raise RuntimeOperationError(f"sandbox has no network: {sandbox_id}")
+
+        self.consumer(DyingRuntime()).run_once()
+        dispatch = self.status(created["task_id"])
+        self.assertEqual((dispatch["status"], dispatch["episode_status"]), ("FAILED", "FAILED"))
+        with connect(self.settings) as connection:
+            result = connection.execute(
+                "SELECT result FROM episodes WHERE episode_id = %s", (created["episode_id"],)
+            ).fetchone()["result"]
+        self.assertEqual(result, {"error": "firecracker API request failed: /vm"})
+
     def test_cancel_after_create_cleans_sandbox(self) -> None:
         created = self.create()
         self.scheduler().run_once()
@@ -519,6 +575,73 @@ class SchedulerTest(unittest.TestCase):
             )
         self.scheduler().run_once()
         self.assertEqual(self.status(created["task_id"])["status"], "ALLOCATING")
+
+    def test_task_retried_after_its_sandbox_was_destroyed_gets_a_new_one(self) -> None:
+        # A requeued task reuses sandbox_<task_id>; the first attempt destroyed it (STOPPED), which used to
+        # fail the retry with "sandbox is unhealthy" before it ran a single step.
+        created = self.create()
+        self.scheduler().run_once()
+        runtime = StubRuntime()
+        sandbox_id = f"sandbox_{created['task_id']}"
+        runtime.create(sandbox_id)
+        runtime.destroy(sandbox_id)
+        self.consumer(runtime).run_once()
+        with connect(self.settings) as connection:
+            result = connection.execute("SELECT result FROM episodes WHERE episode_id = %s",
+                                        (created["episode_id"],)).fetchone()["result"]
+        self.assertNotIn("unhealthy", str(result))
+        self.assertNotEqual(self.status(created["task_id"])["status"], "FAILED")
+
+    def test_consumer_keeps_its_allocating_tasks_from_going_stale(self) -> None:
+        # Serialized AndroidWorld setup can hold a task in ALLOCATING past the 5-minute stale threshold;
+        # the consumer refreshes it so the scheduler does not dispatch it a second time.
+        created = self.create()
+        self.scheduler().run_once()
+        with connect(self.settings) as connection:
+            connection.execute(
+                "UPDATE tasks SET updated_at = CURRENT_TIMESTAMP - INTERVAL '10 minutes' WHERE task_id = %s",
+                (created["task_id"],),
+            )
+        consumer = self.consumer(worker_count=4)
+        consumer._active_tasks.add(created["task_id"])
+        consumer._touch_allocating()
+        with connect(self.settings) as connection:
+            self.assertEqual(TaskStore(connection).requeue_stale_allocating(), 0)
+        self.assertEqual(self.status(created["task_id"])["status"], "ALLOCATING")
+
+    def test_recent_actions_carry_what_each_step_did(self) -> None:
+        # The history says why a step was taken, what it was, and what it did; "no effect" is the state
+        # a policy lands in after tapping empty space, which is what it has to learn to recover from.
+        created = self.create()
+        screens = ["a", "a", "b"]  # step 0 changed nothing; step 1 moved to a new screen
+        apps = ["com.x", "com.x", "com.y"]
+        with connect(self.settings) as connection:
+            for step, (screen, app) in enumerate(zip(screens, apps)):
+                connection.execute(
+                    "INSERT INTO steps (episode_id, step_id, observation, action, reward, done) "
+                    "VALUES (%s, %s, %s, %s, '{}', false)",
+                    (created["episode_id"], step,
+                     json.dumps({"screen_hash": screen, "foreground_package": app}),
+                     json.dumps({"type": "tap", "x": step, "y": 0, "thought": f"t{step}"})))
+            history = TaskStore(connection).recent_actions(created["episode_id"], 8)
+        self.assertEqual([a.get("screen_changed") for a in history], [False, True, None])
+        self.assertEqual([a.get("foreground") for a in history], ["com.x", "com.y", None])
+        rendered = format_history_action(history[0])
+        self.assertEqual(rendered, 't0 {"type":"tap","x":0,"y":0} -> no effect, com.x')
+        # The newest step has no successor yet, so it carries no outcome and renders as it always did.
+        self.assertEqual(format_history_action(history[-1]), 't2 {"type":"tap","x":2,"y":0}')
+
+    def test_recent_actions_are_the_episode_history_oldest_first(self) -> None:
+        created = self.create()
+        with connect(self.settings) as connection:
+            for step, action in enumerate([{"type": "tap", "x": step, "y": 0} for step in range(5)]):
+                connection.execute(
+                    "INSERT INTO steps (episode_id, step_id, observation, action, reward, done) "
+                    "VALUES (%s, %s, '{}', %s, '{}', false)",
+                    (created["episode_id"], step, json.dumps(action)))
+            store = TaskStore(connection)
+            self.assertEqual([a["x"] for a in store.recent_actions(created["episode_id"], 3)], [2, 3, 4])
+            self.assertEqual(store.recent_actions("episode_none", 3), [])
 
     def test_old_message_for_canceled_task_is_acknowledged(self) -> None:
         created = self.create()

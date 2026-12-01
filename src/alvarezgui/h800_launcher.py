@@ -45,7 +45,8 @@ PATH_MAP = (("/home/alvarez-models", "alvarez-models"), ("/home/alvarez-datasets
 # Every H800 pod (training, rollout, evaluation) runs this image's Python: torch 2.14, transformers 5.19,
 # peft and accelerate preinstalled, so only the source snapshot goes on PYTHONPATH.
 H800_IMAGE = "iregistry.baidu-int.com/sglang-public/sglang_v0.5.23:base"
-H800_PYTHON = "/opt/sglang/bin/python3"
+# Overridable so the same adapter can run outside the image (e.g. a venv on the 4090 host).
+H800_PYTHON = os.environ.get("ALVAREZ_SGLANG_PYTHON", "/opt/sglang/bin/python3")
 # Some H800 nodes still run driver 535 (CUDA 12.2); the image's CUDA 13 forward-compat libraries let its
 # cu130 torch run there. Only below 580: the compat package must not shadow a newer driver.
 H800_COMPAT = """if [ "$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1 | cut -d. -f1)" -lt 580 ]; then
@@ -172,9 +173,16 @@ def rollout_weights(policy_path: str) -> str:
     return policy_path.rstrip("/") + "-merged"
 
 
-# Architectures verified on sglang 0.5.23 against HF serving (greedy parity on real screenshots):
-# MiniCPM-V 4.7 (needs sglang_patch) and Qwen3-VL (no patch).
-SGLANG_MODEL_TYPES = ("minicpmv4_7", "qwen3_vl")
+# Architectures whose weights sglang 0.5.23 loads and serves: MiniCPM-V 4.7 (needs sglang_patch),
+# Qwen3-VL and Qwen3.6 MoE (no patch).
+#
+# The bar is task accuracy against a reference run, NOT token agreement with HF. HF and sglang differ
+# in kernels, attention implementation, batching and reduction order, so greedy decoding is only
+# reproducible within one execution path — comparing tokens across them measures nothing. Measured on
+# 24 held-out Sokoban screenshots, Qwen3.6 answered correctly 25.0% of the time on sglang and 20.8% on
+# HF; the earlier "greedy match 0.875" figure was a wrong criterion, and MiniCPM (90.6%) and Qwen3-VL
+# (74%) never reached their own greedy thresholds either.
+SGLANG_MODEL_TYPES = ("minicpmv4_7", "qwen3_vl", "qwen3_5_moe")
 
 
 def sglang_servable(path: str | Path) -> bool:
@@ -205,6 +213,57 @@ def _plain_policy(checkpoint: Path) -> bool:
             and policy.get("visual_views", "full") in ("full", "full+board-crop"))
 
 
+# One H800 card holds 80 GB. A serving pod reserves SGLANG_MEMORY of each card; the weights it loads
+# come out of that reservation and whatever is left is the KV cache, so a model only fits on one card
+# when its weights stay KV_CACHE_BYTES below the reservation. 35B-A3B weights (70 GB) need two cards.
+H800_CARD_BYTES = 80 * 1000**3
+SGLANG_MEMORY = 0.8
+KV_CACHE_BYTES = 20 * 1000**3
+
+
+def tensor_parallel_size(path: str | Path, cap: int = 8) -> int:
+    """Cards one copy of these weights needs: the smallest power of two that still leaves KV cache room.
+
+    Powers of two only: sglang splits attention heads across cards, and these checkpoints have
+    num_key_value_heads=2, so 2 is the largest split that does not replicate KV heads.
+    """
+    checkpoint = Path(path)
+    # An adapter is tiny but loads its full base model alongside it; size the pod for the base.
+    adapter = checkpoint / "adapter_config.json"
+    if adapter.is_file():
+        base = json.loads(adapter.read_text()).get("base_model_name_or_path")
+        if base:
+            if not Path(base).is_dir():
+                # Staging rewrites this to a path on CFS; if it is not there the real size is unknown,
+                # and guessing one card OOMs when the base turns out to be 35B.
+                raise ValueError(f"{path}: base model {base} is not on this host; cannot size the pod")
+            checkpoint = Path(base)
+    shards = [*checkpoint.glob("*.safetensors"), *checkpoint.glob("pytorch_model*.bin")]
+    if not shards and (checkpoint / "config.json").is_file():
+        # Silently returning one card for a real checkpoint would OOM at load; a path that does not
+        # exist at all is a caller stub (tests, legacy specs) and keeps the single-card default.
+        raise ValueError(f"{path}: no model weights to size the pod from")
+    total = sum(shard.stat().st_size for shard in shards)
+    per_card = H800_CARD_BYTES * SGLANG_MEMORY - KV_CACHE_BYTES
+    size = 1
+    while total > per_card * size:
+        size *= 2
+    if size > cap:  # Also catches a non-power-of-two cap: 4 cards is over a cap of 3.
+        raise ValueError(f"{path}: {total / 1e9:.1f} GB of weights need {size} H800 cards, cap is {cap}")
+    return size
+
+
+def _scale_gpu(resources: dict[str, Any], cards: int) -> dict[str, Any]:
+    """The template asks for one card (count 1, core 100, memory 812); N cards scale all three,
+    which is how the cluster's own multi-card deployments are written (4 cards: 400 / 3248)."""
+    scaled = copy.deepcopy(resources)
+    for section in ("limits", "requests"):
+        for key, value in (scaled.get(section) or {}).items():
+            if key.startswith("baidu.com/gpu_"):
+                scaled[section][key] = str(int(value) * cards)
+    return scaled
+
+
 def is_online(run: dict[str, Any]) -> bool:
     """GRPO/GIGPO without a dataset samples rollouts with each round's policy."""
     return run["algorithm"] != "sft" and not run.get("dataset_version")
@@ -217,6 +276,20 @@ def to_cfs(path: str, root: Path = CFS_ROOT) -> Path:
         if Path(path).is_relative_to(serving):
             return root / cfs / Path(path).relative_to(serving)
     raise ValueError(f"no CFS mapping for {path}")
+
+
+def serving_file(path: str, root: Path = CFS_ROOT) -> bytes:
+    """A serving-host file: read here, else its CFS copy, else over ssh from the serving host."""
+    candidates = [Path(path)]
+    try:
+        candidates.append(to_cfs(path, root))
+    except ValueError:
+        pass
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.read_bytes()
+    return subprocess.run(["ssh", "-o", "BatchMode=yes", SERVING_HOST, f"cat {_quote(path)}"],
+                          capture_output=True, timeout=60, check=True).stdout
 
 
 def from_cfs(path: str, root: Path = CFS_ROOT) -> str:
@@ -262,7 +335,7 @@ def sha256_tree(directory: Path) -> dict[str, str]:
 
 
 def deployment_manifest(template: dict[str, Any], name: str, run_id: str, script: Path,
-                        probes: dict[str, Any] | None = None) -> dict[str, Any]:
+                        probes: dict[str, Any] | None = None, cards: int = 1) -> dict[str, Any]:
     """Copy the template Deployment under a new name and selector, running ``script`` on H800_IMAGE."""
     manifest = copy.deepcopy(template)
     meta = manifest["metadata"]
@@ -280,6 +353,9 @@ def deployment_manifest(template: dict[str, Any], name: str, run_id: str, script
     spec["template"]["spec"]["containers"][0]["command"] = ["/bin/bash", str(script)]
     spec["template"]["spec"]["containers"][0]["image"] = H800_IMAGE
     spec["template"]["spec"]["containers"][0].update(probes or {})
+    if cards != 1:
+        container = spec["template"]["spec"]["containers"][0]
+        container["resources"] = _scale_gpu(container.get("resources") or {}, cards)
     return manifest
 
 
@@ -292,6 +368,11 @@ class H800Launcher:
         self.kubectl, self.template_name, self.max_runs = kubectl, template, max_runs
         self.root, self.runs_root = root, root / "alvarez-runs"
         self.serving_root, self.max_serving = root / "alvarez-serving", max_serving
+        # Resident deployments the console put online on H800, one pod each; they are not capped by
+        # max_serving, which only holds back new evaluations. Versions online here serve their own trials,
+        # so an evaluation of them needs no pod of its own.
+        self.deployment_root = root / "alvarez-deployments"
+        self.resident_versions: set[str] = set()
         # max_* are the ceilings; the console picks values within them, applied from each heartbeat reply.
         self.run_limit, self.serving_limit = max_runs, max_serving
         self.serving_host, self.node_id, self.source_dir = serving_host, node_id, source_dir
@@ -322,7 +403,12 @@ class H800Launcher:
     def deployment_name(run_id: str, work: str = "") -> str:
         """One name per pod workload; GRPO rounds get their own, so a terminating one never blocks the next."""
         suffix = f"-{work.removeprefix('round-')}" if work.startswith("round-") else ""
-        return f"alvarez-train-{run_id.removeprefix('run_')[:12]}{suffix}"
+        # run_<hex> ids keep their names; readable ids (run_dr_grpo_sokoban-train_...) would give an
+        # invalid or colliding DNS name from their first 12 characters, so they use a digest instead.
+        key = run_id.removeprefix("run_")[:12]
+        if not re.fullmatch(r"[0-9a-f]+", key):
+            key = hashlib.sha256(run_id.encode()).hexdigest()[:12]
+        return f"alvarez-train-{key}{suffix}"
 
     def delete_deployment(self, run_id: str) -> None:
         self.kube("delete", "deployment", "-l", f"alvarez-run={run_id}", "--ignore-not-found", "--wait=false")
@@ -332,7 +418,7 @@ class H800Launcher:
     def apply_deployment(self, run_id: str, work: Path) -> str:
         name = self.deployment_name(run_id, work.name)
         self.kube("apply", "-f", "-", stdin=json.dumps(
-            deployment_manifest(self.template(), name, run_id, work / "pod.sh")))
+            deployment_manifest(self.template(), name, run_id, work / "pod.sh", cards=self._spec_cards(work))))
         return name
 
     def write_pod(self, work: Path, run_dir: Path, spec: dict[str, Any]) -> None:
@@ -356,6 +442,12 @@ class H800Launcher:
             time.sleep(self.poll_seconds)
 
     def tick(self) -> None:
+        # First: a run's rollout round or an evaluation may be served by a resident deployment, which
+        # this tick learns about before deciding whether a pod of its own is needed.
+        try:
+            self.tick_deployments()
+        except Exception:
+            log.exception("resident deployment tick failed")
         for run_dir in self.active_dirs():
             try:
                 self.advance(run_dir)
@@ -421,6 +513,8 @@ class H800Launcher:
             "output_dir": str(self.root / "alvarez-checkpoints" / run["run_id"] / "final"),
             "source_sha256": self.snapshot_source(run_dir),
             "save_every": run["config"].get("checkpoint_every"),
+            # Sized like an evaluation pod; the trainer splits the model over the cards (device_map="auto").
+            "cards": tensor_parallel_size(base),
         }
         if run["algorithm"] == "sft":  # The trainer only resumes SFT from epoch state.
             spec["checkpoint_dir"] = str(run_dir / "resume")
@@ -434,10 +528,7 @@ class H800Launcher:
 
     def stage_online(self, run: dict[str, Any], run_dir: Path) -> None:
         base = self.stage_model(_uri_path(run.get("base_model_checkpoint_uri"), "base model"))
-        policy = base / "policy_config.json"
         # A LoRA base continues training its adapter; the trainer rejects it for full fine-tuning.
-        if policy.is_file() and json.loads(policy.read_text()).get("output_format", "action-v1") != "action-v1":
-            raise ValueError("structured checkpoints currently require SFT")
         state = {"round": 0, "policy_version": run["base_model"], "policy_path": str(base), "step_offset": 0,
                  "metrics": {}, "source_sha256": self.snapshot_source(run_dir), "resident": True}
         (run_dir / "online.json").write_text(json.dumps(state, indent=2))
@@ -478,7 +569,9 @@ class H800Launcher:
             log.info("run %s: %s; deployment deleted", run_id, status)
             return
         if (run_dir / "online.json").exists():
-            self.advance_online(run, run_dir)
+            # Each step that moved the state on is followed at once by the next, not a poll interval later.
+            while self.advance_online(run, run_dir):
+                pass
         elif self.trained(run_id, run_dir, run_dir):
             output = Path(json.loads((run_dir / "spec.json").read_text())["output_dir"])
             metrics = json.loads((output / "metrics.json").read_text())
@@ -547,9 +640,11 @@ class H800Launcher:
             return
         script = run_dir / "worker.sh"
         script.write_text(WORKER_POD_SCRIPT.format(run=run_dir, root=self.root, src=run_dir / "src"))
+        # Every round trains a LoRA on the same base, so the base's size fixes the cards for the whole run.
+        cards = tensor_parallel_size(json.loads((run_dir / "online.json").read_text())["policy_path"])
         self.kube("apply", "-f", "-", stdin=json.dumps(
-            deployment_manifest(self.template(), name, run_id, script, WORKER_PROBES)))
-        self.agent.log(run_id, f"created resident training worker {name}")
+            deployment_manifest(self.template(), name, run_id, script, WORKER_PROBES, cards=cards)))
+        self.agent.log(run_id, f"created resident training worker {name} ({cards} card(s))")
 
     def restarts(self, name: str) -> int:
         """Container restarts of the deployment's live pod (kubelet's liveness/crash restarts)."""
@@ -584,38 +679,41 @@ class H800Launcher:
         self.check_restarts(run_id, run_dir, work, self.worker_name(run_id), "training worker")
         return False
 
-    def advance_online(self, run: dict[str, Any], run_dir: Path) -> None:
-        """One step of a per-round state machine kept in online.json, so a restarted launcher resumes."""
+    def advance_online(self, run: dict[str, Any], run_dir: Path) -> bool:
+        """One step of a per-round state machine kept in online.json, so a restarted launcher resumes.
+
+        True when the step moved the run on and the next one may be ready now; False while it waits.
+        """
         run_id, config = run["run_id"], run["config"]
         state_path = run_dir / "online.json"
         state = json.loads(state_path.read_text())
         number = state["round"]
         if state.get("resident"):
             if not self.publish_copies(run, run_dir):
-                return
+                return False
             if number >= config["rounds"] and self.pending_copies(run_dir):
-                return  # The run succeeds only once every round is on the 4090 and registered.
+                return False  # The run succeeds only once every round is on the 4090 and registered.
         if number >= config["rounds"]:
             if state["policy_version"] == run["base_model"]:
                 self.fail(run_id, run_dir, "no round produced a policy update (all groups had zero reward variance)")
             else:
                 self.succeed(run, run_dir, state["policy_version"], state["metrics"],
                              Path(state["policy_path"]), state["checkpoint_uri"])
-            return
+            return False
         work = run_dir / f"round-{number}"
         if not (work / "spec.json").exists():
             if not (work / "REQUESTED").exists():
                 if not self.rollout_service_ready(run, state, work):
-                    return
+                    return False
                 self.agent.log(run_id, f"round {number}: {run['algorithm']} sampling with {state['policy_version']}")
                 self.agent.request_rollouts(run, number, state["policy_version"])
                 (work / "REQUESTED").write_text(state["policy_version"])
-                return
+                return False
             if not self.rollout_service_ready(run, state, work):
-                return  # Queued and running rollouts wait for the replacement pod.
+                return False  # Queued and running rollouts wait for the replacement pod.
             rollouts = self.agent.finished_rollouts(run, number)
             if rollouts is None:
-                return
+                return False
             self.stop_rollout_service(run_id, work)
             summary = rollout_metrics(rollouts)
             self.agent.metrics(run_id, number, summary)
@@ -625,7 +723,7 @@ class H800Launcher:
                 skipped = state["metrics"].get("skipped_rounds", 0) + 1
                 state.update(round=number + 1, metrics={**summary, "skipped_rounds": skipped})
                 state_path.write_text(json.dumps(state, indent=2))
-                return
+                return True
             (work / "train.jsonl").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
             (work / "rollout-summary.json").write_text(json.dumps(summary))
             self.write_pod(work, run_dir, {
@@ -635,15 +733,16 @@ class H800Launcher:
                 "sampling_temperature": run["config"].get("temperature"),
                 # The next round's sglang rollout service needs full weights; the last round has none.
                 "merge_for_rollout": number + 1 < config["rounds"],
+                "cards": tensor_parallel_size(state["policy_path"]),
             })
             if state.get("resident"):
                 self.agent.log(run_id, f"round {number}: queued for the resident trainer")
             else:
                 self.agent.log(run_id, f"round {number}: created deployment {self.apply_deployment(run_id, work)}")
-            return
+            return False
         if not (self.trained_resident(run_id, run_dir, work) if state.get("resident")
                 else self.trained(run_id, run_dir, work)):
-            return
+            return False
         output = Path(json.loads((work / "spec.json").read_text())["output_dir"])
         metrics = {**json.loads((work / "rollout-summary.json").read_text()),
                    **json.loads((output / "metrics.json").read_text())}
@@ -667,6 +766,7 @@ class H800Launcher:
         state.update(round=number + 1, policy_version=version, policy_path=str(output), checkpoint_uri=uri,
                      step_offset=state["step_offset"] + metrics["step_count"], metrics=metrics)
         state_path.write_text(json.dumps(state, indent=2))
+        return True
 
     # --- H800 rollout serving -------------------------------------------------------
     # One Deployment per round serves that round's policy; it shares the run's alvarez-run label, so
@@ -684,6 +784,8 @@ class H800Launcher:
 
     def rollout_service_ready(self, run: dict[str, Any], state: dict[str, Any], work: Path) -> bool:
         """Start, watch and publish this round's H800 policy service; True while it answers."""
+        if state["policy_version"] in self.resident_versions:
+            return True  # 上线到 H800: this version's own pod answers the round's rollouts.
         if state.get("resident"):
             weights, _ = self.rollout_weights_for(state)
             if sglang_servable(weights):
@@ -704,9 +806,19 @@ class H800Launcher:
             if backend == "hf":
                 weights = state["policy_path"]
             (serve / "pod.sh").write_text(script.format(work=serve, root=self.root, src=run_dir_src(work)))
-            spec = {"run_id": run_id, "backend": backend, "models": {state["policy_version"]: weights}}
+            spec = {"run_id": run_id, "backend": backend, "models": {state["policy_version"]: weights},
+                    "sglang_memory": SGLANG_MEMORY}
             if weights == merged:
                 spec["merged_copy"] = merged  # The only path stop_rollout_service may delete.
+            try:
+                cards = tensor_parallel_size(weights)
+            except ValueError as exc:
+                self.fail(run_id, work.parent, f"H800 rollout service: cannot size pod: {exc}")
+                return False
+            if cards != 1:
+                spec["cards"] = cards
+                if backend == "sglang":
+                    spec["sglang_args"] = ["--tp-size", str(cards)]
             (serve / "spec.json").write_text(json.dumps(spec, indent=2))
             self.apply_rollout_service(run_id, name, serve)
             self.agent.log(run_id, f"{work.name}: created {backend} rollout service {name} for {state['policy_version']}")
@@ -743,9 +855,18 @@ class H800Launcher:
             token.write_text(secrets.token_urlsafe(32))
             (serve / "pod.sh").write_text(SGLANG_POD_SCRIPT.format(work=serve, root=self.root, src=run_dir / "src"))
             (serve / "next.json").write_text(json.dumps(wanted))
-            (serve / "spec.json").write_text(json.dumps(
-                {"run_id": run_id, "backend": "sglang", "resident": True, "models": {wanted["version"]: weights}},
-                indent=2))
+            # Sized once from the base policy: every round of a run serves weights of the same shape.
+            try:
+                cards = tensor_parallel_size(weights)
+            except ValueError as exc:
+                self.fail(run_id, run_dir, f"H800 rollout service: cannot size pod: {exc}")
+                return False
+            spec = {"run_id": run_id, "backend": "sglang", "resident": True,
+                    "models": {wanted["version"]: weights}, "sglang_memory": SGLANG_MEMORY}
+            if cards != 1:
+                spec["cards"] = cards
+                spec["sglang_args"] = ["--tp-size", str(cards)]
+            (serve / "spec.json").write_text(json.dumps(spec, indent=2))
             self.apply_resident_rollout(run_id, name, serve)
             self.agent.log(run_id, f"{work.name}: created resident sglang rollout service {name} for {wanted['version']}")
             return False
@@ -795,7 +916,8 @@ class H800Launcher:
     def apply_resident_rollout(self, run_id: str, name: str, serve: Path) -> None:
         (serve / "ready.json").unlink(missing_ok=True)  # The new pod announces its own port.
         self.kube("apply", "-f", "-", stdin=json.dumps(deployment_manifest(
-            self.template(), name, run_id, serve / "pod.sh", rollout_probes(serve))))
+            self.template(), name, run_id, serve / "pod.sh", rollout_probes(serve),
+            cards=self._spec_cards(serve))))
 
     def stop_resident_rollout(self, run_id: str, run_dir: Path) -> None:
         """Remove the run's resident rollout service (fallback rounds start fresh from round state)."""
@@ -806,8 +928,15 @@ class H800Launcher:
         for name in ("spec.json", "next.json", "current.json", "ready.json", "token"):
             (serve / name).unlink(missing_ok=True)
 
+    @staticmethod
+    def _spec_cards(work: Path) -> int:
+        """Cards the pod's spec.json asks for; 1 for specs written before multi-card serving."""
+        spec = work / "spec.json"
+        return json.loads(spec.read_text()).get("cards", 1) if spec.exists() else 1
+
     def apply_rollout_service(self, run_id: str, name: str, serve: Path) -> None:
-        self.kube("apply", "-f", "-", stdin=json.dumps(deployment_manifest(self.template(), name, run_id, serve / "pod.sh")))
+        self.kube("apply", "-f", "-", stdin=json.dumps(deployment_manifest(
+            self.template(), name, run_id, serve / "pod.sh", cards=self._spec_cards(serve))))
 
     def stop_rollout_service(self, run_id: str, work: Path) -> None:
         name = self.rollout_service_name(run_id, work)
@@ -877,6 +1006,120 @@ class H800Launcher:
         self.agent.finish(run_id, False, {"error": message[:500], "accelerator": "h800"}, None)
         (run_dir / "DONE").write_text("failed\n")
 
+    # --- resident H800 deployments ----------------------------------------------------
+    # A version the console put online on H800: one pod serves it until withdrawn, and evaluations of
+    # that version and its rollout rounds reuse its endpoint instead of deploying their own pod.
+
+    def deployment_dirs(self) -> dict[str, Path]:
+        if not self.deployment_root.is_dir():
+            return {}
+        return {unquote(path.name): path for path in self.deployment_root.iterdir() if path.is_dir()}
+
+    @staticmethod
+    def deployment_pod_name(version: str) -> str:
+        return "alvarez-serve-" + hashlib.sha256(version.encode()).hexdigest()[:12]
+
+    def deployment_work(self, version: str) -> Path:
+        return self.deployment_root / quote(version, safe="")
+
+    def start_deployment(self, version: str) -> None:
+        work = self.deployment_work(version)
+        work.mkdir(parents=True)
+        try:
+            self.snapshot_source(work)  # The pod reads this code over CFS, like a run's pod does.
+            path = self.serving_model(version)
+            entry = {"path": str(path), "backend": "sglang" if sglang_servable(path) else "hf"}
+            if sglang_mergeable(path):
+                entry = {"path": str(path), "backend": "sglang", "merged_copy": str(work / "merged")}
+            token = work / "token"
+            token.touch(mode=0o600)
+            token.write_text(secrets.token_urlsafe(32))
+            script = SGLANG_POD_SCRIPT if entry["backend"] == "sglang" else SERVE_POD_SCRIPT
+            (work / "pod.sh").write_text(script.format(work=work, root=self.root, src=work / "src"))
+            spec = {"models": {version: entry}, "sglang_memory": SGLANG_MEMORY}
+            # Sized like an evaluation pod: the cards this model's weights need leave room for KV cache.
+            cards = tensor_parallel_size(entry["path"])
+            if cards != 1:
+                spec["cards"] = cards
+                if entry["backend"] == "sglang":
+                    spec["sglang_args"] = ["--tp-size", str(cards)]
+            (work / "spec.json").write_text(json.dumps(spec, indent=2))
+            self.apply_deployment_pod(version, work, cards)
+        except Exception as exc:
+            log.exception("deployment %s: staging failed", version)
+            (work / "FAILED").write_text(f"H800 model staging failed: {exc}\n")
+            return
+        log.info("deployment %s: %s pod created", version, entry["backend"])
+
+    def apply_deployment_pod(self, version: str, work: Path, cards: int = 1) -> None:
+        name = self.deployment_pod_name(version)
+        (work / "ready.json").unlink(missing_ok=True)  # The new pod announces its own port.
+        # The pod name doubles as the run label: a version string is not a valid label value.
+        self.kube("apply", "-f", "-", stdin=json.dumps(deployment_manifest(
+            self.template(), name, name, work / "pod.sh", rollout_probes(work), cards=cards)))
+
+    def report_deployment(self, version: str, endpoint: str | None, error: str | None = None) -> None:
+        token = self.deployment_work(version) / "token"
+        self._ignore_missing("PUT", f"/internal/v1/deployments/{quote(version, safe='')}/endpoint", {
+            "endpoint": endpoint, "error": error,
+            "token": (token.read_text().strip() if endpoint is not None and token.exists() else None)})
+        log.info("deployment %s: %s", version, endpoint or ("failed: " + (error or "")[:200]))
+
+    def advance_deployment(self, row: dict[str, Any], work: Path) -> None:
+        version, name = row["model_version"], self.deployment_pod_name(row["model_version"])
+        if (work / "FAILED").exists():
+            # Report once and keep the pod gone; asking again from the console starts a fresh one.
+            if not row["error"]:
+                self.report_deployment(version, None, (work / "FAILED").read_text()[-1500:])
+                self.kube("delete", "deployment", name, "--ignore-not-found", "--wait=false")
+            return
+        if not (work / "spec.json").exists():
+            return  # Staging was interrupted: the next tick starts it again.
+        if not self.kube("get", "deployment", name, "--ignore-not-found", "-o", "name").strip():
+            self.apply_deployment_pod(version, work, self._spec_cards(work))
+            log.info("deployment %s: recreated missing pod %s", version, name)
+            return
+        if self.restarts(name) > MAX_CONTAINER_RESTARTS:
+            (work / "FAILED").write_text(
+                f"H800 model service restarted more than {MAX_CONTAINER_RESTARTS} times; see {work}/run.log\n")
+            return
+        token = (work / "token").read_text().strip()
+        endpoint = self.serving_endpoint(f"gpu-be-label={name}", work)
+        target = endpoint if endpoint is not None and self.healthy(endpoint, token) else None
+        # A pending pod says nothing: the console shows 部署中 while requested. Only changes are sent.
+        if target != row["endpoint"]:
+            self.report_deployment(version, target)
+
+    def stop_deployment(self, version: str, work: Path) -> None:
+        self.kube("delete", "deployment", self.deployment_pod_name(version), "--ignore-not-found", "--wait=false")
+        shutil.rmtree(work, ignore_errors=True)  # Including a merged adapter copy it made.
+        log.info("deployment %s: withdrawn; pod deleted", version)
+
+    def tick_deployments(self) -> None:
+        rows = {row["model_version"]: row for row in self.cp.call("GET", "/internal/v1/deployments/h800")}
+        # Versions answering from a resident deployment serve their own trials, so an evaluation of them
+        # needs no pod and a rollout round of them needs no per-round service. Only published (healthy)
+        # ones count: before that, trials would queue with nothing to claim them.
+        self.resident_versions = {row["model_version"] for row in rows.values() if row["endpoint"]}
+        for version, work in self.deployment_dirs().items():
+            try:
+                if version not in rows:
+                    self.stop_deployment(version, work)
+                    continue
+                requested = work / "requested.json"
+                if requested.exists() and rows[version]["requested_epoch"] > json.loads(requested.read_text()):
+                    self.stop_deployment(version, work)  # Asked again: a fresh pod replaces this one.
+                    continue
+                self.advance_deployment(rows[version], work)
+            except Exception:
+                log.exception("deployment %s: step failed; retrying next tick", version)
+        for version, row in rows.items():
+            work = self.deployment_work(version)
+            if not work.exists():
+                self.start_deployment(version)
+                if work.is_dir():
+                    (work / "requested.json").write_text(json.dumps(row["requested_epoch"]))
+
     # --- H800 evaluation serving ------------------------------------------------------
     # Deployments are labelled alvarez-run=<eval_id>, so delete_deployment() serves both kinds.
 
@@ -908,9 +1151,15 @@ class H800Launcher:
 
     @staticmethod
     def model_dirs(work: Path) -> list[Path]:
-        """An evaluation's per-model serving directories (empty for legacy single-pod evaluations)."""
+        """An evaluation's per-model serving directories (empty when every model is served elsewhere)."""
         models = work / "models"
         return sorted(path for path in models.iterdir() if (path / "spec.json").is_file()) if models.is_dir() else []
+
+    @staticmethod
+    def per_model(work: Path) -> bool:
+        """Staged one pod per model; a legacy single-pod evaluation's spec has no ``pods`` key."""
+        spec = work / "spec.json"
+        return spec.exists() and json.loads(spec.read_text()).get("pods") == "per-model"
 
     @staticmethod
     def model_pod_name(eval_id: str, index: int) -> str:
@@ -921,7 +1170,8 @@ class H800Launcher:
         name = self.model_pod_name(eval_id, spec["index"])
         (model_work / "ready.json").unlink(missing_ok=True)  # The new pod announces its own port.
         self.kube("apply", "-f", "-", stdin=json.dumps(deployment_manifest(
-            self.template(), name, eval_id, model_work / "pod.sh", rollout_probes(model_work))))
+            self.template(), name, eval_id, model_work / "pod.sh", rollout_probes(model_work),
+            cards=spec.get("cards", 1))))
         return name
 
     def apply_serving(self, eval_id: str, work: Path) -> str:
@@ -929,7 +1179,8 @@ class H800Launcher:
         name = f"alvarez-eval-{eval_id.removeprefix('eval_')[:12]}"
         models = len(json.loads((work / "spec.json").read_text())["models"]) if (work / "spec.json").exists() else 1
         self.kube("apply", "-f", "-", stdin=json.dumps(deployment_manifest(
-            self.template(), name, eval_id, work / "pod.sh", rollout_probes(work, models))))
+            self.template(), name, eval_id, work / "pod.sh", rollout_probes(work, models),
+            cards=self._spec_cards(work))))
         return name
 
     def start_serving(self, evaluation: dict[str, Any]) -> None:
@@ -940,9 +1191,11 @@ class H800Launcher:
         eval_id = evaluation["eval_id"]
         work = self.serving_root / eval_id
         work.mkdir(parents=True)
+        # A version already online on H800 serves these trials from its own pod; it gets no second one.
+        versions = [version for version in evaluation["model_versions"] if version not in self.resident_versions]
         try:
             self.snapshot_source(work)
-            for index, version in enumerate(evaluation["model_versions"]):
+            for index, version in enumerate(versions):
                 path = self.serving_model(version)
                 entry = {"path": str(path), "backend": "sglang" if sglang_servable(path) else "hf"}
                 if sglang_mergeable(path):
@@ -955,11 +1208,23 @@ class H800Launcher:
                 token.write_text(secrets.token_urlsafe(32))
                 script = SGLANG_POD_SCRIPT if entry["backend"] == "sglang" else SERVE_POD_SCRIPT
                 (model_work / "pod.sh").write_text(script.format(work=model_work, root=self.root, src=work / "src"))
-                (model_work / "spec.json").write_text(json.dumps(
-                    {"eval_id": eval_id, "index": index, "model_version": version, "models": {version: entry},
-                     "sglang_memory": 0.8,  # The pod's card is this model's alone.
-                     # Greedy reruns agree 97.9% by default, 100% with this at 11.4 req/s vs 13.9 (sglang-eval-parity-20261124).
-                     "sglang_args": ["--enable-deterministic-inference"]}, indent=2))
+                # Weights larger than one card's reservation are split across cards; the pod then asks
+                # for that many. sglang shards the model with --tp-size, HF with its own device_map="auto".
+                # Always the registered path: a merged_copy is only written once the pod runs, and it
+                # comes out the size of the adapter's base model anyway.
+                cards = tensor_parallel_size(entry["path"])
+                spec = {"eval_id": eval_id, "index": index, "model_version": version, "models": {version: entry},
+                        "sglang_memory": 0.8,  # The pod's cards are this model's alone.
+                        # Collection runs ask a base model for thought-action-v1; a checkpoint refuses
+                        # any format but the one it was trained on (sglang_adapter enforces that).
+                        **({"output_format": evaluation["output_format"]} if evaluation.get("output_format") else {}),
+                        # Greedy reruns agree 97.9% by default, 100% with this at 11.4 req/s vs 13.9 (sglang-eval-parity-20261124).
+                        "sglang_args": ["--enable-deterministic-inference"]}
+                if cards != 1:
+                    spec["cards"] = cards
+                    if entry["backend"] == "sglang":
+                        spec["sglang_args"] = [*spec["sglang_args"], "--tp-size", str(cards)]
+                (model_work / "spec.json").write_text(json.dumps(spec, indent=2))
                 self.apply_model_pod(eval_id, model_work)
             # Written last: a directory without spec.json is an interrupted start (see tick_evaluations).
             (work / "spec.json").write_text(json.dumps(
@@ -968,8 +1233,7 @@ class H800Launcher:
             log.exception("evaluation %s: staging failed", eval_id)
             self.serving_failed(eval_id, work, f"H800 model staging failed: {exc}")
             return
-        log.info("evaluation %s: created %d model pods for %s", eval_id, len(evaluation["model_versions"]),
-                 evaluation["model_versions"])
+        log.info("evaluation %s: created %d model pods for %s", eval_id, len(versions), versions)
 
     def serving_model(self, version: str) -> Path:
         """CFS path of a registered model: the launcher's own original, else a copy from the 4090."""
@@ -984,7 +1248,7 @@ class H800Launcher:
         return self.stage_model(path)
 
     def advance_serving(self, evaluation: dict[str, Any], work: Path) -> None:
-        if not self.model_dirs(work):
+        if not self.per_model(work):
             return self.advance_single_pod(evaluation, work)
         eval_id = evaluation["eval_id"]
         published = evaluation.get("model_endpoints") or {}
@@ -1061,12 +1325,14 @@ class H800Launcher:
     def stop_serving(self, eval_id: str, work: Path, reason: str) -> None:
         self.delete_deployment(eval_id)  # Every model pod: they share the evaluation's alvarez-run label.
         model_dirs = self.model_dirs(work)
-        if model_dirs:
+        if self.per_model(work):
             for model_work in model_dirs:
                 version = json.loads((model_work / "spec.json").read_text())["model_version"]
                 self._ignore_missing("PUT", f"/internal/v1/evaluations/{eval_id}/version-endpoint",
                                      {"model_version": version, "endpoint": None, "token": None})
                 (model_work / "token").unlink(missing_ok=True)
+            # A model served by its own resident deployment keeps that endpoint; only a pod this
+            # evaluation started is withdrawn above.
         else:
             self._ignore_missing("PUT", f"/internal/v1/evaluations/{eval_id}/model-endpoint",
                                  {"endpoint": None, "token": None})
@@ -1157,7 +1423,7 @@ def run_pod(run_dir: Path) -> None:
         metrics = train(run["algorithm"], spec["base_model"], rows, spec["output_dir"],
                         **train_options(run["config"], run["algorithm"]), checkpoint_dir=spec.get("checkpoint_dir"),
                         save_every=spec.get("save_every"),
-                        sampling_temperature=spec.get("sampling_temperature"),
+                        sampling_temperature=spec.get("sampling_temperature"), cards=spec.get("cards", 1),
                         compute_old_logprob=run["algorithm"] != "sft", on_step=on_step)
     except Exception:
         (run_dir / "FAILED").write_text(traceback.format_exc())

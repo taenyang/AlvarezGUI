@@ -16,6 +16,7 @@ import statistics
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError
@@ -34,6 +35,8 @@ POLICY_ALGORITHMS = {"grpo", "dapo", "dr_grpo", "gigpo"}
 # with its seed instead of being dropped from the group baseline.
 # ponytail: fixed attempt count, make it a TrainingConfig knob if runs need different budgets.
 MAX_ROLLOUT_ATTEMPTS = 3
+# Parallel screenshot downloads when building a round's rows; one at a time took ~53 ms each (760 in 40 s).
+DOWNLOAD_THREADS = 16
 
 
 class RunCanceled(Exception):
@@ -359,10 +362,6 @@ class TrainingAgent:
         config = run["config"]
         base_path = _local_path(run.get("base_model_checkpoint_uri"), "base model")
         run_dir = self.checkpoint_root / run["run_id"]
-        policy_path = Path(base_path) / "policy_config.json"
-        policy = json.loads(policy_path.read_text()) if policy_path.is_file() else {}
-        if run["algorithm"] != "sft" and policy.get("output_format", "action-v1") != "action-v1":
-            raise ValueError("structured checkpoints currently require SFT")
         if run["algorithm"] == "sft" or (run["algorithm"] in POLICY_ALGORITHMS and run.get("dataset_version")):
             rows = load_dataset(_local_path(run.get("dataset_source"), "dataset"))
             self.log(run["run_id"], f"offline {run['algorithm']} on {len(rows)} rows")
@@ -425,7 +424,7 @@ class TrainingAgent:
 
     def queue_evaluation(self, run: dict[str, Any], version: str) -> None:
         config = run["config"]
-        tasks = config.get("eval_tasks") or config.get("tasks")
+        tasks = config.get("eval_tasks")  # Never the training pool: train and evaluation sets stay apart.
         if config.get("eval_trials") and tasks:
             evaluation = self.cp.call(
                 "POST",
@@ -439,6 +438,7 @@ class TrainingAgent:
                     "seed": config.get("seed", 0),
                     "run_id": run["run_id"],
                     "runtime_backend": run.get("runtime_backend", "firecracker"),
+                    "accelerator": "h800",  # Post-training evaluation always runs on H800, whatever trained.
                 },
                 {"Idempotency-Key": f"{run['run_id']}:auto-eval"},
             )
@@ -531,7 +531,7 @@ class TrainingAgent:
         algorithm = run["algorithm"]
         advantages = step_advantages(rollouts, algorithm, run["config"]["max_steps"], run["config"])
         image_dir = self.work_root / run["run_id"] / f"round-{round_number}"
-        rows = []
+        rows, downloads = [], []
         for rollout in rollouts:
             for step in rollout.get("step_records", []):
                 advantage, loss_weight = advantages.get((rollout["episode_id"], step["step_id"]), (0.0, 0.0))
@@ -541,9 +541,8 @@ class TrainingAgent:
                 if not output.get("raw_output"):
                     continue  # An invalid output the model service did not return text for.
                 image = image_dir / f"{rollout['episode_id']}-{step['step_id']}.png"
-                self.cp.download(
-                    f"/api/v1/episodes/{rollout['episode_id']}/steps/{step['step_id']}/screenshot", image
-                )
+                downloads.append((f"/api/v1/episodes/{rollout['episode_id']}/steps/{step['step_id']}/screenshot",
+                                  image))
                 rows.append({
                     "id": f"{rollout['episode_id']}-step-{step['step_id']}",
                     "episode_id": rollout["episode_id"],
@@ -561,6 +560,8 @@ class TrainingAgent:
                     # Unparseable completions are trainable only as penalized policy steps, never as SFT.
                     **({"invalid_output": True} if output.get("invalid") else {}),
                 })
+        with ThreadPoolExecutor(DOWNLOAD_THREADS) as pool:
+            list(pool.map(lambda item: self.cp.download(*item), downloads))  # list() re-raises a failed download.
         self.log(run["run_id"], f"round {round_number}: {len(rows)} training rows from {len(rollouts)} rollouts")
         return rows
 
@@ -671,6 +672,7 @@ def train_options(config: dict[str, Any], algorithm: str | None = None) -> dict[
         "clip_epsilon_high": (config.get("clip_epsilon_high") if config.get("clip_epsilon_high") is not None
                               else ALGORITHM_PRESETS.get(algorithm, {}).get("clip_epsilon_high")),
         "group_size": config["group_size"],
+        "max_grad_norm": config.get("max_grad_norm"),
     }
 
 

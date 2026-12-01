@@ -55,7 +55,8 @@ const fmt = {
     return `${v.toFixed(i ? 1 : 0)} ${units[i]}`;
   },
   time: (v) => (v ? new Date(v).toLocaleString() : "–"),
-  short: (id) => (id ? (id.length > 22 ? `${id.slice(0, 14)}…${id.slice(-6)}` : id) : "–"),
+  // Hex ids (run_<32 hex>, eval_…) are shortened; readable run ids (algorithm_data_time) stay whole.
+  short: (id) => (id ? (id.length > 22 && /[0-9a-f]{32}$/.test(id) ? `${id.slice(0, 14)}…${id.slice(-6)}` : id) : "–"),
 };
 
 // Status always ships as dot + text label, never color alone.
@@ -226,6 +227,16 @@ function idempotencyKey() {
 
 // ---------------------------------------------------------------- charts
 
+// Average consecutive points in chunks of `size`, keyed by each chunk's last step.
+function chunkMean(points, size) {
+  const out = [];
+  for (let i = 0; i < points.length; i += size) {
+    const chunk = points.slice(i, i + size);
+    out.push([chunk[chunk.length - 1][0], chunk.reduce((sum, p) => sum + p[1], 0) / chunk.length]);
+  }
+  return out;
+}
+
 // Single-series line chart with crosshair tooltip. Small multiples keep one y-axis per chart.
 function lineChart(title, points, { format = (v) => fmt.num(v, 4), xLabel = "step" } = {}) {
   const width = 360, height = 180, pad = { l: 46, r: 12, t: 8, b: 22 };
@@ -295,13 +306,14 @@ function rateBars(rows) {
 
 function actionOverlay(action) {
   if (!action || !["tap", "swipe"].includes(action.type)) return null;
-  const svg = h("svg", { viewBox: "0 0 720 1280", preserveAspectRatio: "none" });
+  // Model coordinates are normalized 0..999 on both axes, so the overlay stretches with the screenshot.
+  const svg = h("svg", { viewBox: "0 0 1000 1000", preserveAspectRatio: "none" });
   if (action.type === "tap") {
-    svg.append(h("circle", { cx: action.x, cy: action.y, r: 34, fill: "none", stroke: "#fff", "stroke-width": 10 }));
-    svg.append(h("circle", { cx: action.x, cy: action.y, r: 34, fill: "rgba(208,59,59,0.25)", stroke: "#d03b3b", "stroke-width": 6 }));
+    svg.append(h("circle", { cx: action.x, cy: action.y, r: 34, fill: "none", stroke: "#fff", "stroke-width": 10, "vector-effect": "non-scaling-stroke" }));
+    svg.append(h("circle", { cx: action.x, cy: action.y, r: 34, fill: "rgba(208,59,59,0.25)", stroke: "#d03b3b", "stroke-width": 6, "vector-effect": "non-scaling-stroke" }));
   } else {
-    svg.append(h("line", { x1: action.x1, y1: action.y1, x2: action.x2, y2: action.y2, stroke: "#fff", "stroke-width": 14, "stroke-linecap": "round" }));
-    svg.append(h("line", { x1: action.x1, y1: action.y1, x2: action.x2, y2: action.y2, stroke: "#d03b3b", "stroke-width": 8, "stroke-linecap": "round" }));
+    svg.append(h("line", { x1: action.x1, y1: action.y1, x2: action.x2, y2: action.y2, stroke: "#fff", "stroke-width": 14, "stroke-linecap": "round", "vector-effect": "non-scaling-stroke" }));
+    svg.append(h("line", { x1: action.x1, y1: action.y1, x2: action.x2, y2: action.y2, stroke: "#d03b3b", "stroke-width": 8, "stroke-linecap": "round", "vector-effect": "non-scaling-stroke" }));
     svg.append(h("circle", { cx: action.x2, cy: action.y2, r: 20, fill: "#d03b3b" }));
   }
   return svg;
@@ -432,6 +444,14 @@ function modelTable(models, service, byRun, { checkpoints = false, grouped = fal
       ? (loaded.has(m.version) ? badge("READY")
         : h("span", { class: "muted" }, offline.has(m.version) ? "已下线" : grouped ? "未加载" : "未上线"))
       : h("span", { class: "muted" }, "不适用") },
+    { label: "H800", render: (m) => {
+      // A resident H800 service the console keeps for this version; independent of the 4090 service,
+      // and evaluations of the version reuse it instead of deploying a pod.
+      if (grouped) return h("span", { class: "muted" }, "–");
+      if (m.h800_error) return h("span", { class: "badge critical", title: m.h800_error }, "启动失败");
+      if (m.h800_endpoint) return h("span", { class: "badge good", title: m.h800_endpoint }, "已上线");
+      return h("span", { class: "muted" }, m.h800_requested_at ? "部署中" : "未上线");
+    } },
     { label: "Checkpoint", render: (m) => checkpointCell(m, checkpoints ? null : byRun.get(m.run_id)) },
     { label: "", render: (m) => {
       const buttons = [];
@@ -448,6 +468,20 @@ function modelTable(models, service, byRun, { checkpoints = false, grouped = fal
           () => api(`/api/v1/model-versions/${encodeURIComponent(m.version)}/${isOnline ? "offline" : "online"}`, { method: "POST" }),
           undefined,
           isOnline ? "danger" : "primary",
+        ));
+      }
+      // 上线到 H800 keeps a pod of its own: it serves this version's evaluations and rollout rounds,
+      // next to whatever the 4090 service has loaded.
+      if (m.status !== "RETIRED" && !grouped) {
+        const deployed = Boolean(m.h800_requested_at);
+        buttons.push(actionButton(
+          deployed ? "下线 H800" : "上线到 H800",
+          deployed ? `下线 ${m.version} 的 H800 常驻服务？正在用它评测的 trial 会失败。`
+            : `在 H800 上常驻 ${m.version}？会占一张卡，直到手动下线；之后该版本的评测和 rollout 直接用它。`,
+          () => api(`/api/v1/model-versions/${encodeURIComponent(m.version)}/${deployed ? "offline" : "online"}?accelerator=h800`,
+            { method: "POST" }),
+          undefined,
+          deployed ? "danger" : "",
         ));
       }
       if (service.backend === "http" && m.adapter && !checkpoints && m.status !== "RETIRED") {
@@ -647,7 +681,7 @@ const METRIC_LABELS = {
   "train/entropy": ["策略熵 nats/token（训练样本，temperature 1）", "update", (v) => fmt.num(v, 3)],
   "train/grad_norm": ["梯度范数", "update"],
   "train/ratio": ["策略比 ratio", "update"],
-  "train/clipped": ["是否被 clip", "update"],
+  "train/clipped": ["clip 率（每次更新的样本）", "update", (v) => `${(v * 100).toFixed(1)}%`],
   "train/advantage": ["advantage", "update"],
   "train/learning_rate": ["学习率", "update", (v) => Number(v).toExponential(1)],
   "gpu/utilization_percent": ["GPU 利用率 %", "秒", (v) => fmt.num(v, 0)],
@@ -662,10 +696,10 @@ function algorithmLabel(algorithm) {
 // Config knobs each algorithm consumes; the form shows and submits only these.
 const SHARED_KNOBS = ["accelerator", "learning_rate", "epochs", "gradient_accumulation", "batch_size", "cache_preprocessed", "gradient_checkpointing", "max_steps", "checkpoint_every", "eval_trials", "seed"];
 // Policy-algorithm components (training_agent.ALGORITHM_PRESETS); blank keeps the algorithm's preset.
-const COMPONENT_KNOBS = ["advantage_std", "drop_zero_variance_groups", "clip_epsilon_high", "overlong", "overlong_penalty",
+const COMPONENT_KNOBS = ["advantage_std", "drop_zero_variance_groups", "clip_epsilon_high", "max_grad_norm", "overlong", "overlong_penalty",
   "loss_normalization", "loss_normalization_constant", "step_advantage_omega", "step_advantage_gamma", "invalid_output_reward"];
 const ALGORITHM_KNOBS = {
-  sft: ["finetuning_method", "train_merger_mlp", "multiview", "output_format", ...SHARED_KNOBS],
+  sft: ["finetuning_method", "train_merger_mlp", "multiview", ...SHARED_KNOBS],
   grpo: ["finetuning_method", "rounds", "tasks_per_round", "group_size", "temperature", "clip_epsilon", ...SHARED_KNOBS, ...COMPONENT_KNOBS],
 };
 ALGORITHM_KNOBS.dapo = ALGORITHM_KNOBS.dr_grpo = ALGORITHM_KNOBS.gigpo = ALGORITHM_KNOBS.grpo;
@@ -680,6 +714,7 @@ const PRESET_LABELS = {
 };
 const presetSelect = (options) => h("select", {}, h("option", { value: "" }, "按算法默认"),
   options.map(([value, label]) => h("option", { value }, label)));
+const yesNo = (on) => h("select", {}, h("option", { value: "true", selected: on }, "是"), h("option", { value: "false", selected: !on }, "否"));
 
 // Set by "复用配置" on a run detail page and consumed by the next runs page render.
 let pendingRecipe = null;
@@ -748,7 +783,9 @@ function runForm(catalog) {
   const runtimeBackends = catalog.runtime_backends || [catalog.runtime_backend || "firecracker"];
   const defaultBackend = catalog.runtime_backend || runtimeBackends[0];
   const message = h("div");
-  const onlineSets = h("optgroup", { label: "在线题目集" }, catalog.task_sets.map((s) => h(
+  const trainSets = catalog.task_sets.filter((s) => s.purpose === "train");
+  const evalSets = catalog.task_sets.filter((s) => s.purpose === "eval");
+  const onlineSets = h("optgroup", { label: "在线题目集" }, trainSets.map((s) => h(
     "option", { value: `set:${s.name}`, selected: s.name === "sokoban-train" }, taskSetLabel(s))));
   const inputs = {
     algorithm: h("select", {},
@@ -759,9 +796,8 @@ function runForm(catalog) {
       h("option", { value: "sft" }, "SFT（离线数据集）")),
     accelerator: h("select", {}, h("option", { value: "h800" }, "H800（每个实验独立 Pod，可并行）"), h("option", { value: "4090" }, "4090（共用一张卡，一次一个实验）")),
     finetuning_method: h("select", {}, h("option", { value: "full" }, "全参数"), h("option", { value: "lora" }, "LoRA（FP32 adapter）")),
-    train_merger_mlp: h("input", { type: "checkbox" }),
-    multiview: h("input", { type: "checkbox" }),
-    output_format: h("select", {}, h("option", { value: "action-v1" }, "动作 JSON"), h("option", { value: "sokoban-plan-v1" }, "推箱子：棋盘 / 决策 / 动作")),
+    train_merger_mlp: yesNo(true),
+    multiview: yesNo(false),
     runtime_backend: h("select", {}, runtimeBackends.map((backend) => h(
       "option", { value: backend, selected: backend === defaultBackend }, runtimeLabel(backend)))),
     base_model: h("select", {}, modelOptions(models, (m) => h("option", { value: m.version, title: m.adapter ? ADAPTER_HINT : null },
@@ -770,8 +806,8 @@ function runForm(catalog) {
     data: h("select", { required: true }, h("option", { value: "" }, "请选择"), onlineSets,
       h("optgroup", { label: "离线轨迹数据集" }, catalog.datasets.map((d) => h(
         "option", { value: `ds:${d.dataset_version}` }, `${d.dataset_version}（${d.sample_count} 条）`)))),
-    eval_set: h("select", {}, catalog.task_sets.map((s) => h(
-      "option", { value: s.name, selected: s.name === "sokoban-validation" }, taskSetLabel(s)))),
+    eval_set: h("select", {}, evalSets.map((s) => h(
+      "option", { value: s.name, selected: s.name === "sokoban-eval" }, taskSetLabel(s)))),
     rounds: h("input", { type: "number", min: 1, max: 100, value: 20 }),
     tasks_per_round: h("input", { type: "number", min: 1, max: 16, value: 8 }),
     group_size: h("input", { type: "number", min: 2, max: 16, value: 8 }),
@@ -781,10 +817,11 @@ function runForm(catalog) {
     epochs: h("input", { type: "number", min: 1, max: 10, value: 1 }),
     gradient_accumulation: h("input", { type: "number", min: 1, max: 64, value: 16 }),
     batch_size: h("input", { type: "number", min: 1, max: 16, value: 1 }),
-    cache_preprocessed: h("input", { type: "checkbox", checked: true }),
-    gradient_checkpointing: h("input", { type: "checkbox" }),
+    cache_preprocessed: yesNo(true),
+    gradient_checkpointing: yesNo(false),
     clip_epsilon: h("input", { type: "number", min: 0.01, max: 1, step: 0.01, value: 0.2 }),
     clip_epsilon_high: h("input", { type: "number", min: 0.01, max: 1, step: 0.01, placeholder: "按算法默认" }),
+    max_grad_norm: h("input", { type: "number", min: 0.01, max: 1000, step: "any", placeholder: "不裁剪" }),
     advantage_std: presetSelect([["true", "除以组内 std"], ["false", "不除（只减均值）"]]),
     drop_zero_variance_groups: presetSelect([["true", "舍弃"], ["false", "不舍弃"]]),
     overlong: presetSelect([["fail", "当作失败（reward 0）"], ["mask", "屏蔽（不训练，仍计入基线）"], ["penalty", "惩罚（reward 取下面的值）"]]),
@@ -811,6 +848,7 @@ function runForm(catalog) {
       component("advantage_std", "优势除以组内 std", "GRPO 的 (r − mean) / std；不除就是 Dr. GRPO 的 r − mean，避免 reward 方差小的组被放大"),
       component("drop_zero_variance_groups", "舍弃优势全为 0 的组", "组内 reward 全相同时没有梯度。舍弃后它不再占用长度归一化的分母（DAPO 的动态采样，但不补采）"),
       component("clip_epsilon_high", "clip ε 上界", "比值上界为 1 + 这个值，下界仍是 1 − clip ε。留空：DAPO 0.28，其余同 clip ε（对称）"),
+      component("max_grad_norm", "梯度范数裁剪阈值", "每次 optimizer 更新前把梯度 L2 范数裁到这个值；“梯度范数”图仍显示裁剪前的值。留空不裁剪。建议约 3 × 常规梯度范数，只削尖峰：累积 64 时 Dr. GRPO 8、GiGPO 12；累积 16 时 15 / 20"),
       component("overlong", "超长轨迹（到最大步数）", "当作失败：reward 0；屏蔽：不训练，但计入组内基线（DAPO overlong filtering）；惩罚：reward 改为下面的值"),
       component("overlong_penalty", "超长惩罚 reward", "仅在“超长轨迹 = 惩罚”时生效，−1 到 0；无效输出默认 −0.2，未解出 0"),
       component("loss_normalization", "长度归一化", "每步 loss 的权重分母。每条轨迹步数：每条轨迹权重相同；整批总步数：每步权重相同；常数：Dr. GRPO 的 1 / (常数 × 轨迹数)"),
@@ -825,10 +863,11 @@ function runForm(catalog) {
     const backend = inputs.runtime_backend.value;
     const knobs = ALGORITHM_KNOBS[inputs.algorithm.value].filter((key) => !inputs[key].disabled).map((key) => {
       const input = inputs[key];
-      if (input.tagName === "SELECT" && COMPONENT_KNOBS.includes(key)) {
-        return [key, input.value === "" ? null : input.value === "true" ? true : input.value === "false" ? false : input.value];
+      if (input.tagName === "SELECT") {
+        const v = input.value;
+        return [key, v === "true" ? true : v === "false" ? false : v === "" && COMPONENT_KNOBS.includes(key) ? null : v];
       }
-      return [key, input.type === "number" ? (input.value === "" ? null : Number(input.value)) : input.type === "checkbox" ? input.checked : input.value];
+      return [key, input.type === "number" ? (input.value === "" ? null : Number(input.value)) : input.value];
     });
     const body = {
       algorithm: inputs.algorithm.value,
@@ -856,9 +895,8 @@ function runForm(catalog) {
   field("数据集", inputs.data, "在线算法选题目集：每轮从中抽题，在真实 Android 上采样。选轨迹数据集则离线训练。SFT 只能选轨迹数据集"),
   knob("finetuning_method", "微调方式", "全参数：最近几个在线实验都用它。LoRA：rank 16 / alpha 32，只训语言侧注意力层，FP32 adapter，lr 1e-5 时 clip 比例约 45%，需要更小的学习率；在线算法每轮把 adapter 合并成完整权重再用 sglang 采样"),
   knob("train_merger_mlp", "全量训练视觉 merger", "仅 LoRA；额外全量训练视觉-语言投影层（MiniCPM-V：model.merger.mlp.0，约 2,597 万参数；Qwen3-VL：model.visual.merger）"),
-  knob("multiview", "双视图输入", "完整截图 + 棋盘裁剪两张图；推理时按 checkpoint 的配置自动使用"),
-  knob("output_format", "输出协议", "必须与数据集一致。结构化输出多出棋盘和决策文本，执行器仍只执行其中的 action"),
-  field("评测题目集", inputs.eval_set, "训练结束后自动评测用，最多 48 题。要和训练题目集不同，否则测不出泛化；选训练集时默认换成 sokoban-validation"),
+  knob("multiview", "双视图输入", "仅推箱子数据：完整截图 + 屏幕中部棋盘区域的固定裁剪两张图，视觉 token 约翻倍；推理时按 checkpoint 的配置自动使用"),
+  field("评测题目集", inputs.eval_set, "训练结束后自动评测用，只能选评测题目集；选好训练题目集后默认换成同一类的评测集"),
   knob("rounds", "轮数", "每轮：用上一轮的策略采样、再训练一次，最多 100 轮。每道题练到的次数 = 轮数 × 每轮题目数 ÷ 题目集大小，默认 20 × 8 ÷ 48 ≈ 3.3 次；想多练同一批题就缩小题目集或加轮数。H800 上每轮 4 题约 10 分钟，8 题约 15–20 分钟（估计），实际随题目和步数变化"),
   knob("tasks_per_round", "每轮题目数", "按 seed 洗牌后依次取题，题目集做完一遍才会重复，最多 16。每轮 rollout 数 = 题目数 × group size，默认 8 × 8 = 64。题少则每次更新只来自几道题、噪声大；题多则每轮更慢、两次采样之间策略改得更多"),
   knob("group_size", "每组 rollout 数 (group size)", "同一道题采样几次，advantage 在组内比较。组内 reward 全相同时这组不参与训练；8 比 4 更容易出现成功和失败混在一组"),
@@ -880,6 +918,8 @@ function runForm(catalog) {
   const syncAlgorithm = () => {
     const visible = new Set(ALGORITHM_KNOBS[inputs.algorithm.value]);
     if (inputs.finetuning_method.value !== "lora") visible.delete("train_merger_mlp");
+    // The second view is a fixed crop of where the Sokoban board sits; on any other screen it is noise.
+    if (!/^(ds|set):sokoban/.test(inputs.data.value)) visible.delete("multiview");
 
     // Disabled controls skip validation, so a hidden knob can never block submit.
     for (const [key, label] of Object.entries(knobLabels)) label.hidden = inputs[key].disabled = !visible.has(key);
@@ -893,10 +933,11 @@ function runForm(catalog) {
   };
   inputs.algorithm.addEventListener("change", syncAlgorithm);
   inputs.finetuning_method.addEventListener("change", syncAlgorithm);
-  // Default the evaluation set to the held-out split of the chosen pool, else the pool itself.
+  inputs.data.addEventListener("change", syncAlgorithm);
+  // Default the evaluation set to the pool's counterpart (sokoban-train -> sokoban-eval).
   inputs.data.addEventListener("change", () => {
     const name = inputs.data.value.startsWith("set:") ? inputs.data.value.slice(4) : null;
-    const evalName = name === "sokoban-train" ? "sokoban-validation" : name;
+    const evalName = name?.replace(/-train$/, "-eval");
     if ([...inputs.eval_set.options].some((option) => option.value === evalName)) inputs.eval_set.value = evalName;
   });
   syncAlgorithm();
@@ -914,7 +955,6 @@ function runForm(catalog) {
       // Blank is meaningful only where the input says so (placeholder); elsewhere keep the default.
       if (value === null) { if (inputs[key].placeholder) inputs[key].value = ""; continue; }
       const input = inputs[key];
-      if (input.type === "checkbox") { input.checked = Boolean(value); continue; }
       input.value = typeof value === "boolean" ? String(value) : value;
       if (input.type === "number" ? Number(input.value) !== Number(value) : input.value !== String(value)) {
         missing.push(`${key}=${value}`);
@@ -938,12 +978,20 @@ async function runDetailPage(runId) {
   await poll(async () => {
     const [run, metrics, rollouts] = await Promise.all([
       api(`/api/v1/training/runs/${runId}`),
-      api(`/api/v1/training/runs/${runId}/metrics`),
-      api(`/api/v1/training/runs/${runId}/rollouts`),
+      api(`/api/v1/training/runs/${runId}/metrics?max_points=500`),
+      api(`/api/v1/training/runs/${runId}/rollouts?actions_only=true`),
     ]);
     const evals = await Promise.all(run.evaluations.map((id) => api(`/api/v1/evaluations/${id}`)));
     const active = ["QUEUED", "RUNNING"].includes(run.status);
     const series = metrics.series;
+    // train/clipped is 0/1 per sample (one step each); show the fraction per optimizer update. The server
+    // may already have averaged runs of samples (max_points), so chunk by the samples left per update.
+    const clipped = series["train/clipped"];
+    if (clipped) {
+      const perUpdate = (run.config.gradient_accumulation || 1) * (run.config.batch_size || 1);
+      const perPoint = (clipped[clipped.length - 1][0] - clipped[0][0] + 1) / clipped.length;
+      series["train/clipped"] = chunkMean(clipped, Math.max(1, Math.round(perUpdate / perPoint)));
+    }
     const names = Object.keys(METRIC_LABELS).filter((name) => series[name]);
     const extra = Object.keys(series).filter((name) => !METRIC_LABELS[name]);
     root.replaceChildren(
@@ -1009,6 +1057,7 @@ function rolloutBrowser(rollouts) {
 
 async function dataPage() {
   const catalog = await api("/api/v1/catalog");
+  const viewer = h("div");
   view.replaceChildren(
     pageHeading("DATA REGISTRY / 02", "数据管理", "SFT 使用离线轨迹数据集；在线策略算法 每轮从题目集抽题在线 rollout，训练后在评测题目集上自动评测。"),
     h("h3", {}, "离线轨迹数据集"),
@@ -1018,18 +1067,64 @@ async function dataPage() {
       { label: "样本数", num: true, render: (d) => fmt.num(d.sample_count, 0) },
       { label: "来源", render: (d) => h("span", { class: "mono" }, d.source) },
       { label: "注册时间", render: (d) => fmt.time(d.created_at) },
-    ], catalog.datasets)),
+    ], catalog.datasets, (d) => datasetViewer(viewer, d.dataset_version))),
+    viewer,
     h("h3", {}, "题目集"),
     h("div", { class: "card" },
-      h("p", { class: "muted" }, "单次评测最多 48 题；训练和评测应选不同 split，避免在训练题上评测。"),
+      h("p", { class: "muted" }, "训练题目集只能用于训练，评测题目集只能用于评测（含训练后的自动评测）；题数不设上限。"),
       table([
         { label: "名称", render: (s) => h("span", { class: "mono" }, s.name) },
         { label: "说明", key: "label" },
-        { label: "用途", render: () => "训练 / 评测" },
-        { label: "题目", render: (s) => h("details", {}, h("summary", {}, `${s.tasks.length} 题`),
-          h("div", { class: "mono" }, s.tasks.map((t) => t.app_image).join(", "))) },
+        { label: "用途", render: (s) => (s.purpose === "train" ? "训练" : "评测") },
+        { label: "题目", render: (s) => taskSetDetails(s) },
       ], catalog.task_sets)),
   );
+}
+
+// Every field of each sample; the image loads through the control plane, so it works for GPU-host paths.
+async function datasetViewer(root, version, offset = 0, limit = 20) {
+  root.replaceChildren(h("p", { class: "muted" }, "加载中…"));
+  let page;
+  try { page = await api(`/api/v1/datasets/${encodeURIComponent(version)}/rows?offset=${offset}&limit=${limit}`); } catch (error) {
+    root.replaceChildren(h("div", { class: "card error-text" }, `读取数据集失败：${error.message}`)); return;
+  }
+  const last = Math.min(offset + limit, page.total);
+  const pager = h("div", { class: "row" },
+    h("strong", { class: "mono" }, version), h("span", { class: "muted" }, `第 ${page.total ? offset + 1 : 0}–${last} 条 / 共 ${page.total} 条`),
+    h("button", { disabled: offset === 0, onclick: () => datasetViewer(root, version, Math.max(0, offset - limit), limit) }, "上一页"),
+    h("button", { disabled: last >= page.total, onclick: () => datasetViewer(root, version, offset + limit, limit) }, "下一页"),
+    h("button", { onclick: () => root.replaceChildren() }, "收起"));
+  const base = `/api/v1/datasets/${encodeURIComponent(version)}/rows`;
+  root.replaceChildren(h("h3", {}, "数据集内容"), pager, h("div", { class: "samples" }, page.rows.map((row) => {
+    const { index, image, conversations, ...rest } = row;
+    return h("div", { class: "card step" },
+      h("div", { class: "shot" }, image ? h("img", { src: `${base}/${index}/image`, alt: `样本 ${index} 截图`, loading: "lazy", title: image }) : h("div", { class: "thumb" })),
+      h("dl", { class: "kv" },
+        h("dt", {}, "#"), h("dd", {}, String(index)),
+        (conversations || []).map((c) => [h("dt", {}, c.role), h("dd", { class: "mono" }, typeof c.content === "string" ? c.content : JSON.stringify(c.content))]),
+        Object.entries(rest).map(([key, value]) => [h("dt", {}, key), h("dd", { class: "mono" },
+          key === "board" && Array.isArray(value) ? h("pre", {}, value.join("\n"))
+            : typeof value === "object" && value !== null ? JSON.stringify(value) : String(value))]),
+        image ? [h("dt", {}, "image"), h("dd", { class: "mono" }, image)] : null));
+  })));
+  root.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+// Task list with each level's board, fetched when the set is first opened.
+function taskSetDetails(set) {
+  const body = h("div", { class: "muted" }, "加载中…");
+  let loaded = false;
+  return h("details", { ontoggle: async (event) => {
+    if (!event.target.open || loaded) return;
+    loaded = true;
+    try {
+      const full = await api(`/api/v1/task-sets/${encodeURIComponent(set.name)}`);
+      body.replaceChildren(h("div", { class: "checks" }, full.tasks.map((t) => h("div", { class: "card" },
+        h("div", { class: "mono" }, t.app_image),
+        t.board ? h("pre", { class: "mono" }, t.board.join("\n")) : null))));
+      body.className = "";
+    } catch (error) { body.replaceChildren(`读取失败：${error.message}`); loaded = false; }
+  } }, h("summary", {}, `${set.tasks.length} 题`), body);
 }
 
 // ---------------------------------------------------------------- evaluations
@@ -1071,18 +1166,19 @@ function evalForm(catalog) {
   const modelBoxes = models.map((m) => h("input", { type: "checkbox", value: m.version, checked: m === formal[formal.length - 1] }));
   const boxes = (rows) => h("div", { class: "checks" }, rows.map((m) => h("label", {}, modelBoxes[models.indexOf(m)], modelLabel(m))));
   const checkpoints = models.filter((m) => m.kind === "checkpoint");
-  const evalSets = catalog.task_sets;
-  const taskSelect = h("select", {},
-    h("optgroup", { label: "单个任务" }, catalog.tasks.map((t, i) => h("option", { value: `task:${i}` }, `${t.label}（${t.app_image}）`))),
-    evalSets.length ? h("optgroup", { label: "题目集" }, evalSets.map((s) => h(
-      "option", { value: `set:${s.name}`, selected: s.name === "sokoban-validation" }, taskSetLabel(s)))) : null);
-  const selectedTasks = () => (taskSelect.value.startsWith("set:")
-    ? evalSets.find((s) => s.name === taskSelect.value.slice(4)).tasks
-    : [catalog.tasks[Number(taskSelect.value.slice(5))]]);
-  // Every task of a set shares its type's instruction (one Sokoban instruction for all levels).
-  const defaultInstruction = () => catalog.tasks.find((t) => t.task_type === selectedTasks()[0]?.task_type)?.instruction || "";
-  const instruction = h("textarea", { value: defaultInstruction() });
-  taskSelect.addEventListener("change", () => { instruction.value = defaultInstruction(); });
+  const evalSets = catalog.task_sets.filter((s) => s.purpose === "eval");
+  const taskSelect = h("select", {}, evalSets.map((s) => h(
+    "option", { value: s.name, selected: s.name === "sokoban-eval" }, taskSetLabel(s))));
+  const selectedTasks = () => evalSets.find((s) => s.name === taskSelect.value).tasks;
+  const instruction = h("textarea", {});
+  const updateInstruction = () => {
+    const type = selectedTasks()[0]?.task_type;
+    instruction.disabled = type === "android_world";
+    instruction.placeholder = instruction.disabled ? "每题按自己的任务和 seed 生成指令" : "";
+    instruction.value = instruction.disabled ? "" : catalog.tasks.find((t) => t.task_type === type)?.instruction || "";
+  };
+  updateInstruction();
+  taskSelect.addEventListener("change", updateInstruction);
   const trials = h("input", { type: "number", min: 1, max: 50, value: 1 });
   const maxSteps = h("input", { type: "number", min: 1, max: 50, value: 20 });
   const temperature = h("input", { type: "number", min: 0, max: 2, step: 0.1, value: 0 });
@@ -1115,7 +1211,7 @@ function evalForm(catalog) {
   field("评测名称", name, "可选，不填时自动生成"),
   field("Runtime", runtimeBackend, "Firecracker：Android microVM，约 1 秒就绪。Docker：Redroid 容器。两者截图不完全相同，成功率只在同一种 runtime 之间比"),
   field("推理资源", accelerator, "H800：每个模型单独一个 Pod、一张卡，哪个模型先加载好，它的 trial 就先开始；MiniCPM-V 和 Qwen3-VL 的完整权重走 sglang 确定性推理（重跑结果一致），LoRA 在 Pod 里合并，perception 等特殊模型走 HF。选几个模型就起几个 Pod，集群没空卡时 Pod 会等调度。结束自动删除。4090：常驻 HF 服务，和训练、其他评测共用"),
-  field("任务 / 题目集", taskSelect, "题目集里每题都会跑。默认 sokoban-validation（8 题，训练时没见过）；sokoban-test 已反复用于回归，不宜作泛化结论。单次最多 48 题、2304 个 trial（模型数 × 题数 × 每题次数）"),
+  field("题目集", taskSelect, "只能选评测题目集，每题都会跑。默认 sokoban-eval（推箱子验证 + 测试关卡，训练时没见过）。题数不设上限"),
   field("每题 trial 次数", trials, "temperature 0 时同一题重复结果基本相同，默认 1；要更多样本就换更大的题目集。temperature > 0 时才值得重复，对比成功率建议每模型总 trial ≥ 20"),
   field("最大步数", maxSteps, "到步数还没通关记为失败。推箱子题最优解 4–10 步，默认 20 与训练 rollout 一致"),
   field("temperature", temperature, "0 为贪心解码，结果可复现，模型之间可以直接比较；> 0 时按采样评估，需要多次 trial"),

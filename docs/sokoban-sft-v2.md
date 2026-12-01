@@ -206,7 +206,7 @@ H800 基线现已训练及重载评测完成：3330 样本步、840 更新、10 
 
 最快配置稳态吞吐为基线 **4.20 倍**；包含模型加载的完整短测墙钟从 101.56 秒降至 29.82 秒，缩短 70.64%。峰值 reserved 54.43 GiB，当前约 79 GiB 可见显存有余量。这是 train 前 32 条/2 epochs 的一次短测结果，不是完整 333 条/10 epochs 的实测耗时，也不证明训练后动作准确率不变；BF16 不同 batch 的训练轨迹可能有数值差异。
 
-H800 专用入口 `scripts/h800_sft.sh` 已同步到 CFS 的 `alvarez-acceleration-20261118/scripts/h800_sft.sh`，默认采用 batch 4、累积 1、CPU 缓存、关闭梯度检查点、OMP/MKL 8；普通训练器调用者默认不变。后续新训练在 Pod 内使用：
+当时的 H800 专用入口 `h800_sft.sh`（仓库副本已于 2026-12-02 删除，H800 训练改由 `h800_launcher` 统一下发；CFS 副本仍在）默认采用 batch 4、累积 1、CPU 缓存、关闭梯度检查点、OMP/MKL 8；普通训练器调用者默认不变。后续新训练在 Pod 内使用：
 
 ```bash
 bash /ainf-cfs/yangtianze/alvarez-acceleration-20261118/scripts/h800_sft.sh \

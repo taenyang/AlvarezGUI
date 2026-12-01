@@ -223,6 +223,11 @@ details summary { color: var(--text-secondary); cursor: pointer; }
 .kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; font-size: 13px; }
 .kv dt { color: var(--text-secondary); }
 .kv dd { margin: 0; word-break: break-word; }
+/* dataset samples: one full-width card each, so long field values get the width */
+.samples { display: grid; gap: 14px; }
+.samples .step { grid-template-columns: 200px minmax(0, 1fr); }
+.samples .shot, .samples .shot img { width: 200px; }
+.samples .kv { grid-template-columns: max-content minmax(0, 1fr); }
 .chart { position: relative; }
 .chart svg { display: block; width: 100%; height: 180px; overflow: visible; }
 .chart .title { margin-bottom: 5px; font-size: 13px; font-weight: 650; }
@@ -296,5 +301,7 @@ details summary { color: var(--text-secondary); cursor: pointer; }
   main { width: min(100% - 24px, 1400px); padding-top: 24px; }
   .step { grid-template-columns: 100px 1fr; }
   .shot, .shot img { width: 100px; }
+  .samples .step { grid-template-columns: 100px minmax(0, 1fr); }
+  .samples .shot, .samples .shot img { width: 100px; }
   table { display: block; overflow-x: auto; }
 }

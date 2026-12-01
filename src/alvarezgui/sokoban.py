@@ -10,11 +10,13 @@ import random
 
 LEVEL_COUNTS = {"train": 48, "validation": 8, "test": 8}
 DIRECTIONS = {"up": (-1, 0), "down": (1, 0), "left": (0, -1), "right": (0, 1)}
+# Normalized 0..999 coordinates of the fixture's direction buttons; on the calibrated 720x1280
+# device they land exactly on the button centers (360,836), (360,980), (176,980), (544,980).
 ACTIONS = {
-    "up": {"type": "tap", "x": 360, "y": 836},
-    "down": {"type": "tap", "x": 360, "y": 980},
-    "left": {"type": "tap", "x": 176, "y": 980},
-    "right": {"type": "tap", "x": 544, "y": 980},
+    "up": {"type": "tap", "x": 500, "y": 653},
+    "down": {"type": "tap", "x": 500, "y": 766},
+    "left": {"type": "tap", "x": 244, "y": 766},
+    "right": {"type": "tap", "x": 756, "y": 766},
 }
 Position = tuple[int, int]
 

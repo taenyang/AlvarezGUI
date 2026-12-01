@@ -63,6 +63,10 @@ class InvalidStateError(RuntimeOperationError):
     pass
 
 
+class RejectedActionError(RuntimeOperationError):
+    """The device refused the action itself (bad coordinates or text), not a sandbox failure."""
+
+
 class Runtime(Protocol):
     """Minimal sandbox lifecycle contract used by the node agent."""
 

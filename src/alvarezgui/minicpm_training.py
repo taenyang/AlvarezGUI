@@ -14,18 +14,22 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from alvarezgui.action import COORDINATE_SPACE
 from alvarezgui.minicpm_service import _read_image, token_entropies
 from alvarezgui.model_families import MINICPM_V_4_7, ModelFamily, model_family, prepare_model
-from alvarezgui.policy_output import PLAN_INSTRUCTION_MARKER, parse_policy_output, policy_instruction
+from alvarezgui.policy_output import MAX_TOKENS as POLICY_MAX_TOKENS
+from alvarezgui.node_agent.android_world_tasks import EVAL_SEEDS, parse_app_image
+from alvarezgui.policy_output import THOUGHT_MAX_WORDS, history_steps, parse_policy_output, policy_instruction
 from alvarezgui.sokoban import parse_board
 
 POLICY_ALGORITHMS = {"grpo", "dapo", "dr_grpo", "gigpo"}
-POLICY_MAX_TOKENS = {"action-v1": 128, "sokoban-plan-v1": 512}
 PERCEPTION_CLASSES = 48
 DIRECTION_CLASSES = 4
 DIRECTION_HIDDEN = 256
 DIRECTIONS = ("up", "down", "left", "right")
-PERCEPTION_CROP_BOX = (180, 270, 540, 650)
+# Sokoban board crop as fractions of the screenshot (measured as (180,270,540,650) on 720x1280),
+# upscaled to the size the perception heads were tuned on.
+PERCEPTION_CROP_FRACTIONS = (0.25, 0.2109375, 0.75, 0.5078125)
 PERCEPTION_CROP_SIZE = (720, 760)
 PERCEPTION_MODEL_SIZE = (720, 1280)
 PERCEPTION_HEAD_VIEWS = {"player": "full", "box": "full", "goal": "full", "wall": "board-crop", "direction": "board-crop"}
@@ -48,12 +52,16 @@ def _validate_protocol(row: dict[str, Any], output_format: str) -> None:
         raise DatasetValidationError("final user prompt must be non-empty text")
     instruction = row.get("instruction")
     if "instruction" in row:
-        if not isinstance(instruction, str) or prompt != policy_instruction(instruction, output_format):
-            raise DatasetValidationError("final user prompt does not match instruction/output_format")
-    elif output_format != "action-v1":
-        raise DatasetValidationError("structured rows require instruction to verify the final user prompt")
-    elif PLAN_INSTRUCTION_MARKER in prompt:
-        raise DatasetValidationError("action-v1 row contains a structured output prompt")
+        history = row.get("history", [])
+        try:
+            expected = (policy_instruction(instruction, output_format, history)
+                        if isinstance(instruction, str) and isinstance(history, list) else None)
+        except ValueError:
+            expected = None
+        if prompt != expected:
+            raise DatasetValidationError("final user prompt does not match instruction/history/output_format")
+    elif "history" in row:
+        raise DatasetValidationError("history requires instruction so the prompt can be checked")
     if row.get("invalid_output") is True and isinstance(turns[-1].get("content"), str):
         return  # A rejected rollout output, trained only with its (negative) policy advantage.
     try:
@@ -248,8 +256,11 @@ def _lora_model(
 def _board_crop_image(image: Any) -> Any:
     from PIL import Image
 
+    width, height = image.size
+    left, top, right, bottom = PERCEPTION_CROP_FRACTIONS
+    box = (round(left * width), round(top * height), round(right * width), round(bottom * height))
     return (
-        image.crop(PERCEPTION_CROP_BOX)
+        image.crop(box)
         .resize(PERCEPTION_CROP_SIZE, Image.Resampling.LANCZOS)
         .resize(PERCEPTION_MODEL_SIZE, Image.Resampling.LANCZOS)
         .convert("RGB")
@@ -572,6 +583,7 @@ def _perception_checkpoint(heads: Any, accelerator: Any, output_dir: Path, confi
         if config.get("direction") and config.get("visual_views") == "task-routed":
             (output_dir / "policy_config.json").write_text(json.dumps({
                 "output_format": "action-v1",
+                "coordinate_space": COORDINATE_SPACE,
                 "max_tokens": 1,
                 "inference_mode": "perception_direction",
                 "base_model": config["base_model"],
@@ -953,6 +965,7 @@ def train(
     gradient_accumulation: int = 1,
     clip_epsilon: float = 0.2,
     clip_epsilon_high: float | None = None,
+    max_grad_norm: float | None = None,
     group_size: int = 2,
     on_step: Callable[[int, dict[str, float]], None] | None = None,
     compute_old_logprob: bool = False,
@@ -970,6 +983,7 @@ def train(
     shuffle: bool = False,
     save_every: int | None = None,
     sampling_temperature: float | None = None,
+    cards: int = 1,
 ) -> dict[str, Any]:
     """Train and save a checkpoint.
 
@@ -995,6 +1009,8 @@ def train(
     per accumulation window. ``cache_preprocessed`` keeps deterministic processor
     outputs on CPU. ``training_seconds`` includes transfers/forward/backward/updates,
     excluding preprocessing, callbacks and checkpoint saves in this invocation.
+    ``old_logprob_seconds`` is the no-grad pass that fills missing ``old_logprob`` values,
+    including the preprocessing it triggers.
     ``shuffle`` reorders SFT rows every epoch with a permutation seeded by ``seed`` and
     the epoch number, so a resumed run replays the same order.
 
@@ -1005,7 +1021,8 @@ def train(
     rescaled to mean 1 over the rows, so relative weighting is exact while the update size per optimizer
     step stays comparable across algorithms; the constant is absorbed by the learning rate. Rows without
     it weigh 1. ``clip_epsilon_high`` (DAPO clip-higher) bounds the ratio at 1 + clip_epsilon_high;
-    None keeps the symmetric clip.
+    None keeps the symmetric clip. ``max_grad_norm`` clips the gradient L2 norm before each optimizer
+    step; ``train/grad_norm`` reports the norm before clipping. None leaves gradients unclipped.
     Policy algorithms ignore ``multiview`` and use the base checkpoint's ``visual_views``.
     """
     if algorithm != "sft" and algorithm not in POLICY_ALGORITHMS:
@@ -1013,6 +1030,9 @@ def train(
     if clip_epsilon_high is not None and (isinstance(clip_epsilon_high, bool) or not isinstance(clip_epsilon_high, (int, float))
                                           or not 0 < clip_epsilon_high <= 1):
         raise ValueError("clip_epsilon_high must be in (0, 1]")
+    if max_grad_norm is not None and (isinstance(max_grad_norm, bool) or not isinstance(max_grad_norm, (int, float))
+                                      or not 0 < max_grad_norm < float("inf")):
+        raise ValueError("max_grad_norm must be positive and finite")
     if checkpoint_dir is not None and algorithm != "sft":
         raise ValueError("checkpoint_dir is supported only for SFT")
     if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size < 1:
@@ -1034,9 +1054,7 @@ def train(
                 or not math.isfinite(top_layer_learning_rate) or top_layer_learning_rate <= 0):
             raise ValueError("top_layer_learning_rate must be finite and positive")
     if output_format not in POLICY_MAX_TOKENS:
-        raise ValueError("output_format must be action-v1 or sokoban-plan-v1")
-    if algorithm in POLICY_ALGORITHMS and output_format != "action-v1":
-        raise ValueError("structured output training is supported only for SFT")
+        raise ValueError(f"output_format must be one of {tuple(POLICY_MAX_TOKENS)}")
     adapter_base = _adapter_base_model(base_model)
     if adapter_base is not None and finetuning_method != "lora":
         raise ValueError("an existing adapter requires finetuning_method='lora'; full training cannot merge adapters")
@@ -1045,6 +1063,8 @@ def train(
         policy_path = Path(base_model) / "policy_config.json"
         policy = json.loads(policy_path.read_text(encoding="utf-8")) if policy_path.is_file() else {}
         multiview = policy.get("visual_views", "full") == "full+board-crop"
+    base_policy_path = Path(base_model) / "policy_config.json"
+    base_policy = json.loads(base_policy_path.read_text(encoding="utf-8")) if base_policy_path.is_file() else {}
     if not rows or epochs < 1 or gradient_accumulation < 1:
         raise ValueError("training requires rows, positive epochs and gradient_accumulation")
     if not isinstance(seed, int) or isinstance(seed, bool) or not 0 <= seed < 2**32:
@@ -1060,6 +1080,28 @@ def train(
         _validate_protocol(row, output_format)
         if row.get("invalid_output") is True and algorithm not in POLICY_ALGORITHMS:
             raise DatasetValidationError("invalid_output rows are only trainable by policy algorithms")
+        # A step the teacher marked wrong is kept in a trajectory so the NEXT row can show the recovery;
+        # imitating the mistake itself would teach exactly the behaviour it is there to fix.
+        if row.get("mistake") is True:
+            raise DatasetValidationError("mistake rows must not be training targets; drop them when building")
+        # Evaluation parameters are reserved: a row from an eval seed makes every later eval score meaningless.
+        parsed = parse_app_image(str(row.get("app_image", "")))
+        if parsed is not None and parsed[1] in EVAL_SEEDS:
+            raise DatasetValidationError(f"row {row.get('id')!r} uses evaluation seed {parsed[1]}; train on TRAIN_SEEDS")
+        if output_format == "thought-action-v1":
+            thought = str(json.loads(row["conversations"][-1]["content"]).get("thought", ""))
+            if len(thought.split()) > THOUGHT_MAX_WORDS:
+                raise DatasetValidationError(f"row {row.get('id')!r} thought exceeds {THOUGHT_MAX_WORDS} words")
+    # The previous-action window the rows were built with; serving reads it back from policy_config.
+    windows = {row.get("history_steps", 0) for row in rows}
+    if len(windows) != 1:
+        raise DatasetValidationError("rows disagree on history_steps")
+    window = history_steps({"history_steps": windows.pop()})
+    if any(len(row.get("history", [])) > window for row in rows):
+        raise DatasetValidationError("a row carries more previous actions than its history_steps")
+    if algorithm in POLICY_ALGORITHMS and history_steps(base_policy):
+        # ponytail: rollout rows are built without history; add it in training_agent.rows before allowing this.
+        raise ValueError("policy algorithms cannot train a history checkpoint yet")
     if algorithm in POLICY_ALGORITHMS:
         if group_size < 2:
             raise ValueError(f"{algorithm.upper()} requires group_size >= 2")
@@ -1068,12 +1110,14 @@ def train(
                          if train_top_layers else {})
     policy_config = {
         "output_format": output_format,
+        "coordinate_space": COORDINATE_SPACE,
         "max_tokens": POLICY_MAX_TOKENS[output_format],
         "finetuning_method": finetuning_method,
         "train_merger_mlp": train_merger_mlp,
         **top_layer_options,
         "visual_views": "full+board-crop" if multiview else "full",
         "seed": seed,
+        **({"history_steps": window} if window else {}),
     }
     resume_path = None
     completed_epochs = 0
@@ -1123,8 +1167,12 @@ def train(
 
         top_modules = _top_layer_modules(AutoConfig.from_pretrained(adapter_base or base_model), train_top_layers)
     processor = AutoProcessor.from_pretrained(base_model)
-    model = prepare_model(
-        AutoModelForImageTextToText.from_pretrained(adapter_base or base_model, torch_dtype=torch.bfloat16))
+    # A model too large for one card (the launcher gives its pod ``cards`` of them) is split layer-wise across
+    # them in this single process; Accelerate sees the device map and leaves placement alone.
+    if cards > 1 and accelerator.num_processes != 1:
+        raise ValueError("a model split over several cards trains in one process")
+    model = prepare_model(AutoModelForImageTextToText.from_pretrained(
+        adapter_base or base_model, torch_dtype=torch.bfloat16, **({"device_map": "auto"} if cards > 1 else {})))
     family = model_family(model.config)
     if finetuning_method == "lora":
         model = _lora_model(
@@ -1194,9 +1242,12 @@ def train(
             raise DatasetValidationError("policy loss_weight must be finite and positive")
         loss_weights = [weight * len(raw_weights) / sum(raw_weights) for weight in raw_weights]
     upper_clip = 1 + (clip_epsilon if clip_epsilon_high is None else clip_epsilon_high)
+    old_logprob_seconds = 0.0
     if algorithm in POLICY_ALGORITHMS and compute_old_logprob:
+        before_old_logprob = time.monotonic()
         model.eval()
         with torch.no_grad():
+            # Row by row on purpose: batched rows changed old_logprob by up to 0.16 nats (WORKLOG 11-25).
             for index, row in enumerate(rows):
                 if "old_logprob" in row:
                     continue
@@ -1204,8 +1255,9 @@ def train(
                 batch = _move(batch, accelerator.device)
                 with accelerator.autocast():
                     logits = model(**batch, use_cache=False).logits
-                row["old_logprob"] = float(_sample_logprobs(torch, logits / logit_scale, labels.to(accelerator.device))[0])
+                row["old_logprob"] = float(_sample_logprobs(torch, logits / logit_scale, labels.to(logits.device))[0])
         model.train()
+        old_logprob_seconds = time.monotonic() - before_old_logprob
     remainder = len(dataloader) % gradient_accumulation
     for epoch in range(completed_epochs, epochs):
         order = list(range(len(rows)))
@@ -1221,6 +1273,7 @@ def train(
             with accelerator.accumulate(model):
                 with accelerator.autocast():
                     outputs = model(**batch, use_cache=False)
+                    labels = labels.to(outputs.logits.device)  # The last layers' card when the model is split.
                     if algorithm == "sft":
                         if len(indices) == 1:
                             # Preserve the original batch-one reduction/numerical path.
@@ -1241,7 +1294,7 @@ def train(
                             sample_entropies = [
                                 float(token_entropies(torch, outputs.logits[sample, :-1, :][completion[sample]]).mean())
                                 for sample in range(len(indices))]
-                        per_sample = lambda values: torch.tensor(values, device=accelerator.device, dtype=torch.float32)
+                        per_sample = lambda values: torch.tensor(values, device=current_logprob.device, dtype=torch.float32)
                         old_logprob = per_sample([float(rows[i]["old_logprob"]) for i in indices])
                         ratio = torch.exp(current_logprob - old_logprob)
                         advantage = per_sample([advantages[i] for i in indices])
@@ -1258,7 +1311,7 @@ def train(
                     loss_scale = gradient_accumulation * len(indices) / window_samples
                 accelerator.backward(loss * loss_scale)
                 grad_norm = (
-                    float(accelerator.clip_grad_norm_(model.parameters(), float("inf")))
+                    float(accelerator.clip_grad_norm_(model.parameters(), max_grad_norm or float("inf")))
                     if accelerator.sync_gradients
                     else None
                 )
@@ -1318,6 +1371,7 @@ def train(
         "elapsed_seconds": time.monotonic() - started,
         "preprocessing_seconds": preprocessing_seconds,
         "training_seconds": training_seconds,
+        "old_logprob_seconds": old_logprob_seconds,
         "samples_per_second": (len(losses) - initial_steps) / training_seconds if training_seconds else 0.0,
         "peak_gpu_memory_bytes": int(torch.cuda.max_memory_allocated(accelerator.device)) if on_cuda else 0,
         "batch_size": batch_size,

@@ -29,10 +29,15 @@ class RuntimeBackendRetiredError(Exception):
 
 
 EVAL_PRIORITY = 8
-# One evaluation covers a whole split (the 48 Sokoban training levels) but stays a bounded queue.
-MAX_EVALUATION_TASKS = 48
-# Six model versions (the request maximum) over the 48 training levels at 8 trials each.
-MAX_EVALUATION_TRIALS = 6 * MAX_EVALUATION_TASKS * 8
+# An H800 evaluation's model is ready once its own pod published an endpoint, or the console put that
+# version online on H800 as a resident deployment (its pod serves every evaluation of the version).
+READY_MODELS_SQL = """ARRAY(
+                      SELECT v.version FROM jsonb_array_elements_text(ev.model_versions) AS v(version)
+                      WHERE v.version IN (SELECT me.model_version FROM evaluation_model_endpoints AS me
+                                          WHERE me.eval_id = ev.eval_id)
+                         OR v.version IN (SELECT d.model_version FROM model_deployments AS d
+                                          WHERE d.endpoint IS NOT NULL)
+                      ORDER BY v.version)"""
 ROLLOUT_PRIORITY = 5
 
 
@@ -58,7 +63,7 @@ def effective_capacity(capacity: dict[str, Any], limits: dict[str, Any]) -> dict
 class EvaluationRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"(?s).*\S.*")
     model_versions: list[str] = Field(min_length=1, max_length=6)
-    tasks: list[TaskSpec] = Field(min_length=1, max_length=MAX_EVALUATION_TASKS)
+    tasks: list[TaskSpec] = Field(min_length=1)
     trials_per_task: int = Field(default=1, ge=1, le=50)
     max_steps: int = Field(default=5, ge=1, le=50)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
@@ -66,13 +71,22 @@ class EvaluationRequest(BaseModel):
     runtime_backend: Literal["firecracker", "docker"] = "firecracker"
     # 4090: the resident model service; h800: the H800 launcher deploys the models for this evaluation.
     accelerator: Literal["4090", "h800"] = "4090"
+    # None: each model serves the format it was trained on (a base model defaults to action-v1).
+    # Set it to collect trajectories in thought-action-v1, which a base model learns from the prompt;
+    # a fine-tuned checkpoint rejects a format other than its own.
+    output_format: Literal["action-v1", "thought-action-v1"] | None = None
     run_id: str | None = None
 
     @model_validator(mode="after")
     def _bounded(self) -> "EvaluationRequest":
-        trials = len(self.model_versions) * len(self.tasks) * self.trials_per_task
-        if trials > MAX_EVALUATION_TRIALS:
-            raise ValueError(f"an evaluation runs at most {MAX_EVALUATION_TRIALS} trials; this one asks for {trials}")
+        from alvarezgui.node_agent.android_world_tasks import is_formal_eval_image
+
+        for spec in self.tasks:
+            if spec.task_type == "android_world":
+                if self.runtime_backend != "firecracker" or not is_formal_eval_image(spec.app_image):
+                    raise ValueError("AndroidWorld evaluations require a preflighted Firecracker task and seed")
+                if spec.instruction is not None:
+                    raise ValueError("AndroidWorld evaluations use the frozen task instruction")
         return self
 
 
@@ -95,6 +109,12 @@ class VersionEndpointRequest(ModelEndpointRequest):
 
 class ServingFailure(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
+
+
+class DeploymentStatusRequest(ModelEndpointRequest):
+    """The launcher reports a resident H800 deployment: its endpoint, or None plus why it is not serving."""
+
+    error: str | None = Field(default=None, max_length=2000)
 
 
 class RolloutGroup(BaseModel):
@@ -350,6 +370,8 @@ class ConsoleStore:
         fingerprint_values = dict(values)
         if request.accelerator == "4090":  # Keep fingerprints of requests made before the field existed.
             del fingerprint_values["accelerator"]
+        if request.output_format is None:
+            del fingerprint_values["output_format"]
         fingerprint = hashlib.sha256(json.dumps(fingerprint_values, sort_keys=True).encode()).hexdigest()
         accepted_fingerprints = {fingerprint}
         if request.runtime_backend == "firecracker":
@@ -414,8 +436,8 @@ class ConsoleStore:
                 """
                 INSERT INTO evaluations (eval_id, name, run_id, model_versions, task_set, trials_per_task,
                                          max_steps, temperature, seeds, idempotency_key, request_fingerprint,
-                                         accelerator)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                         accelerator, output_format)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     eval_id,
@@ -430,6 +452,7 @@ class ConsoleStore:
                     idempotency_key,
                     fingerprint,
                     request.accelerator,
+                    request.output_format,
                 ),
             )
             tasks = TaskStore(self.connection)
@@ -456,14 +479,12 @@ class ConsoleStore:
     def list_evaluations(self, limit: int = 50) -> list[dict[str, Any]]:
         with self.connection.transaction():
             rows = self.connection.execute(
-                """
+                f"""
                 SELECT ev.eval_id, ev.name, ev.run_id, ev.model_versions, ev.task_set, ev.trials_per_task,
                        ev.temperature, ev.created_at, ev.accelerator,
-                       (ev.model_endpoint IS NOT NULL OR (SELECT count(*) FROM evaluation_model_endpoints AS me
-                        WHERE me.eval_id = ev.eval_id) = jsonb_array_length(ev.model_versions))
-                       AS model_ready,
-                       ARRAY(SELECT me.model_version FROM evaluation_model_endpoints AS me
-                             WHERE me.eval_id = ev.eval_id ORDER BY me.model_version) AS ready_models,
+                       (ev.model_endpoint IS NOT NULL
+                        OR cardinality({READY_MODELS_SQL}) = jsonb_array_length(ev.model_versions)) AS model_ready,
+                       {READY_MODELS_SQL} AS ready_models,
                        min(t.runtime_backend) AS runtime_backend,
                        count(t.task_id) AS trials,
                        count(t.task_id) FILTER (WHERE t.status IN ('QUEUED','ALLOCATING','RUNNING_ENV','WAITING_MODEL'))
@@ -482,14 +503,12 @@ class ConsoleStore:
     def get_evaluation(self, eval_id: str) -> dict[str, Any] | None:
         with self.connection.transaction():
             evaluation = self.connection.execute(
-                """
+                f"""
                 SELECT ev.eval_id, ev.name, ev.run_id, ev.model_versions, ev.task_set, ev.trials_per_task, ev.max_steps,
                        ev.temperature, ev.seeds, ev.created_at, ev.accelerator,
-                       (ev.model_endpoint IS NOT NULL OR (SELECT count(*) FROM evaluation_model_endpoints AS me
-                        WHERE me.eval_id = ev.eval_id) = jsonb_array_length(ev.model_versions))
-                       AS model_ready,
-                       ARRAY(SELECT me.model_version FROM evaluation_model_endpoints AS me
-                             WHERE me.eval_id = ev.eval_id ORDER BY me.model_version) AS ready_models,
+                       (ev.model_endpoint IS NOT NULL
+                        OR cardinality({READY_MODELS_SQL}) = jsonb_array_length(ev.model_versions)) AS model_ready,
+                       {READY_MODELS_SQL} AS ready_models,
                        (SELECT min(runtime_backend) FROM tasks WHERE eval_id = ev.eval_id) AS runtime_backend
                 FROM evaluations AS ev WHERE ev.eval_id = %s
                 """,
@@ -536,7 +555,7 @@ class ConsoleStore:
         with self.connection.transaction():
             return self.connection.execute(
                 """
-                SELECT ev.eval_id, ev.model_versions, ev.model_endpoint,
+                SELECT ev.eval_id, ev.model_versions, ev.model_endpoint, ev.output_format,
                        COALESCE((SELECT jsonb_object_agg(me.model_version, me.endpoint) FROM evaluation_model_endpoints AS me
                                  WHERE me.eval_id = ev.eval_id), '{}'::jsonb) AS model_endpoints
                 FROM evaluations AS ev
@@ -659,13 +678,15 @@ class ConsoleStore:
                     created.append(result)
         return created
 
-    def list_rollouts(self, run_id: str, round_number: int | None = None) -> list[dict[str, Any]]:
-        """The latest attempt of each rollout slot, with ``attempts`` counting its runs."""
+    def list_rollouts(self, run_id: str, round_number: int | None = None,
+                      actions_only: bool = False) -> list[dict[str, Any]]:
+        """The latest attempt of each rollout slot, with ``attempts`` counting its runs. ``actions_only``
+        keeps just step_id and action in ``step_records`` (the console's view; observations are ~25x larger)."""
         where, params = "t.run_id = %s", (run_id,)
         if round_number is not None:
             where, params = where + " AND t.round = %s", params + (round_number,)
         with self.connection.transaction():
-            trials = self._trials(where, params, include_steps=True)
+            trials = self._trials(where, params, include_steps=True, actions_only=actions_only)
         # A slot is (round, group, seed); _trials orders attempts by creation, so the last one wins.
         latest: dict[tuple[Any, ...], dict[str, Any]] = {}
         attempts: dict[tuple[Any, ...], int] = {}
@@ -720,7 +741,8 @@ class ConsoleStore:
             ).fetchall()
         return [row["eval_id"] for row in rows]
 
-    def _trials(self, where: str, params: tuple[Any, ...], include_steps: bool = False) -> list[dict[str, Any]]:
+    def _trials(self, where: str, params: tuple[Any, ...], include_steps: bool = False,
+                actions_only: bool = False) -> list[dict[str, Any]]:
         rows = self.connection.execute(
             f"""
             SELECT t.task_id, t.policy_version, t.task_type, t.app_image, t.instruction, t.seed, t.status,
@@ -734,9 +756,14 @@ class ConsoleStore:
         ).fetchall()
         steps_by_episode: dict[str, list[dict[str, Any]]] = {}
         if rows:
+            # actions_only skips observation and keeps only what model_steps / latencies_ms read below:
+            # whether model_output is truthy (a non-empty object) and its latency_ms.
+            columns = ("step_id, action, CASE WHEN model_output IS NULL OR model_output = '{}'::jsonb THEN model_output"
+                       " ELSE jsonb_strip_nulls(jsonb_build_object('model', true, 'latency_ms', model_output->'latency_ms'))"
+                       " END AS model_output" if actions_only else "step_id, observation, action, reward, done, model_output")
             for step in self.connection.execute(
-                """
-                SELECT episode_id, step_id, observation, action, reward, done, model_output
+                f"""
+                SELECT episode_id, {columns}
                 FROM steps WHERE episode_id = ANY(%s) ORDER BY episode_id, step_id
                 """,
                 ([row["episode_id"] for row in rows],),
@@ -763,7 +790,8 @@ class ConsoleStore:
                 ],
             }
             if include_steps:
-                trial["step_records"] = steps
+                trial["step_records"] = ([{"step_id": s["step_id"], "action": s["action"]} for s in steps]
+                                         if actions_only else steps)
             trials.append(trial)
         return trials
 

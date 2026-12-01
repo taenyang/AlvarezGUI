@@ -1,0 +1,105 @@
+"""Teacher trajectories become SFT rows the training loader accepts."""
+
+import json
+
+
+def test_mistakes_are_history_not_targets_and_half_trajectories_are_dropped() -> None:
+    """A marked mistake trains its recovery, never itself; an episode that never terminates is dropped."""
+    import json
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from build_teacher_dataset import build
+    from alvarezgui.minicpm_training import DatasetValidationError, _validate_protocol
+
+    def step(i, action, **extra):
+        return {"id": f"e:{i}", "episode_id": extra.pop("ep", "e"), "group_id": "g", "step_id": i,
+                "image": "/x.png", "reward": {"total": 1.0}, "done": False, "thought": f"t{i}",
+                "conversations": [{"role": "user", "content": "Do it."},
+                                  {"role": "assistant", "content": json.dumps(action)}], **extra}
+
+    done = {"type": "terminate", "reason": "done"}
+    episodes = {
+        # step 1 went wrong; step 2 is the recovery that follows it
+        "e": [step(0, {"type": "tap", "x": 1, "y": 1}),
+              step(1, {"type": "tap", "x": 9, "y": 9}, mistake=True),
+              step(2, {"type": "back"}, corrects_step=1),
+              step(3, done)],
+        "half": [step(0, {"type": "tap", "x": 2, "y": 2}, ep="half")],  # never terminates
+    }
+    plain, rich, report = build(episodes, steps=8, allow_unfinished=False)
+    assert (report["episodes"], report["dropped_unfinished"]) == (1, 1)
+    assert (report["target_rows"], report["mistake_rows"], report["correction_rows"]) == (3, 1, 1)
+
+    targets = [json.loads(r["conversations"][-1]["content"]) for r in plain]
+    assert {"type": "tap", "x": 9, "y": 9} not in targets  # the mistake is never imitated
+    assert targets[1] == {"type": "back"}  # the recovery is
+    # ...but the mistake IS in the recovery row's history: that is the state the policy must recover from.
+    assert '{"type":"tap","x":9,"y":9}' in plain[1]["conversations"][0]["content"]
+    assert len(plain[1]["history"]) == 2
+
+    for row, fmt in ((plain[1], "action-v1"), (rich[1], "thought-action-v1")):
+        _validate_protocol(row, fmt)
+        assert "mistake" not in row and "corrects_step" not in row
+    # The trainer itself refuses a mistake row, so a hand-built dataset cannot smuggle one in.
+    import pytest
+
+    from alvarezgui import minicpm_training
+
+    with pytest.raises(DatasetValidationError, match="mistake rows"):
+        minicpm_training.train("sft", "base", [{**plain[1], "mistake": True}], "out")
+    # Evaluation seeds are reserved for evaluation; the trainer refuses them whatever built the dataset.
+    with pytest.raises(DatasetValidationError, match="evaluation seed"):
+        minicpm_training.train("sft", "base", [{**plain[1], "app_image": "android_world:SystemWifiTurnOn:1000000"}], "out")
+    long_thought = {**rich[1], "conversations": [rich[1]["conversations"][0], {"role": "assistant",
+                    "content": json.dumps({"thought": "word " * 31, "type": "back"})}]}
+    with pytest.raises(DatasetValidationError, match="exceeds 30 words"):
+        minicpm_training.train("sft", "base", [long_thought], "out", output_format="thought-action-v1")
+    with pytest.raises(ValueError, match="exceeds 30 words"):
+        build({"e": [step(0, done, thought="word " * 31)]}, steps=8, allow_unfinished=False)
+
+
+def test_publish_copies_images_and_tags_source_and_screen(tmp_path) -> None:
+    """Published rows point at the dataset's own image dir and carry source + real PNG size."""
+    import struct
+    import sys
+    import zlib
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from build_teacher_dataset import publish
+
+    def png(path, w, h):
+        chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0))
+                         + chunk(b"IDAT", zlib.compress(b"\0" * (w + 1) * h)) + chunk(b"IEND", b""))
+
+    png(tmp_path / "000.png", 1080, 2400)
+    rows = [{"episode_id": "Task:1", "step_id": 0, "image": str(tmp_path / "000.png")} for _ in range(2)]
+    rows.append({"episode_id": "Task:1", "step_id": 0, "image": str(tmp_path / "000.png"), "source": "hcompai"})
+    publish(rows, tmp_path / "images", "opus-teacher")
+    copied = tmp_path / "images" / "Task-1-000.png"
+    assert copied.is_file() and all(row["image"] == str(copied) for row in rows)
+    assert [row["source"] for row in rows] == ["opus-teacher", "opus-teacher", "hcompai"]
+    assert {row["screen"] for row in rows} == {"1080x2400"}
+
+
+def test_thought_punctuation_is_folded_but_typed_text_is_not():
+    """Teachers differ in punctuation style; targets must not. Typed text stays literal."""
+    from build_teacher_dataset import build, fold
+
+    assert fold("I’ll tap “Save” – café → done") == "I'll tap \"Save\" - cafe -> done"
+    row = {
+        "id": "T:1:0", "episode_id": "T:1", "step_id": 0, "image": "x.png",
+        "thought": "I’ll type the café note",
+        "conversations": [{"role": "user", "content": "goal"},
+                          {"role": "assistant", "content": json.dumps({"type": "text", "text": "café — naive"})}],
+    }
+    done = {**row, "id": "T:1:1", "step_id": 1, "thought": "Done",
+            "conversations": [row["conversations"][0],
+                              {"role": "assistant", "content": json.dumps({"type": "terminate", "reason": "done"})}]}
+    _, thought_rows, _ = build({"T:1": [row, done]}, steps=8, allow_unfinished=False)
+    target = json.loads(thought_rows[0]["conversations"][1]["content"])
+    assert target["thought"] == "I'll type the cafe note"
+    assert target["text"] == "café — naive"  # Typed into a real field: never folded.

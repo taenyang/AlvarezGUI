@@ -60,7 +60,7 @@ class MiniCPMServiceTest(unittest.TestCase):
             for name in ("adapter_config.json", "adapter_model.safetensors", "README.md", "metrics.json",
                          "tokenizer.json", "chat_template.jinja"):
                 (adapter / name).write_text(name)
-            (adapter / "policy_config.json").write_text('{"visual_views": "full+board-crop", "finetuning_method": "lora"}')
+            (adapter / "policy_config.json").write_text('{"visual_views": "full+board-crop", "finetuning_method": "lora", "coordinate_space": "normalized-1000"}')
             service = MiniCPMService(lambda version: str({"adapter-v1": adapter, "full-v1": full}[version]),
                                      checkpoint_root=root)
             for version, target, message in (("adapter-v1", "../x", "invalid target"),
@@ -84,7 +84,8 @@ class MiniCPMServiceTest(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in output.iterdir()),
                              ["chat_template.jinja", "model.safetensors", "policy_config.json", "tokenizer.json"])
             self.assertEqual(json.loads((output / "policy_config.json").read_text()),
-                             {"visual_views": "full+board-crop", "finetuning_method": "full", "merged_from": str(adapter)})
+                             {"visual_views": "full+board-crop", "finetuning_method": "full", "coordinate_space": "normalized-1000",
+                              "merged_from": str(adapter)})
             self.assertFalse(output.with_name(output.name + ".tmp").exists())
             self.assertEqual(json.loads((adapter / "policy_config.json").read_text())["finetuning_method"], "lora")
 
@@ -151,11 +152,22 @@ class MiniCPMServiceTest(unittest.TestCase):
 
     def test_parse_action_rejects_coordinates_outside_the_model_screen(self) -> None:
         # Seen in run_f630a6de round 8: accepted by serving, then rejected by the trainer's dataset check.
-        for raw in ('{"type":"tap","x":836,"y":360}', '{"type":"tap","x":10,"y":1280}',
-                    '{"type":"swipe","x1":0,"y1":0,"x2":720,"y2":0}'):
+        for raw in ('{"type":"tap","x":1000,"y":360}', '{"type":"tap","x":10,"y":1280}',
+                    '{"type":"swipe","x1":0,"y1":0,"x2":1000,"y2":0}'):
             with self.subTest(raw=raw), self.assertRaises(InvalidActionOutputError):
                 _parse_action(raw)
-        self.assertEqual(_parse_action('{"type":"tap","x":719,"y":1279}'), {"type": "tap", "x": 719, "y": 1279})
+        self.assertEqual(_parse_action('{"type":"tap","x":999,"y":999}'), {"type": "tap", "x": 999, "y": 999})
+
+    def test_checkpoints_from_the_pixel_protocol_are_refused(self) -> None:
+        # A checkpoint fine-tuned on 720x1280 pixels would tap the wrong place under normalized coordinates.
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "policy_config.json").write_text(json.dumps({"output_format": "action-v1"}))
+            service = MiniCPMService(lambda _: directory, loader=lambda _: self.fail("must not load weights"))
+            with self.assertRaisesRegex(ValueError, "pixel-720x1280.*normalized-1000"):
+                service._model("old")
+        with tempfile.TemporaryDirectory() as directory:  # A base model has no policy_config.json.
+            service = MiniCPMService(lambda _: directory, loader=lambda _: (object(), object(), None))
+            service._model("base")
 
     def test_parse_action_rejects_non_integer_coordinates_like_the_trainer(self) -> None:
         # Seen in run_6190bbd3 round 0: serving coerced "360" to 360, then the trainer rejected the row.
@@ -227,6 +239,43 @@ class MiniCPMServiceTest(unittest.TestCase):
         self.assertEqual(trial_outcome("FAILED", {"error": str(error.exception)}), "invalid_output")
         self.assertEqual(recorded[-1][4], tap)  # The step keeps the action the model chose.
 
+    def test_malformed_reply_is_re_asked_with_a_hint_before_the_step_fails(self) -> None:
+        from alvarezgui.consumer import Consumer, INVALID_OUTPUT_RETRIES
+        from alvarezgui.model import InferenceResponse
+        from alvarezgui.policy_output import policy_instruction
+
+        consumer = Consumer.__new__(Consumer)
+        consumer.lease_ttl = consumer.wait_mode = None
+        consumer.settings = SimpleNamespace(model_request_timeout_seconds=1, artifact_root=None)
+        consumer.runtime = Mock()
+        consumer._store_call = lambda method, *args: [] if method == "recent_actions" else True
+        context = {"status": "RUNNING_ENV", "current_step": 0, "max_steps": 20, "policy_version": "v",
+                   "task_id": "t", "episode_id": "e", "instruction": "Do it."}
+        bad = InvalidActionOutputError("rejected", raw_output='{"type":"tap","x":499,703}',
+                                       output_format="action-v1")
+        good = InferenceResponse(request_id="r", action={"type": "tap", "x": 499, "y": 703},
+                                 raw_output='{"type":"tap","x":499,"y":703}', model_version="v", latency_ms=1)
+
+        # One malformed reply, then a valid one: the step survives and records how many re-asks it took.
+        consumer.model_service = Mock(infer=Mock(side_effect=[bad, good]))
+        action, output = consumer._next_action(context, {"image_uri": "memory://s"}, "s", "l")
+        self.assertEqual(action, {"type": "tap", "x": 499, "y": 703})
+        self.assertEqual(output["invalid_retries"], 1)
+        first, second = [call.args[0] for call in consumer.model_service.infer.call_args_list]
+        self.assertIsNone(first.hint)  # the first attempt is the prompt every checkpoint was trained on
+        self.assertEqual(first.instruction, second.instruction)
+        self.assertIn('{"type":"tap","x":499,703}', second.hint)
+
+        # Always malformed: the step fails only after the retries are spent, keeping the last evidence.
+        consumer.model_service = Mock(infer=Mock(side_effect=InvalidActionOutputError(
+            "rejected", raw_output='{"type":"tap","x":1,2}', output_format="action-v1")))
+        with self.assertRaises(InvalidActionOutputError) as caught:
+            consumer._next_action(context, {"image_uri": "memory://s"}, "s", "l")
+        self.assertEqual(caught.exception.raw_output, '{"type":"tap","x":1,2}')
+        self.assertEqual(consumer.model_service.infer.call_count, INVALID_OUTPUT_RETRIES + 1)
+        # The hint only ever appends: without it the prompt is byte-identical to the trained one.
+        self.assertTrue(policy_instruction("Do it.", hint=second.hint).startswith(policy_instruction("Do it.")))
+
     def test_replayed_invalid_outputs_remain_rejected_with_evidence(self) -> None:
         for raw in (
             '{\n"type":"tap","x":544, "y":980}\n}',
@@ -238,36 +287,42 @@ class MiniCPMServiceTest(unittest.TestCase):
 
     def test_checkpoint_protocol_controls_prompt_budget_and_strict_parsing(self) -> None:
         from alvarezgui.model import InferenceRequest
-        from alvarezgui.policy_output import make_plan
 
-        board = ["########", "#      #", "# @$.  #", "#      #", "#      #", "########"]
-        plan = make_plan(board, "right")
+        tap = {"type": "tap", "x": 756, "y": 766}
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "policy_config.json").write_text(json.dumps({
-                "output_format": "sokoban-plan-v1", "max_tokens": 512,
+                "output_format": "action-v1", "max_tokens": 96, "coordinate_space": "normalized-1000",
             }))
             service = MiniCPMService(lambda _: directory, loader=lambda _: (object(), object(), None))
-            request = InferenceRequest(request_id="r", model_version="plan", instruction="solve", image_uri="data:,")
+            request = InferenceRequest(request_id="r", model_version="v", instruction="solve", image_uri="data:,")
             with patch("alvarezgui.minicpm_service._read_image", return_value=object()), patch.object(
-                service, "_generate", return_value=(json.dumps(plan), 0.25)
+                service, "_generate", return_value=(json.dumps(tap), 0.25)
             ) as generate:
                 response = service.infer(request)
-                self.assertEqual(response.action, plan["action"])
-                self.assertEqual(response.output_format, "sokoban-plan-v1")
+                self.assertEqual(response.action, tap)
+                self.assertEqual(response.output_format, "action-v1")
                 self.assertEqual(response.entropy, 0.25)
-                self.assertEqual(generate.call_args.args[3].max_tokens, 512)
-                self.assertIn("Output format: sokoban-plan-v1", generate.call_args.args[2][0]["content"][1]["text"])
+                self.assertEqual(generate.call_args.args[3].max_tokens, 96)
                 self.assertIsNone(request.max_tokens)
                 service.infer(request.model_copy(update={"max_tokens": 64}))
                 self.assertEqual(generate.call_args.args[3].max_tokens, 64)
-                # A valid nested action must not rescue an invalid structured response.
-                generate.return_value = (json.dumps({"action": plan["action"]}), 0.25)
+                # A valid nested action must not rescue an invalid response.
+                generate.return_value = (json.dumps({"action": tap}), 0.25)
                 with self.assertRaises(InvalidActionOutputError) as error:
                     service.infer(request)
                 self.assertEqual(error.exception.raw_output, generate.return_value[0])
-                self.assertEqual(error.exception.output_format, "sokoban-plan-v1")
-            service.unload("plan")
-            self.assertNotIn("plan", service.policy_configs)
+                self.assertEqual(error.exception.output_format, "action-v1")
+            service.unload("v")
+            self.assertNotIn("v", service.policy_configs)
+
+    def test_removed_structured_protocol_checkpoint_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "policy_config.json").write_text(json.dumps({
+                "output_format": "sokoban-plan-v1", "coordinate_space": "normalized-1000",
+            }))
+            service = MiniCPMService(lambda _: directory, loader=lambda _: (object(), object(), None))
+            with self.assertRaisesRegex(ValueError, "unsupported checkpoint output format"):
+                service.load("plan")
 
     def test_multiview_checkpoint_supplies_training_views_in_order(self) -> None:
         try:
@@ -281,7 +336,7 @@ class MiniCPMServiceTest(unittest.TestCase):
         image.paste("red", (180, 270, 360, 650))
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "policy_config.json").write_text(json.dumps({
-                "visual_views": "full+board-crop",
+                "visual_views": "full+board-crop", "coordinate_space": "normalized-1000",
             }))
             service = MiniCPMService(lambda _: directory, loader=lambda _: (object(), object(), None))
             with patch("alvarezgui.minicpm_service._read_image", return_value=image), patch.object(
@@ -314,6 +369,7 @@ class MiniCPMServiceTest(unittest.TestCase):
                 "output_format": "action-v1",
                 "max_tokens": 1,
                 "inference_mode": "perception_direction",
+                "coordinate_space": "normalized-1000",
             }))
             (checkpoint / "perception_config.json").write_text(json.dumps({
                 "direction": True,
@@ -336,7 +392,7 @@ class MiniCPMServiceTest(unittest.TestCase):
             ):
                 response = service.infer(request)
             self.assertEqual(response.action, ACTIONS["left"])
-            self.assertEqual(response.raw_output, '{"type":"tap","x":176,"y":980}')
+            self.assertEqual(response.raw_output, '{"type":"tap","x":244,"y":766}')
             self.assertEqual(response.output_format, "action-v1")
             predict.assert_called_once()
             service.unload("perception")
@@ -346,7 +402,7 @@ class MiniCPMServiceTest(unittest.TestCase):
         from alvarezgui.model import InferenceRequest
         from alvarezgui.model_http import HttpModelService
 
-        body = {"detail": "invalid plan", "raw_output": '{"board":', "output_format": "sokoban-plan-v1"}
+        body = {"detail": "invalid action", "raw_output": '{"type":"tap","x":1', "output_format": "action-v1"}
         failure = HTTPError("http://model", 422, "invalid", {}, BytesIO(json.dumps(body).encode()))
         with patch("alvarezgui.model_http.urlopen", side_effect=failure):
             with self.assertRaises(InvalidActionOutputError) as error:

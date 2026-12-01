@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shlex
+import sqlite3
 import struct
 import subprocess
 import time
@@ -12,22 +14,24 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from alvarezgui.action import (
-    MODEL_SCREEN_HEIGHT,
-    MODEL_SCREEN_WIDTH,
-    scale_action_to_screen,
-    validate_action,
-)
+from alvarezgui.action import scale_action_to_screen, validate_action
 from alvarezgui.node_agent.android_tasks import AndroidTask, resolve_android_task, sokoban_action_allowed
 from alvarezgui.node_agent.runtime import (
     Capabilities,
     InvalidStateError,
+    RejectedActionError,
     RuntimeOperationError,
     Sandbox,
     SandboxNotFoundError,
     SandboxState,
     Snapshot,
 )
+
+
+# After launching an AndroidWorld task app, wait (at most APP_CONTENT_SECONDS) for this many meaningful UI
+# elements before the first screenshot. ponytail: element-count heuristic; tune if an app's real screen is sparser.
+APP_CONTENT_SECONDS = 20.0
+APP_CONTENT_ELEMENTS = 4
 
 
 class AndroidRuntime:
@@ -42,6 +46,8 @@ class AndroidRuntime:
         # idle UI), so observe() reuses the one that ended execute() or initialize_task().
         # ponytail: assumes the fixtures change only on input; drop the reuse if one animates.
         self._ui_texts: dict[str, set[str]] = {}
+        # sandbox_id -> (android_world AsyncEnv, initialized TaskEval).
+        self._android_world: dict[str, tuple[Any, Any]] = {}
 
     def initialize_task(
         self, sandbox_id: str, task_type: str, app_image: str, instruction: str
@@ -50,7 +56,12 @@ class AndroidRuntime:
         if sandbox.state not in {SandboxState.READY, SandboxState.RUNNING}:
             raise InvalidStateError(f"cannot initialize task in {sandbox.state}")
         task = resolve_android_task(task_type, app_image)
+        if task.task_kind == "android_world":
+            task = replace(task, screen=parse_screen(getattr(self.config, "android_world_screen", "1080x2400@420")))
         self._ui_texts.pop(sandbox_id, None)
+        self._set_screen(sandbox_id, task.screen)
+        if task.task_kind == "android_world":
+            return self._initialize_android_world(sandbox_id, task, instruction)
         try:
             self._adb(sandbox_id, "shell", "am", "force-stop", task.target_package)
             if task.task_kind in {"shopping_fixture", "sokoban_fixture"}:
@@ -107,6 +118,104 @@ class AndroidRuntime:
             "foreground_package": foreground_package,
         }
 
+    def _set_screen(self, sandbox_id: str, screen: tuple[int, int, int]) -> None:
+        """Size the display per task; a sandbox clone keeps the template's, so always set it."""
+        width, height, density = screen
+        self._adb(sandbox_id, "shell", "wm", "size", f"{width}x{height}")
+        self._adb(sandbox_id, "shell", "wm", "density", str(density))
+        # screencap keeps the old size for a moment after `wm size`; acting before it settles
+        # would map coordinates onto the wrong frame.
+        deadline = time.monotonic() + max(self.config.api_timeout, 5.0)
+        while self.observe(sandbox_id)["screen_width"] != width or self._screen_sizes[sandbox_id][1] != height:
+            if time.monotonic() > deadline:
+                raise RuntimeOperationError(f"display did not change to {width}x{height}")
+            time.sleep(0.2)
+
+    def _initialize_android_world(self, sandbox_id: str, task: AndroidTask, instruction: str) -> dict[str, Any]:
+        from android_world.env import adb_utils
+
+        from alvarezgui.node_agent import android_world_env, android_world_tasks
+
+        self._tasks.pop(sandbox_id, None)
+        self._android_world.pop(sandbox_id, None)
+        env = android_world_env.make_env(
+            lambda args, timeout=None, input=None: self._adb_run(sandbox_id, args, timeout, input),
+            self.config.api_timeout,
+            reconnect=lambda: self._adb_reconnect(sandbox_id),
+        )
+        env.reset(go_home=True)
+        task_eval = android_world_tasks.instantiate(*task.android_world, env=env, expected_instruction=instruction)
+        # Start inside the task's (first) app, as the public traces in the SFT data do, not on the home screen.
+        # ponytail: departs from AndroidWorld's home-screen start; make it a per-task flag if that matters.
+        if task_eval.app_names:
+            adb_utils.launch_app(task_eval.app_names[0], env.controller)
+            # launch_app returns as soon as the activity starts; the first screenshot was then often the
+            # splash (35/86 blank in eval_6b16d60d), and capable models rightly terminated "app not loaded".
+            self._wait_for_app_content(env)
+        self._tasks[sandbox_id] = task
+        self._android_world[sandbox_id] = (env, task_eval)
+        return {
+            "task_kind": task.task_kind,
+            # Some tasks (calendar/tasks queries) only finalize their goal in initialize_task, so a caller
+            # that could not know it in advance reads the one actually in effect back from here.
+            "instruction": android_world_tasks.format_instruction(task_eval.goal),
+            "target_package": task.target_package,
+            "foreground_package": self._foreground_package(sandbox_id),
+        }
+
+    @staticmethod
+    def _wait_for_app_content(env: Any, deadline_seconds: float = APP_CONTENT_SECONDS) -> None:
+        """Until the foreground app shows more than a splash: APP_CONTENT_ELEMENTS visible elements with
+        text, a description or a click target (a splash has only its own root and a logo), then one more
+        quiet second so a list that is still loading lands too. Times out silently: some screens are sparse."""
+        deadline = time.monotonic() + deadline_seconds
+        while time.monotonic() < deadline:
+            try:
+                elements = env.controller.get_ui_elements()
+            except Exception:  # A dump fails while the app is still drawing its first frame.
+                elements = []
+            meaningful = [e for e in elements if e.is_visible and (e.text or e.content_description or e.is_clickable)]
+            if len(meaningful) >= APP_CONTENT_ELEMENTS:
+                time.sleep(1.0)
+                return
+            time.sleep(0.5)
+
+    def _android_world_reward(self, sandbox_id: str, action: dict[str, Any]) -> dict[str, Any]:
+        env, task_eval = self._android_world[sandbox_id]
+        env.interaction_cache = action.get("answer") or ""
+        try:
+            score = float(task_eval.is_successful(env))
+        except sqlite3.OperationalError as exc:
+            # Apps create some tables lazily (Retro's playing_queue appears on first playback);
+            # a missing table means the agent never produced that state.
+            if "no such table" not in str(exc):
+                raise
+            score = 0.0
+        return {
+            "total": score,
+            "progress": score,
+            "success": score >= 1.0,
+            "invalid_action": False,
+            "safety_penalty": 0.0,
+            "reward_version": "android-world-v1",
+            "task_kind": "android_world",
+            "android_world_task": task_eval.name,
+            "termination_requested": True,
+        }
+
+    def _adb_run(
+        self, sandbox_id: str, args: list[str], timeout: float | None, input: bytes | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
+        """Raw adb for android_world: the caller reads the exit code and output itself."""
+        return subprocess.run(
+            [self.config.adb_binary, "-s", self._adb_target(sandbox_id), *args],
+            check=False,
+            capture_output=True,
+            timeout=self.config.api_timeout if timeout is None else timeout,
+            input=input,
+            stdin=subprocess.DEVNULL if input is None else None,
+        )
+
     def _prepare_fixture_network(self, sandbox_id: str) -> None:
         return None
 
@@ -146,7 +255,9 @@ class AndroidRuntime:
         sandbox = self._get(sandbox_id)
         if sandbox.state not in {SandboxState.READY, SandboxState.RUNNING}:
             raise InvalidStateError(f"cannot execute action in {sandbox.state}")
-        action = validate_action(action)
+        # A thought-action-v1 policy records its reasoning on the action; nothing is executed from it.
+        action = validate_action({key: value for key, value in action.items() if key != "thought"}
+                                 if isinstance(action, dict) else action)
         action_type = action["type"]
         self._ui_texts.pop(sandbox_id, None)
         task = self._tasks.get(sandbox_id)
@@ -159,10 +270,16 @@ class AndroidRuntime:
             reward = task.reward(foreground_package, terminated=False, ui_text=ui_text)
             reward["invalid_action"] = True
             return {"done": False, "reward": reward}
-        action = scale_action_to_screen(
-            action, *self._screen_sizes.get(sandbox_id, (MODEL_SCREEN_WIDTH, MODEL_SCREEN_HEIGHT))
-        )
-        if action_type in {"tap", "swipe", "text", "back"} and self.config.network_enabled:
+        if any(key in action for key in ("x", "x1")):
+            if sandbox_id not in self._screen_sizes:
+                self.observe(sandbox_id)  # Normalized coordinates need the real screen size.
+            action = scale_action_to_screen(action, *self._screen_sizes[sandbox_id])
+        # The guest's screen bridge only accepts 720x1280 coordinates (baked into the rootfs image);
+        # any other display goes through adb, which the network path also has. _set_screen has
+        # already recorded the size of every resized display.
+        use_bridge = (self.config.network_enabled
+                      and self._screen_sizes.get(sandbox_id, BRIDGE_SCREEN) == BRIDGE_SCREEN)
+        if action_type in {"tap", "swipe", "text", "back"} and use_bridge:
             bridge_action: dict[str, Any]
             if action_type == "tap":
                 bridge_action = {"action": "tap", "x": action["x"], "y": action["y"]}
@@ -179,7 +296,15 @@ class AndroidRuntime:
                 bridge_action = {"action": "text", "text": action["text"]}
             else:
                 bridge_action = {"action": "key", "key": "BACK"}
-            self._screen_bridge_request("POST", "/input", bridge_action, sandbox_id=sandbox_id)
+            try:
+                self._screen_bridge_request("POST", "/input", bridge_action, sandbox_id=sandbox_id)
+            except RejectedActionError:
+                # Same outcome as unparseable output: the model asked for something the device
+                # cannot do (off-screen coordinates, empty or non-ASCII text).
+                reward = _reward(0.0, False) | {"invalid_action": True}
+                if task is not None and task.task_kind == "android_world":
+                    reward["reward_version"] = "android-world-v1"
+                return {"done": False, "reward": reward}
         elif action_type == "tap":
             self._adb(sandbox_id, "shell", "input", "tap", str(action["x"]), str(action["y"]))
         elif action_type == "swipe":
@@ -195,11 +320,29 @@ class AndroidRuntime:
                 str(action["duration_ms"]),
             )
         elif action_type == "text":
-            self._adb(sandbox_id, "shell", "input", "text", action["text"])
+            # adb shell re-joins argv into one remote command line: unquoted, "a b" types only "a".
+            # `input text` reads %s as a space. Long strings lose their tail in the IME, so send
+            # at most 50 characters per call.
+            text = action["text"]
+            for start in range(0, len(text), 50):
+                chunk = text[start:start + 50]
+                self._adb(sandbox_id, "shell", "input", "text", shlex.quote(chunk.replace(" ", "%s")))
         elif action_type == "back":
             self._adb(sandbox_id, "shell", "input", "keyevent", "4")
+        elif action_type == "home":
+            self._adb(sandbox_id, "shell", "input", "keyevent", "3")
+        elif action_type == "enter":
+            self._adb(sandbox_id, "shell", "input", "keyevent", "66")
+        elif action_type == "long_press":
+            x, y = str(action["x"]), str(action["y"])
+            self._adb(sandbox_id, "shell", "input", "swipe", x, y, x, y, str(action["duration_ms"]))
         elif action_type == "wait":
             time.sleep(action["duration_ms"] / 1000)
+        if task is not None and task.task_kind == "android_world":
+            # Graded once, when the model finishes: is_successful may pull app databases.
+            if action_type != "terminate":
+                return {"done": False, "reward": _reward(0.0, False) | {"reward_version": "android-world-v1"}}
+            return {"done": True, "reward": self._android_world_reward(sandbox_id, action)}
         if task is not None:
             # The success window starts at the action. A text-checked task's UI dump (about 2 s,
             # after the UI goes idle) usually fills it, so it is not dumped a second time.
@@ -303,6 +446,35 @@ class AndroidRuntime:
         output: Path | None = None,
         timeout: float | None = None,
     ) -> bytes:
+        try:
+            return self._adb_once(sandbox_id, args, output, timeout)
+        except RuntimeOperationError as exc:
+            # `adb kill-server` is the only way to clear ghost offline entries, and it drops every
+            # other connection with it; a shared host runs the worker and hand-driven sessions.
+            if "not found" not in str(exc) or not self._adb_connect(sandbox_id):
+                raise
+        return self._adb_once(sandbox_id, args, output, timeout)
+
+    def _adb_connect(self, sandbox_id: str) -> bool:
+        """Re-establish the transport; subclasses whose adbd can vanish override this."""
+        return False
+
+    def _adb_reconnect(self, sandbox_id: str) -> bool:
+        """Drop and re-open the transport: a TCP device left offline by an adbd restart needs both."""
+        try:
+            subprocess.run([self.config.adb_binary, "disconnect", self._adb_target(sandbox_id)],
+                           check=False, capture_output=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return self._adb_connect(sandbox_id)
+
+    def _adb_once(
+        self,
+        sandbox_id: str,
+        args: tuple[str, ...] | list[str],
+        output: Path | None,
+        timeout: float | None,
+    ) -> bytes:
         command = [self.config.adb_binary, "-s", self._adb_target(sandbox_id), *args]
         call_timeout = self.config.api_timeout if timeout is None else min(self.config.api_timeout, timeout)
         if call_timeout <= 0:
@@ -351,7 +523,18 @@ class AndroidRuntime:
         if state is SandboxState.STOPPED:
             self._screen_sizes.pop(sandbox.sandbox_id, None)
             self._ui_texts.pop(sandbox.sandbox_id, None)
+            self._android_world.pop(sandbox.sandbox_id, None)
         return updated
+
+
+BRIDGE_SCREEN = (720, 1280)
+
+
+def parse_screen(value: str) -> tuple[int, int, int]:
+    match = re.fullmatch(r"(\d{3,4})x(\d{3,4})@(\d{2,3})", value)
+    if match is None:
+        raise ValueError(f"screen must look like 1080x2400@420, got {value!r}")
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
 
 
 def _png_dimensions(payload: bytes) -> tuple[int, int]:
@@ -359,7 +542,7 @@ def _png_dimensions(payload: bytes) -> tuple[int, int]:
         width, height = struct.unpack(">II", payload[16:24])
         if width and height:
             return width, height
-    return MODEL_SCREEN_WIDTH, MODEL_SCREEN_HEIGHT
+    raise RuntimeOperationError("screenshot is not a PNG with a valid IHDR header")
 
 
 def _validate_id(value: str) -> None:

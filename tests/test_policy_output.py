@@ -1,20 +1,16 @@
-import copy
 import json
 import unittest
-from unittest.mock import patch
 
-from alvarezgui.policy_output import OUTPUT_FORMATS, make_plan, parse_policy_output, policy_instruction
+from alvarezgui.policy_output import OUTPUT_FORMATS, parse_policy_output, policy_instruction, retry_hint
 from alvarezgui.sokoban import ACTIONS
 
 
 class PolicyOutputTest(unittest.TestCase):
-    board = ["########", "# .    #", "# $    #", "#   @  #", "#      #", "########"]
-
-    def test_action_instruction_is_the_exact_legacy_prompt(self):
+    def test_action_instruction_is_the_exact_prompt(self):
         expected = (
             "task\n"
-            "The image is resized to a 720x1280 model canvas; output coordinates use that canvas, "
-            "and the runtime maps them to the device screen.\n"
+            "Coordinates are normalized to the screenshot: integers 0..999 on each axis, "
+            "(0,0) top-left and (999,999) bottom-right, whatever the device resolution.\n"
             "Return exactly one JSON object and nothing else. Use exactly one of these schemas: "
             '{"type":"tap","x":integer,"y":integer}, '
             '{"type":"swipe","x1":integer,"y1":integer,"x2":integer,"y2":integer,"duration_ms":integer}, '
@@ -23,13 +19,10 @@ class PolicyOutputTest(unittest.TestCase):
             "Never output a key named action, an action list, parentheses, Markdown, or explanation."
         )
         self.assertEqual(policy_instruction("task"), expected)
-        plan_prompt = policy_instruction("task", "sokoban-plan-v1")
-        self.assertIn("0-based", plan_prompt)
-        self.assertIn("six strings of eight characters", plan_prompt)
-        self.assertNotIn(self.board[1], plan_prompt)
-        self.assertEqual(OUTPUT_FORMATS, ("action-v1", "sokoban-plan-v1"))
-        with self.assertRaises(ValueError):
-            policy_instruction("task", "other")
+        self.assertEqual(OUTPUT_FORMATS, ("action-v1", "thought-action-v1"))
+        for removed in ("sokoban-plan-v1", "other"):
+            with self.subTest(removed=removed), self.assertRaises(ValueError):
+                policy_instruction("task", removed)
 
     def test_whole_json_and_strict_action_validation(self):
         raw = json.dumps(ACTIONS["left"])
@@ -39,66 +32,81 @@ class PolicyOutputTest(unittest.TestCase):
             '[{"type":"back"}]', '{"type":"back","type":"back"}',
             '{"type":"tap","x":NaN,"y":10}', '{"type":"tap","x":true,"y":10}',
             '{"type":"tap","x":"10","y":10}', '{"type":"tap","x":10.0,"y":10}',
-            '{"type":"tap","x":720,"y":10}', '{"type":"tap","x":10,"y":1280}',
+            '{"type":"tap","x":1000,"y":10}', '{"type":"tap","x":10,"y":1000}',
             '{"type":"tap","x":-1,"y":10}', '{"type":[],"x":10,"y":10}',
             '{"type":"back","extra":1}', '{"type":"wait","duration_ms":0}',
         ):
             with self.subTest(raw=invalid), self.assertRaises(ValueError):
                 parse_policy_output(invalid)
-        with self.assertRaises(ValueError):
-            parse_policy_output(raw, "unknown")
+        for removed in ("sokoban-plan-v1", "unknown"):
+            with self.subTest(removed=removed), self.assertRaises(ValueError):
+                parse_policy_output(raw, removed)
+        plan = {"board": ["########"] * 6, "decision": {"direction": "left", "effect": "move"},
+                "expected_next_state": {"player": [1, 1], "box": [2, 2]}, "action": ACTIONS["left"]}
+        with self.assertRaises(ValueError):  # a plan-shaped output is no longer accepted as an action
+            parse_policy_output(json.dumps(plan))
 
-    def test_plan_labels_moves_pushes_and_solved_boards(self):
-        move = make_plan(self.board, "left")
-        self.assertEqual(move["decision"], {"direction": "left", "effect": "move"})
-        self.assertEqual(move["expected_next_state"], {"player": [3, 3], "box": [2, 2]})
-        push_board = ["########", "# .    #", "# $    #", "# @    #", "#      #", "########"]
-        push = make_plan(push_board, "up")
-        self.assertEqual(push["decision"]["effect"], "push")
-        self.assertEqual(push["expected_next_state"], {"player": [2, 2], "box": [1, 2]})
-        solved = ["########", "# *    #", "# @    #", "#      #", "#      #", "########"]
-        self.assertEqual(parse_policy_output(json.dumps(make_plan(solved, "left")), "sokoban-plan-v1"), ACTIONS["left"])
-        with self.assertRaisesRegex(ValueError, "move or push"):
-            make_plan(solved, "up")
 
-    def test_inference_does_not_correct_or_verify_predicted_transition(self):
-        plan = make_plan(self.board, "left")
-        plan["expected_next_state"] = {"player": [4, 6], "box": [1, 1]}
-        plan["decision"]["effect"] = "push"
-        raw = json.dumps(plan)
-        with patch("alvarezgui.policy_output.transition", side_effect=AssertionError("no oracle")), patch(
-            "alvarezgui.sokoban.solve", side_effect=AssertionError("no solver")
-        ):
-            self.assertEqual(parse_policy_output(raw, "sokoban-plan-v1"), ACTIONS["left"])
-        self.assertEqual(json.loads(raw), plan)
+class RetryHintTest(unittest.TestCase):
+    def test_hint_names_the_fault_and_shows_the_rejected_tail(self) -> None:
+        # A thought-action-v1 reply leads with its thought, so the first 160 characters never reach the
+        # coordinates -- the only part that was actually rejected. Seen 25x in eval_58f65ec6: well-formed
+        # JSON whose x was a quoted string, answered with a hint telling it to include "y", which it had.
+        raw = ('{\n  "thought": "' + "x" * 150 +
+               '",\n  "type": "tap",\n  "x": "443",\n  "y": "173"\n}')
+        hint = retry_hint(raw, "thought-action-v1")
+        self.assertIn("x must be an integer", hint)
+        self.assertIn('"x": "443"', hint)
+        self.assertIn('"y": "173"', hint)
+        self.assertNotIn("including \"y\"", hint)
+        self.assertLessEqual(len(hint), 400)  # InferenceRequest.hint cap
 
-    def test_plan_schema_board_and_action_direction_are_checked(self):
-        original = make_plan(self.board, "left")
-        bad_plans = []
-        for key in original:
-            missing = copy.deepcopy(original)
-            del missing[key]
-            bad_plans.append(missing)
-        for key, value in (
-            ("board", self.board[:-1]), ("board", ["########"] * 6),
-            ("board", ["########", "# .    #", "# $    #", "#   @  #", "####### ", "########"]),
-            ("decision", {"direction": "left", "effect": "blocked"}),
-            ("decision", {"direction": [], "effect": "move"}),
-            ("expected_next_state", {"player": [6, 3], "box": [2, 2]}),
-            ("expected_next_state", {"player": [3, 8], "box": [2, 2]}),
-            ("expected_next_state", {"player": [True, 3], "box": [2, 2]}),
-            ("action", ACTIONS["right"]), ("action", {"type": "back"}),
-        ):
-            bad_plans.append({**original, key: value})
-        bad_plans.append({**original, "explanation": "move"})
-        for plan in bad_plans:
-            with self.subTest(plan=plan), self.assertRaises(ValueError):
-                parse_policy_output(json.dumps(plan), "sokoban-plan-v1")
-        with self.assertRaises(ValueError):
-            parse_policy_output(json.dumps(original))
-        with self.assertRaises(ValueError):
-            parse_policy_output(json.dumps(ACTIONS["left"]), "sokoban-plan-v1")
+    def test_a_valid_reply_is_not_second_guessed(self) -> None:
+        self.assertEqual(retry_hint('{"type":"back"}'), retry_hint('{"type":"back"}', "action-v1"))
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ActionHistoryTest(unittest.TestCase):
+    def test_history_prompt_is_shared_by_training_rows_and_serving(self) -> None:
+        from alvarezgui.minicpm_training import _validate_protocol
+        from alvarezgui.policy_output import history_steps, recent
+
+        self.assertEqual(policy_instruction("task", history=[]), policy_instruction("task"))  # old checkpoints
+        actions = [{"type": "tap", "x": 1, "y": 2}, {"type": "text", "text": "hi"}]
+        row = {"output_format": "action-v1", "instruction": "Do it.", "history": actions, "history_steps": 2,
+               "conversations": [{"role": "user", "content": policy_instruction("Do it.", history=actions)},
+                                 {"role": "assistant", "content": json.dumps({"type": "back"})}]}
+        _validate_protocol(row, "action-v1")
+        # Serving: the consumer sends the stored actions (any key order); the checkpoint keeps its last window.
+        stored = [{"y": 2, "x": 1, "type": "tap"}, {"text": "hi", "type": "text"}]
+        served = policy_instruction("Do it.", history=recent(stored, history_steps({"history_steps": 2})))
+        self.assertEqual(served, row["conversations"][0]["content"])
+        self.assertIn('{"type":"tap","x":1,"y":2}\n{"type":"text","text":"hi"}\n', served)
+        self.assertEqual(recent(stored, 0), [])
+        with self.assertRaises(ValueError):
+            _validate_protocol({**row, "history": actions[:1]}, "action-v1")
+
+
+class ThoughtActionFormatTest(unittest.TestCase):
+    def test_thought_format_round_trips_and_stays_separate_from_action_v1(self) -> None:
+        from alvarezgui.policy_output import format_history_action, parse_policy_output
+
+        thought = '{"thought":"Drawer open; tap Audio Recorder.","type":"tap","x":125,"y":209}'
+        parsed = parse_policy_output(thought, "thought-action-v1")
+        self.assertEqual(parsed, {"type": "tap", "x": 125, "y": 209,
+                                  "thought": "Drawer open; tap Audio Recorder."})
+        # Neither format may serve the other's shape: a missing thought, or one where none is allowed.
+        for raw, fmt in ((json.dumps({"type": "tap", "x": 1, "y": 2}), "thought-action-v1"),
+                         ('{"thought":" ","type":"tap","x":1,"y":2}', "thought-action-v1"),
+                         (thought, "action-v1")):
+            with self.subTest(fmt=fmt), self.assertRaises(ValueError):
+                parse_policy_output(raw, fmt)
+        # History shows the reasoning with the action; an action recorded without one is unchanged.
+        self.assertEqual(format_history_action({"thought": "Tap it.", "type": "tap", "x": 1, "y": 2}),
+                         'Tap it. {"type":"tap","x":1,"y":2}')
+        self.assertEqual(format_history_action({"type": "tap", "x": 1, "y": 2}), '{"type":"tap","x":1,"y":2}')
+
+

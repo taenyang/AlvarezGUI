@@ -5,16 +5,16 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from alvarezgui.action import MODEL_SCREEN_HEIGHT, MODEL_SCREEN_WIDTH, validate_action
-from alvarezgui.sokoban import ACTIONS, parse_board, transition
+from alvarezgui.action import COORDINATE_SCALE, validate_action
 
 
-OUTPUT_FORMATS = ("action-v1", "sokoban-plan-v1")
-PLAN_INSTRUCTION_MARKER = "Output format: sokoban-plan-v1."
+OUTPUT_FORMATS = ("action-v1", "thought-action-v1")
+# thought-action-v1 adds one leading "thought" key: the policy states what it sees and intends before
+# acting, and that sentence then appears in its own history. The action keys are identical, so a
+# thought checkpoint executes through the same runtime as an action-v1 one.
 POLICY_SUFFIXES = {
     "action-v1": (
-        "The image is resized to a 720x1280 model canvas; output coordinates use that canvas, "
-        "and the runtime maps them to the device screen.\n"
+        "Coordinates are normalized to the screenshot: integers 0..999 on each axis, (0,0) top-left and (999,999) bottom-right, whatever the device resolution.\n"
         "Return exactly one JSON object and nothing else. Use exactly one of these schemas: "
         '{"type":"tap","x":integer,"y":integer}, '
         '{"type":"swipe","x1":integer,"y1":integer,"x2":integer,"y2":integer,"duration_ms":integer}, '
@@ -22,28 +22,101 @@ POLICY_SUFFIXES = {
         '{"type":"wait","duration_ms":integer}, or {"type":"terminate","reason":"..."}. '
         "Never output a key named action, an action list, parentheses, Markdown, or explanation."
     ),
-    "sokoban-plan-v1": (
-        f"{PLAN_INSTRUCTION_MARKER}\n"
-        "The image is resized to a 720x1280 model canvas; output coordinates use that canvas, "
-        "and the runtime maps them to the device screen.\n"
-        "Read the board from the image. Return exactly one strict JSON object and nothing else: "
-        '{"board":[six strings of eight characters],'
-        '"decision":{"direction":"up|down|left|right","effect":"move|push"},'
-        '"expected_next_state":{"player":[row,col],"box":[row,col]},'
-        '"action":{"type":"tap","x":integer,"y":integer}}. '
-        "Use exactly these keys. Board symbols are # wall, space floor, @ player, $ box, "
-        ". goal, + player on goal, and * box on goal. Board coordinates are 0-based: "
-        "row 0..5, col 0..7. Predict the player and box positions after your chosen move. "
-        "Tap coordinates by direction: up=(360,836), down=(360,980), left=(176,980), "
-        "right=(544,980). Never output Markdown or explanation."
+    "thought-action-v1": (
+        "Coordinates are normalized to the screenshot: integers 0..999 on each axis, (0,0) top-left and (999,999) bottom-right, whatever the device resolution.\n"
+        "Return exactly one JSON object and nothing else, starting with a \"thought\" key of at most 30 words "
+        "that says what you see and what you intend. Use exactly one of these schemas: "
+        '{"thought":"...","type":"tap","x":integer,"y":integer}, '
+        '{"thought":"...","type":"swipe","x1":integer,"y1":integer,"x2":integer,"y2":integer,"duration_ms":integer}, '
+        '{"thought":"...","type":"text","text":"..."}, {"thought":"...","type":"back"}, '
+        '{"thought":"...","type":"wait","duration_ms":integer}, or {"thought":"...","type":"terminate","reason":"..."}. '
+        "Never output a key named action, an action list, parentheses, Markdown, or text outside the JSON."
     ),
 }
+# A thought costs tokens before the action; action-v1 keeps its 128 so existing checkpoints are untouched.
+MAX_TOKENS = {"action-v1": 128, "thought-action-v1": 256}
 
 
-def policy_instruction(instruction: str, output_format: str = "action-v1") -> str:
+# Most previous actions a request carries; a checkpoint's policy_config ``history_steps`` picks how many it uses.
+MAX_HISTORY = 16
+# The thought-action-v1 prompt asks for "at most 30 words"; training targets must obey it.
+THOUGHT_MAX_WORDS = 30
+
+
+# Recorded alongside an action but never executed: the reasoning behind it and what it did.
+HISTORY_ANNOTATIONS = ("thought", "screen_changed", "foreground")
+
+
+def format_history_action(action: dict[str, Any]) -> str:
+    """One previous action as the prompt shows it: why it was taken, what it was, and what it did.
+
+    ``thought`` goes in front, so the history says why each step was taken and not only where it tapped.
+    ``screen_changed`` false becomes "-> no effect", the state a policy lands in after tapping empty
+    space; ``foreground`` names the app the step left on screen. An action recorded without any of these
+    renders exactly as before, so older checkpoints see the prompt they were trained on.
+    """
+    if not isinstance(action, dict):
+        return json.dumps(validate_action(action), separators=(",", ":"), ensure_ascii=False)
+    bare = {key: item for key, item in action.items() if key not in HISTORY_ANNOTATIONS}
+    rendered = json.dumps(validate_action(bare), separators=(",", ":"), ensure_ascii=False)
+    thought = action.get("thought")
+    if isinstance(thought, str) and thought.strip():
+        rendered = f"{thought.strip()} {rendered}"
+    outcome = []
+    if action.get("screen_changed") is False:
+        outcome.append("no effect")
+    foreground = action.get("foreground")
+    if isinstance(foreground, str) and foreground.strip():
+        outcome.append(foreground.strip())
+    return f"{rendered} -> {', '.join(outcome)}" if outcome else rendered
+
+
+def retry_hint(raw_output: str, output_format: str = "action-v1") -> str:
+    """Tell the model what was wrong with its rejected output, so a retry is not the same greedy output.
+
+    Only ever appended on a retry: a first attempt keeps the prompt every checkpoint was trained on.
+
+    The fault is named by re-validating the rejected text with the same parser serving used, because a
+    generic "the JSON was wrong" is not actionable: 41 of 160 recorded rejections were well-formed JSON
+    whose coordinates were quoted strings, and the old fixed text told those replies to fix "y" -- which
+    was already present. The tail is quoted rather than the head: a thought-action-v1 reply leads with
+    its thought, so the first 160 characters never reach the coordinates that were actually rejected.
+    """
+    fault = ""
+    try:
+        parse_policy_output(raw_output or "", output_format)
+    except (ValueError, TypeError) as exc:
+        fault = str(exc)[:120]
+    preview = (raw_output or "")[-160:]
+    return ("\nYour previous reply was rejected" + (f" ({fault})" if fault else "") +
+            f". It ended with: {preview!r}. Reply with one corrected JSON object and nothing else.")[:400]
+
+
+def policy_instruction(instruction: str, output_format: str = "action-v1",
+                       history: list[dict[str, Any]] | None = None, hint: str | None = None) -> str:
+    """The exact user prompt: the task, then (if any) this episode's previous actions, then the schema.
+
+    Without history and hint the prompt is unchanged, so checkpoints trained before them keep their prompts.
+    """
     if output_format not in OUTPUT_FORMATS:
         raise ValueError(f"unsupported output format: {output_format!r}")
-    return f"{instruction}\n{POLICY_SUFFIXES[output_format]}"
+    past = ""
+    if history:
+        past = "Previous actions in this task, oldest first:\n" + "".join(
+            f"{format_history_action(action)}\n" for action in history)
+    return f"{instruction}\n{past}{POLICY_SUFFIXES[output_format]}{hint or ''}"
+
+
+def history_steps(policy: dict[str, Any]) -> int:
+    """How many previous actions a checkpoint was trained to see (0 for checkpoints that predate history)."""
+    steps = policy.get("history_steps", 0)
+    if type(steps) is not int or not 0 <= steps <= MAX_HISTORY:
+        raise ValueError("invalid checkpoint history_steps")
+    return steps
+
+
+def recent(history: list[dict[str, Any]], steps: int) -> list[dict[str, Any]]:
+    return history[-steps:] if steps else []
 
 
 def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -59,63 +132,30 @@ def _reject_constant(value: str) -> None:
     raise ValueError(f"invalid JSON constant: {value}")
 
 
-def _keys(value: Any, expected: set[str], name: str) -> None:
-    if not isinstance(value, dict) or set(value) != expected:
-        raise ValueError(f"{name} must contain exactly {', '.join(sorted(expected))}")
-
-
 def parse_policy_output(raw_output: str, output_format: str = "action-v1") -> dict[str, Any]:
-    """Validate a complete JSON prediction and return its executable action.
-
-    A plan's board and future state are predictions, not teacher inputs. Only their
-    schema is checked here; their accuracy belongs to offline evaluation.
-    """
+    """Validate a complete JSON prediction and return its executable action."""
     if output_format not in OUTPUT_FORMATS:
         raise ValueError(f"unsupported output format: {output_format!r}")
     if not isinstance(raw_output, str):
         raise ValueError("policy output must be a JSON string")
     value = json.loads(raw_output, object_pairs_hook=_object, parse_constant=_reject_constant)
     action_value = value
-    if output_format == "sokoban-plan-v1":
-        _keys(value, {"board", "decision", "expected_next_state", "action"}, "plan")
-        parse_board(value["board"])
-        decision = value["decision"]
-        _keys(decision, {"direction", "effect"}, "decision")
-        if decision["direction"] not in tuple(ACTIONS) or decision["effect"] not in ("move", "push"):
-            raise ValueError("invalid plan direction or effect")
-        state = value["expected_next_state"]
-        _keys(state, {"player", "box"}, "expected_next_state")
-        for position in state.values():
-            if (not isinstance(position, list) or len(position) != 2
-                    or any(type(coordinate) is not int for coordinate in position)
-                    or not (0 <= position[0] < 6 and 0 <= position[1] < 8)):
-                raise ValueError("state coordinates must be [row,col] integers within the board")
-        action_value = value["action"]
-        _keys(action_value, {"type", "x", "y"}, "plan action")
-        if action_value != ACTIONS[decision["direction"]]:
-            raise ValueError("plan action does not match direction")
     if not isinstance(action_value, dict) or not isinstance(action_value.get("type"), str):
         raise ValueError("action must be an object with a string type")
+    thought = None
+    if output_format == "thought-action-v1":
+        thought = action_value.get("thought")
+        if not isinstance(thought, str) or not thought.strip():
+            raise ValueError("thought-action-v1 requires a non-empty thought")
+        action_value = {key: item for key, item in action_value.items() if key != "thought"}
+    elif "thought" in action_value:
+        raise ValueError("action-v1 does not allow a thought key")
     action = validate_action(action_value)
     for key in ("x", "y", "x1", "y1", "x2", "y2", "duration_ms"):
         if key in action_value and type(action_value[key]) is not int:
             raise ValueError(f"{key} must be an integer")
         if key in action and key != "duration_ms":
-            bound = MODEL_SCREEN_WIDTH if key.startswith("x") else MODEL_SCREEN_HEIGHT
-            if not 0 <= action[key] < bound:
-                raise ValueError(f"{key} is outside the model screen")
-    return action
-
-
-def make_plan(board: list[str], direction: str) -> dict[str, Any]:
-    """Build an offline transition label; never called to repair model output."""
-    walls, player, box, _ = parse_board(board)
-    next_player, next_box = transition(walls, player, box, direction)
-    if (next_player, next_box) == (player, box):
-        raise ValueError("plan direction must produce a move or push")
-    return {
-        "board": list(board),
-        "decision": {"direction": direction, "effect": "push" if next_box != box else "move"},
-        "expected_next_state": {"player": list(next_player), "box": list(next_box)},
-        "action": dict(ACTIONS[direction]),
-    }
+            if not 0 <= action[key] < COORDINATE_SCALE:
+                raise ValueError(f"{key} is outside the normalized screen")
+    # The thought rides along so the consumer can record it; the runtime ignores unknown keys.
+    return {**action, "thought": thought} if thought else action

@@ -174,15 +174,20 @@ class TaskStore:
             WHERE t.status = 'QUEUED' AND e.status = 'QUEUED'
               AND t.runtime_backend IN ('firecracker', 'docker')
               AND NOT EXISTS (
-                  -- An H800 trial waits until its own model's service (or a legacy single-pod one) is published.
+                  -- An H800 trial waits until its model is served: its own evaluation pod, or a
+                  -- resident H800 deployment the console put online for this version.
                   SELECT 1 FROM evaluations AS ev
                   WHERE ev.eval_id = t.eval_id AND ev.accelerator = 'h800' AND ev.model_endpoint IS NULL
                     AND NOT EXISTS (SELECT 1 FROM evaluation_model_endpoints AS me
                                     WHERE me.eval_id = t.eval_id AND me.model_version = t.policy_version)
+                    AND NOT EXISTS (SELECT 1 FROM model_deployments AS d
+                                    WHERE d.model_version = t.policy_version AND d.endpoint IS NOT NULL)
               )
               AND NOT EXISTS (
                   SELECT 1 FROM training_runs AS r
                   WHERE r.run_id = t.run_id AND r.config->>'accelerator' = 'h800' AND r.model_endpoint IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM model_deployments AS d
+                                    WHERE d.model_version = t.policy_version AND d.endpoint IS NOT NULL)
               )
         """
         params: tuple[Any, ...] = ()
@@ -231,6 +236,16 @@ class TaskStore:
             params = (runtime_backend,)
         with self.connection.transaction():
             return self.connection.execute(query, params).fetchone()["count"]
+
+    def touch_allocating(self, task_ids: list[str]) -> int:
+        """Keep tasks a consumer is still setting up from looking stale to requeue_stale_allocating."""
+        if not task_ids:
+            return 0
+        with self.connection.transaction():
+            return self.connection.execute(
+                "UPDATE tasks SET updated_at = CURRENT_TIMESTAMP WHERE task_id = ANY(%s) AND status = 'ALLOCATING'",
+                (task_ids,),
+            ).rowcount
 
     def requeue_stale_allocating(self, stale_after: timedelta = timedelta(minutes=5)) -> int:
         with self.connection.transaction():
@@ -350,18 +365,47 @@ class TaskStore:
                        t.runtime_backend, e.episode_id, e.status AS episode_status,
                        e.actual_runtime_backend,
                        COALESCE(ev.accelerator, r.config->>'accelerator') AS accelerator,
-                       COALESCE(me.endpoint, ev.model_endpoint, r.model_endpoint) AS model_endpoint,
-                       COALESCE(me.token, ev.model_token, r.model_token) AS model_token
+                       COALESCE(me.endpoint, ev.model_endpoint, r.model_endpoint, d.endpoint) AS model_endpoint,
+                       COALESCE(me.token, ev.model_token, r.model_token, d.token) AS model_token
                 FROM tasks AS t
                 JOIN episodes AS e ON e.task_id = t.task_id
                 LEFT JOIN evaluations AS ev ON ev.eval_id = t.eval_id
                 LEFT JOIN evaluation_model_endpoints AS me
                        ON me.eval_id = t.eval_id AND me.model_version = t.policy_version
                 LEFT JOIN training_runs AS r ON r.run_id = t.run_id
+                LEFT JOIN model_deployments AS d ON d.model_version = t.policy_version
                 WHERE t.task_id = %s AND e.episode_id = %s
                 """,
                 (task_id, episode_id),
             ).fetchone()
+
+    def recent_actions(self, episode_id: str, limit: int) -> list[dict[str, Any]]:
+        """This episode's last ``limit`` executed actions, oldest first (the policy's history).
+
+        Each carries the outcome the next step observed: ``screen_changed`` false means the action did
+        nothing (a tap on empty space), and ``foreground`` is the app it left behind. Both come from
+        observations already stored, so this adds no per-step recording. The newest action has no
+        successor yet and so carries no outcome.
+        """
+        with self.connection.transaction():
+            rows = self.connection.execute(
+                "SELECT action, observation->>'screen_hash' AS screen_hash, "
+                "observation->>'foreground_package' AS foreground "
+                "FROM steps WHERE episode_id = %s ORDER BY step_id DESC LIMIT %s",
+                (episode_id, limit + 1),  # one extra: the oldest only serves as the previous screen
+            ).fetchall()
+        rows.reverse()
+        history = []
+        for index, row in enumerate(rows):
+            action = dict(row["action"])
+            following = rows[index + 1] if index + 1 < len(rows) else None
+            if following is not None:
+                if row["screen_hash"] and following["screen_hash"]:
+                    action["screen_changed"] = row["screen_hash"] != following["screen_hash"]
+                if following["foreground"]:
+                    action["foreground"] = following["foreground"]
+            history.append(action)
+        return history[-limit:]
 
     def create_lease(
         self,

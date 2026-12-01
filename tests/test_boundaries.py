@@ -7,7 +7,6 @@ from unittest.mock import MagicMock, patch
 
 from alvarezgui.action import validate_action
 from alvarezgui.app import create_app
-from alvarezgui.config import Settings
 from testdb import test_settings
 from alvarezgui.consumer import Consumer
 from alvarezgui.db import connect
@@ -16,14 +15,10 @@ from runtime_stub import StubRuntime
 from alvarezgui.registry import (
     DatasetRequest,
     ModelVersionRequest,
-    RegistryConflictError,
     RegistryStore,
-    TrainingAlreadyRunningError,
     TrainingRunRequest,
 )
 from alvarezgui.task_store import TaskCreateRequest, TaskStore
-from alvarezgui.training import GroupAdvantageEstimator, TrainingRound
-from alvarezgui.training_worker import TrainingWorker
 
 from test_tasks_api import request
 
@@ -46,31 +41,6 @@ class BoundariesTest(unittest.TestCase):
             validate_action({"type": "tap", "x": -1, "y": 2})
         with self.assertRaises(ValueError):
             validate_action({"type": "tap", "x1": 1, "y1": 2, "x2": 3, "y2": 4})
-
-    def test_group_advantages_are_normalized_per_group(self) -> None:
-        advantages = GroupAdvantageEstimator().estimate([("a", 1), ("a", 3), ("b", 5)])
-        self.assertEqual([round(item.value, 6) for item in advantages[:2]], [-1.0, 1.0])
-        self.assertEqual(advantages[2].value, 0.0)
-
-    def test_training_round_validates_actions_and_evaluates_checkpoint(self) -> None:
-        episodes = [
-            {
-                "episode_id": f"episode-{index}",
-                "group_id": "group-1",
-                "steps": [{"action": {"type": "terminate", "reason": "success"}}],
-                "reward": {"total": reward},
-            }
-            for index, reward in enumerate((0.0, 1.0))
-        ]
-        for algorithm in ("grpo", "gigpo"):
-            with self.subTest(algorithm=algorithm):
-                training = TrainingRound()
-                with patch.object(training.updater, "update", wraps=training.updater.update) as update:
-                    result = training.run(algorithm, episodes)
-                self.assertEqual([a.value for a in update.call_args.args[1]], [-1.0, 1.0])
-                self.assertTrue(result.accepted)
-                self.assertIsNone(result.checkpoint_uri)
-                self.assertEqual(result.metrics["action_format_rate"], 1.0)
 
     def test_lease_heartbeat_and_lifecycle_api(self) -> None:
         task = TaskCreateRequest(
@@ -353,21 +323,30 @@ class BoundariesTest(unittest.TestCase):
         self.assertEqual(replay_status, 200)
         self.assertEqual(first["run_id"], replay["run_id"])
 
-        result = TrainingWorker(
-            self.settings,
-            rollout_provider=lambda run: [
-                {
-                    "episode_id": "episode-1",
-                    "group_id": "group-1",
-                    "steps": [{"action": {"type": "terminate", "reason": "success"}}],
-                    "reward": {"total": 1.0},
-                }
-            ],
-        ).run_once()
-        self.assertEqual(result["status"], "SUCCEEDED")
-        get_status, run = request(app, "GET", f"/api/v1/training/runs/{first['run_id']}")
-        self.assertEqual(get_status, 200)
-        self.assertEqual(run["status"], "SUCCEEDED")
+    def test_two_runs_submitted_in_the_same_second_get_distinct_ids(self) -> None:
+        """run_<algorithm>_<data>_<timestamp> is not a uuid: two submissions that land in the same second
+        both saw an empty SELECT and the second INSERT hit the run_id primary key (a 500 for the caller)."""
+        from datetime import datetime, timedelta, timezone
+
+        with connect(self.settings) as connection:
+            store = RegistryStore(connection)
+            store.register_model(ModelVersionRequest(version="base-v1", base_model="MiniCPM-V"))
+            store.register_dataset(DatasetRequest(dataset_version="dataset-v1", source="memory://d",
+                                                  schema_version="trajectory-v1", sample_count=1))
+            request = TrainingRunRequest(
+                algorithm="grpo", base_model="base-v1", dataset_version="dataset-v1",
+                environment_version="env", reward_version="reward",
+                config={"tasks": [{"task_type": "sokoban", "app_image": "android-sokoban-v1:train-000"}]})
+            # Same instant for both, which is what two concurrent submissions see.
+            moment = datetime.now(timezone(timedelta(hours=8))).replace(microsecond=0)
+            first = store._new_run_id(request, moment)
+            other = RegistryStore(connection).create_training_run(request, "key-1")[0]["run_id"]
+            second = store._new_run_id(request, moment)
+            self.assertNotEqual(first, second)
+            self.assertNotEqual(other, second)
+            # And the second one is still a legal Kubernetes label value (underscores and dots are allowed).
+            self.assertLessEqual(len(second), 63)
+            self.assertRegex(second, r"^[A-Za-z0-9]([-A-Za-z0-9._]*[A-Za-z0-9])?$")
 
 
 if __name__ == "__main__":

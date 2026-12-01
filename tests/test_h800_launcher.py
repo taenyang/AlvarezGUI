@@ -1,5 +1,6 @@
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -14,10 +15,14 @@ from alvarezgui.h800_launcher import (
     deployment_manifest,
     from_cfs,
     sha256_tree,
+    tensor_parallel_size,
     to_cfs,
 )
 from alvarezgui.training_agent import epoch_checkpoints
 
+# One card, as the real template asks for it; multi-card pods scale these three proportionally.
+GPU_RESOURCES = {"baidu.com/gpu_core_best_effort": "100", "baidu.com/gpu_count_best_effort": "1",
+                 "baidu.com/gpu_memory_best_effort": "812", "bars.baidu.com/fuse": "1"}
 TEMPLATE = {
     "apiVersion": "apps/v1", "kind": "Deployment",
     "metadata": {"name": "template", "namespace": "ns", "uid": "x",
@@ -25,7 +30,9 @@ TEMPLATE = {
                  "annotations": {"volcano.sh/queue-name": "q", "kubectl.kubernetes.io/last-applied-configuration": "{}"}},
     "spec": {"replicas": 0, "selector": {"matchLabels": {"gpu-be-label": "template"}},
              "template": {"metadata": {"labels": {"gpu-be-label": "template"}},
-                          "spec": {"containers": [{"name": "c", "command": ["sleep", "infinity"]}]}}},
+                          "spec": {"containers": [{"name": "c", "command": ["sleep", "infinity"],
+                                                   "resources": {"limits": dict(GPU_RESOURCES),
+                                                                 "requests": dict(GPU_RESOURCES)}}]}}},
     "status": {"replicas": 0},
 }
 
@@ -110,6 +117,16 @@ class H800LauncherTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             to_cfs("/etc/passwd", root)
 
+    def test_deployment_names_are_valid_for_readable_run_ids(self) -> None:
+        import re
+        hex_id = "run_705cf1b36f1b46c1a54324a527a12415"
+        self.assertEqual(H800Launcher.deployment_name(hex_id, "round-3"), "alvarez-train-705cf1b36f1b-3")
+        readable = [H800Launcher.deployment_name(f"run_dr_grpo_sokoban-train_20261126-16532{i}") for i in range(2)]
+        self.assertNotEqual(*readable)
+        for name in readable:
+            self.assertRegex(name, r"^alvarez-train-[0-9a-f]{12}$")
+        self.assertTrue(re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", readable[0]))
+
     def test_manifest_copies_template_under_new_name(self) -> None:
         manifest = deployment_manifest(TEMPLATE, "alvarez-train-abc", "run_abc", Path("/cfs/pod.sh"))
         self.assertEqual(manifest["metadata"], {
@@ -141,6 +158,7 @@ class H800LauncherTest(unittest.TestCase):
             model = serving / "home/alvarez-models/M"
             model.mkdir(parents=True)
             (model / "config.json").write_text("{}")
+            (model / "model.safetensors").write_bytes(b"")
             cp = MagicMock()
             claims = iter([{"run": {"run_id": "run_abc", "algorithm": "sft", "base_model": "base",
                                     "config": {"checkpoint_every": 2},
@@ -214,6 +232,7 @@ class H800LauncherTest(unittest.TestCase):
             model = serving / "home/alvarez-models/M"
             model.mkdir(parents=True)
             (model / "config.json").write_text("{}")
+            (model / "model.safetensors").write_bytes(b"")
             run = {"run_id": "run_abc", "algorithm": "grpo", "base_model": "base", "dataset_version": None,
                    "base_model_checkpoint_uri": "file:///home/alvarez-models/M",
                    "config": {"rounds": 3, "temperature": 0.7, "tasks": [{"task_type": "sokoban", "app_image": "a"}]}}
@@ -280,13 +299,13 @@ class H800LauncherTest(unittest.TestCase):
             self.assertEqual(list(launcher.deployments), ["alvarez-train-abc-0"])
             self.assertIn(str(run_dir / "src"), (run_dir / "round-0/pod.sh").read_text())
             finish_pod(0)
-            launcher.tick()  # Publish round 0 to the serving host.
-            self.assertEqual(launcher.deployments, {})
+            launcher.tick()  # Publish round 0 to the serving host and, in the same tick, start round 1's service.
+            self.assertEqual(list(launcher.deployments), ["alvarez-roll-abc-1"])
             self.assertEqual((serving / "home/alvarez-checkpoints/run_abc/round-0/model.safetensors").read_bytes(),
                              b"round-0")
             serve_round(1, "abc-r0")  # Round 1 sampled with the round-0 policy...
-            launcher.tick()  # ...and skipped.
-            self.assertEqual(launcher.deployments, {})
+            launcher.tick()  # ...and skipped; round 2's service starts in the same tick.
+            self.assertEqual(list(launcher.deployments), ["alvarez-roll-abc-2"])
             serve_round(2, "abc-r0")
             launcher.tick()
             spec = json.loads((run_dir / "round-2/spec.json").read_text())
@@ -294,9 +313,7 @@ class H800LauncherTest(unittest.TestCase):
                              (str(root / "alvarez-checkpoints/run_abc/round-0"), 5))
             self.assertEqual(list(launcher.deployments), ["alvarez-train-abc-2"])
             finish_pod(2)
-            launcher.tick()
-            agent.finish.assert_not_called()
-            launcher.tick()  # All rounds done.
+            launcher.tick()  # Round 2 registered and, with all rounds done, the run succeeds in the same tick.
             self.assertEqual(agent.finish.call_args.args[:2], ("run_abc", True))
             self.assertEqual(agent.finish.call_args.args[2]["model_version"], "abc-r2")
             self.assertEqual(agent.finish.call_args.args[3], "file:///home/alvarez-checkpoints/run_abc/round-2")
@@ -311,6 +328,7 @@ class H800LauncherTest(unittest.TestCase):
             model = serving / "home/alvarez-models/M"
             model.mkdir(parents=True)
             (model / "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
+            (model / "model.safetensors").write_bytes(b"")
             run = {"run_id": "run_abc", "algorithm": "grpo", "base_model": "base", "dataset_version": None,
                    "base_model_checkpoint_uri": "file:///home/alvarez-models/M",
                    "config": {"rounds": 2, "temperature": 1.0, "tasks": [{"task_type": "sokoban", "app_image": "a"}]}}
@@ -353,6 +371,7 @@ class H800LauncherTest(unittest.TestCase):
                     copy = Path(str(output) + "-merged")
                     copy.mkdir()
                     (copy / "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
+                    (copy / "model.safetensors").write_bytes(b"")
                 (run_dir / f"round-{number}/COMPLETE").write_text("{}")
                 return output
 
@@ -364,6 +383,9 @@ class H800LauncherTest(unittest.TestCase):
             self.assertIn("livenessProbe", container)
             self.assertIn(str(serve / "ready.json"), container["livenessProbe"]["exec"]["command"][2])
             self.assertTrue(json.loads((serve / "spec.json").read_text())["resident"])
+            # The pod reserves the same fraction the card count was sized against; a smaller default
+            # here would hand a two-card pod 40 GB per card instead of the 44 it was planned for.
+            self.assertEqual(json.loads((serve / "spec.json").read_text())["sglang_memory"], 0.8)
             base = root / "alvarez-models/M"
             (serve / "ready.json").write_text(json.dumps({"port": 4321}))
             launcher.tick()  # Answering, but not yet on round 0's policy: nothing is published or sampled.
@@ -399,10 +421,14 @@ class H800LauncherTest(unittest.TestCase):
             self.assertTrue(merged0.is_dir())  # In use by the service.
             launcher.tick()  # Round 1 rollouts done.
             finish_round(1, merged=False)  # The last round is not merged.
+            copying = threading.Event()
+            launcher.copy_to_serving = lambda run_id, output: (copying.wait(10), copied.append(output.name),
+                                                               f"file:///home/{output.name}")[2]
             launcher.tick()
+            agent.finish.assert_not_called()  # Round 1 is not on the 4090 yet.
+            copying.set()
             launcher.copy_threads["run_abc"].join()
             self.assertEqual(copied, ["round-1"])  # The last round is the run's model: copied to the 4090.
-            agent.finish.assert_not_called()  # Round 1 is not on the 4090 yet.
             launcher.tick()  # Register round 1; all rounds on the 4090: succeed and delete both deployments.
             self.assertEqual(agent.finish.call_args.args[:2], ("run_abc", True))
             self.assertEqual(agent.finish.call_args.args[2]["model_version"], "run_abc-r1")
@@ -487,6 +513,7 @@ class H800LauncherTest(unittest.TestCase):
             base = serving / "home/alvarez-models/M"
             base.mkdir(parents=True)
             (base / "config.json").write_text("{}")
+            (base / "model.safetensors").write_bytes(b"")  # tensor_parallel_size sizes the adapter by its base
             candidate = serving / "home/alvarez-checkpoints/cand"
             candidate.mkdir(parents=True)
             (candidate / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": "/home/alvarez-models/M"}))
@@ -631,6 +658,190 @@ class H800LauncherTest(unittest.TestCase):
             launcher.advance_serving(evaluation, root / "alvarez-serving/eval_a")
             self.assertIn("m1", launcher.serving_failed.call_args.args[2])
             self.assertIn("restarted more than", launcher.serving_failed.call_args.args[2])
+
+    def test_resident_deployment_serves_a_version_and_its_evaluation_gets_no_pod(self) -> None:
+        """The console puts a version online on H800: one pod serves it, an evaluation of it reuses that pod,
+        and withdrawing the version deletes the pod."""
+        with tempfile.TemporaryDirectory() as directory:
+            root, serving = Path(directory, "cfs"), Path(directory, "gpu")
+            model = serving / "home/alvarez-models/M"
+            model.mkdir(parents=True)
+            (model / "config.json").write_text("{}")
+            (model / "model.safetensors").write_bytes(b"")
+            deployments, calls = [{"model_version": "M", "requested_epoch": 1.0, "endpoint": None,
+                                   "token": None, "error": None}], []
+
+            def call(method, path, body=None, *args, **kwargs):
+                calls.append((method, path, body))
+                if path == "/internal/v1/deployments/h800":
+                    return deployments
+                if path.startswith("/internal/v1/model-versions/"):
+                    return {"checkpoint_uri": "file:///home/alvarez-models/M"}
+                if path.endswith("/evaluations/h800"):
+                    return []
+                return {"run": None}
+
+            cp = MagicMock()
+            cp.call.side_effect = call
+            launcher = FakeLauncher(root, serving, cp)
+            launcher.healthy = MagicMock(return_value=True)
+            launcher.tick()
+            work = root / "alvarez-deployments/M"
+            name = launcher.deployment_pod_name("M")
+            self.assertEqual(sorted(launcher.deployments), [name])
+            self.assertEqual([json.loads((work / "spec.json").read_text())["models"]],
+                             [{"M": {"path": str(root / "alvarez-models/M"), "backend": "hf"}}])
+            self.assertEqual((work / "token").stat().st_mode & 0o777, 0o600)
+            reports = lambda: [(body["endpoint"], body["error"]) for method, path, body in calls
+                               if path == "/internal/v1/deployments/M/endpoint"]
+            self.assertEqual(reports(), [])  # This tick only staged and created the pod.
+            launcher.tick()
+            self.assertEqual(reports(), [])  # Pending pod: the console shows 部署中, nothing to report.
+
+            (work / "ready.json").write_text(json.dumps({"port": 4321}))
+            launcher.tick()
+            self.assertEqual(reports(), [("http://10.0.0.5:4321", None)])
+            deployments[0]["endpoint"] = "http://10.0.0.5:4321"  # What the control plane stored.
+            launcher.tick()
+            self.assertEqual(reports(), [("http://10.0.0.5:4321", None)])  # Unchanged: not republished.
+            self.assertEqual(launcher.resident_versions, {"M"})
+
+            # An evaluation of that version gets no pod of its own: its trials use the resident endpoint.
+            evaluation = {"eval_id": "eval_a", "model_versions": ["M", "other"], "model_endpoint": None}
+            launcher.serving_model = lambda version: model
+            launcher.start_serving(evaluation)
+            pod = root / "alvarez-serving/eval_a/models/0/spec.json"
+            self.assertEqual(sorted(launcher.deployments), sorted([name, "alvarez-eval-a-m0"]))
+            self.assertEqual(json.loads(pod.read_text())["model_version"], "other")
+
+            deployments.clear()  # Taken offline from the console.
+            launcher.tick()
+            self.assertEqual(sorted(launcher.deployments), [])
+            self.assertFalse(work.exists())
+            self.assertEqual(launcher.resident_versions, set())
+
+    def test_failed_deployment_is_reported_once_and_restarted_when_asked_again(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root, serving = Path(directory, "cfs"), Path(directory, "gpu")
+            model = serving / "home/alvarez-models/M"
+            model.mkdir(parents=True)
+            (model / "config.json").write_text("{}")
+            (model / "model.safetensors").write_bytes(b"")
+            row, calls = {"model_version": "M", "requested_epoch": 1.0, "endpoint": None,
+                          "token": None, "error": None}, []
+
+            def call(method, path, body=None, *args, **kwargs):
+                calls.append((method, path, body))
+                if path == "/internal/v1/deployments/h800":
+                    return [row]
+                if path.startswith("/internal/v1/model-versions/"):
+                    return {"checkpoint_uri": "file:///home/alvarez-models/M"}
+                if path.endswith("/evaluations/h800"):
+                    return []
+                return {"run": None}
+
+            cp = MagicMock()
+            cp.call.side_effect = call
+            launcher = FakeLauncher(root, serving, cp)
+            launcher.tick()
+            work = root / "alvarez-deployments/M"
+            (work / "FAILED").write_text("CUDA out of memory")
+            launcher.tick()
+            reports = [body for method, path, body in calls if path == "/internal/v1/deployments/M/endpoint"]
+            self.assertEqual(reports[-1]["endpoint"], None)
+            self.assertIn("CUDA out of memory", reports[-1]["error"])
+            self.assertEqual(launcher.deployments, {})  # The failed pod is gone.
+            row["error"] = reports[-1]["error"]
+            launcher.tick()
+            self.assertEqual(len([c for c in calls if c[1] == "/internal/v1/deployments/M/endpoint"]), len(reports))
+            self.assertEqual(launcher.deployments, {})  # Reported once; nothing loops.
+
+            row.update(error=None, requested_epoch=2.0)  # 上线到 H800 again: a fresh pod and a fresh start.
+            launcher.tick()
+            launcher.tick()
+            self.assertEqual(sorted(launcher.deployments), [launcher.deployment_pod_name("M")])
+            self.assertEqual(json.loads((work / "requested.json").read_text()), 2.0)
+
+    def test_weights_too_large_for_one_card_are_split_over_two(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            def weights(name: str, gigabytes: float) -> Path:
+                model = Path(directory, name)
+                model.mkdir()
+                (model / "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
+                # Sparse: st_size is all tensor_parallel_size reads, so no bytes hit the disk.
+                with (model / "model.safetensors").open("wb") as handle:
+                    handle.truncate(int(gigabytes * 1000**3))
+                return model
+
+            # 0.8 of an 80 GB card minus 20 GB of KV cache leaves 44 GB per card.
+            self.assertEqual(tensor_parallel_size(weights("small", 3)), 1)
+            self.assertEqual(tensor_parallel_size(weights("edge", 44)), 1)
+            self.assertEqual(tensor_parallel_size(weights("large", 70)), 2)
+            self.assertEqual(tensor_parallel_size(weights("huge", 100)), 4)
+            with self.assertRaises(ValueError):
+                tensor_parallel_size(weights("absurd", 60), cap=1)
+            # An adapter is small but loads its base alongside it: the pod is sized for the base.
+            adapter = Path(directory, "adapter")
+            adapter.mkdir()
+            (adapter / "adapter_config.json").write_text(
+                json.dumps({"base_model_name_or_path": str(Path(directory, "large"))}))
+            self.assertEqual(tensor_parallel_size(adapter), 2)
+
+    def test_multi_card_pod_scales_every_gpu_resource(self) -> None:
+        single = deployment_manifest(TEMPLATE, "n", "run_a", Path("/pod.sh"))["spec"]["template"]["spec"]
+        self.assertEqual(single["containers"][0]["resources"]["limits"], GPU_RESOURCES)
+        double = deployment_manifest(TEMPLATE, "n", "run_a", Path("/pod.sh"), cards=2)["spec"]["template"]["spec"]
+        for section in ("limits", "requests"):
+            self.assertEqual(double["containers"][0]["resources"][section], {
+                "baidu.com/gpu_core_best_effort": "200", "baidu.com/gpu_count_best_effort": "2",
+                "baidu.com/gpu_memory_best_effort": "1624",
+                "bars.baidu.com/fuse": "1",  # Not a gpu_ key: left alone.
+            })
+        self.assertEqual(TEMPLATE["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"],
+                         GPU_RESOURCES)  # The template itself is never mutated.
+
+    def test_training_a_70gb_model_asks_for_two_cards(self) -> None:
+        """SFT pods are sized like evaluation pods: by the base model's weights."""
+        with tempfile.TemporaryDirectory() as directory:
+            root, serving = Path(directory, "cfs"), Path(directory, "gpu")
+            (serving / "home/alvarez-datasets/d").mkdir(parents=True)
+            (serving / "home/alvarez-datasets/d/train.jsonl").write_text("")
+            model = serving / "home/alvarez-models/Big"
+            model.mkdir(parents=True)
+            (model / "config.json").write_text("{}")
+            launcher = FakeLauncher(root, serving, MagicMock())
+            staged = root / "alvarez-models/Big"
+            staged.mkdir(parents=True)
+            (staged / ".alvarez-synced").write_text("")
+            (staged / "config.json").write_text("{}")
+            with (staged / "model.safetensors").open("wb") as handle:
+                handle.truncate(70 * 1000**3)  # Sparse; only st_size matters.
+            run = {"run_id": "run_big", "algorithm": "sft", "base_model": "big", "config": {},
+                   "base_model_checkpoint_uri": "file:///home/alvarez-models/Big",
+                   "dataset_source": "file:///home/alvarez-datasets/d/train.jsonl"}
+            launcher.start(run)
+            self.assertEqual(json.loads((root / "alvarez-runs/run_big/spec.json").read_text())["cards"], 2)
+            container = next(iter(launcher.deployments.values()))["spec"]["template"]["spec"]["containers"][0]
+            self.assertEqual(container["resources"]["limits"]["baidu.com/gpu_count_best_effort"], "2")
+
+    def test_evaluation_of_a_70gb_model_asks_for_two_cards_and_tensor_parallel(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory, "cfs")
+            model = Path(directory, "big")
+            model.mkdir()
+            (model / "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
+            (model / "model.safetensors").write_bytes(b"")
+            with (model / "model.safetensors").open("wb") as handle:
+                handle.truncate(70 * 1000**3)  # Sparse; only st_size matters.
+            evaluation = {"eval_id": "eval_a", "model_versions": ["big"], "model_endpoints": {}, "model_endpoint": None}
+            launcher = FakeLauncher(root, Path(directory, "gpu"), MagicMock())
+            launcher.serving_model = lambda version: model
+            launcher.start_serving(evaluation)
+            spec = json.loads((root / "alvarez-serving/eval_a/models/0/spec.json").read_text())
+            self.assertEqual(spec["cards"], 2)
+            self.assertEqual(spec["sglang_args"][-2:], ["--tp-size", "2"])
+            container = launcher.deployments["alvarez-eval-a-m0"]["spec"]["template"]["spec"]["containers"][0]
+            self.assertEqual(container["resources"]["limits"]["baidu.com/gpu_count_best_effort"], "2")
 
 
 if __name__ == "__main__":

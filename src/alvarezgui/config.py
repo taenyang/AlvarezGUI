@@ -97,6 +97,10 @@ class Settings(BaseSettings):
     sokoban_fixture_url: str = "http://192.168.100.1:18090/sokoban/"
     adb_binary: str = "adb"
     adb_serial_prefix: str = "alvarez-"
+    # Device display for android_world tasks, "<width>x<height>@<density>". The default matches
+    # the official AndroidWorld device (Pixel 6, 1080x2400, 420 dpi). Fixture tasks (Sokoban,
+    # shop) keep the image's calibrated 720x1280@320 regardless.
+    android_world_screen: str = Field(default="1080x2400@420", pattern=r"^\d{3,4}x\d{3,4}@\d{2,3}$")
     model_backend: str = Field(default="fake_policy", pattern="^(fake_policy|http)$")
     model_service_url: str = "http://127.0.0.1:18081"
     model_request_timeout_seconds: float = Field(default=30.0, gt=0, le=300)

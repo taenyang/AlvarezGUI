@@ -21,12 +21,14 @@ from alvarezgui.config import MAX_SANDBOXES, Settings
 from alvarezgui.db import connect
 from alvarezgui.model import InferenceRequest, InvalidActionOutputError, ModelService, ModelUnavailableError
 from alvarezgui.model_http import HttpModelService
+from alvarezgui.policy_output import MAX_HISTORY, retry_hint
 from alvarezgui.node_agent.factory import runtime_from_settings
 from alvarezgui.node_agent.runtime import (
     InvalidStateError,
     Runtime,
     RuntimeOperationError,
     SandboxNotFoundError,
+    SandboxState,
     SnapshotNotFoundError,
 )
 from alvarezgui.queue import (
@@ -43,6 +45,11 @@ from alvarezgui.task_store import TaskStore
 
 
 log = logging.getLogger("alvarezgui.consumer")
+# Under the scheduler's 5-minute stale-ALLOCATING threshold.
+ALLOCATING_TOUCH_SECONDS = 60
+# Re-asks (with a hint) before a malformed reply fails the step.
+# ponytail: fixed count; make it a per-evaluation knob if rollouts need a different budget.
+INVALID_OUTPUT_RETRIES = 2
 
 # ponytail: fixed budget; a replacement H800 serving pod took ~3 minutes on 2026-11-23.
 H800_MODEL_WAIT_SECONDS = 900
@@ -85,7 +92,17 @@ class Consumer:
             thread_name_prefix=f"{self.runtime_backend}-worker",
         )
         self._in_flight: set[Future[object]] = set()
+        # Message ids a worker thread is processing. A message is acked only when its episode ends, so
+        # XAUTOCLAIM hands it back to this consumer every claim_idle_ms; a second thread would then
+        # initialize the same sandbox_<task_id> again and, losing mark_running_env, destroy it under the
+        # first thread (AndroidWorld allocation alone often passes 30 s).
+        self._active_ids: set[str] = set()
+        # Task ids being run here. AndroidWorld setup is serialized, so with ~30 trials a task can stay
+        # ALLOCATING past the scheduler's 5-minute stale threshold and be dispatched again under a new
+        # message id; a second run would share sandbox_<task_id> and destroy it from under the first.
+        self._active_tasks: set[str] = set()
         self._in_flight_lock = threading.Lock()
+        self._last_touch = 0.0
         self.node_id = node_id if node_id is not None else self.settings.node_id
         self.lease_ttl = lease_ttl
         self.model_service = model_service
@@ -103,6 +120,7 @@ class Consumer:
     def run_once(self) -> int:
         ensure_group(self.redis, self.stream, self.group)
         self.cleanup_canceled()
+        self._touch_allocating()
         processed = 0
         available = self._available_slots()
         if available:
@@ -114,6 +132,8 @@ class Consumer:
                 start_id="0-0",
                 count=min(self.batch_size, available),
             )[:2]
+            with self._in_flight_lock:
+                claimed = [entry for entry in claimed if entry[0] not in self._active_ids]
             processed += self._submit_batch(claimed)
             available -= len(claimed)
         if available:
@@ -130,6 +150,20 @@ class Consumer:
         self.cleanup_canceled()
         return processed
 
+    def _touch_allocating(self) -> None:
+        # AndroidWorld setup is serialized, so a task can wait in ALLOCATING past the scheduler's stale
+        # threshold; refresh what this consumer still holds so it is not requeued and run twice.
+        now = time.monotonic()
+        if now - self._last_touch < ALLOCATING_TOUCH_SECONDS:
+            return
+        self._last_touch = now
+        with self._in_flight_lock:
+            task_ids = list(self._active_tasks)
+        try:
+            self._store_call("touch_allocating", task_ids)
+        except Exception:
+            log.warning("refreshing allocating tasks failed", exc_info=True)
+
     def _available_slots(self) -> int:
         with self._in_flight_lock:
             self._in_flight.difference_update(
@@ -145,14 +179,32 @@ class Consumer:
             return len(entries)
         submitted = 0
         for message_id, fields in entries[: self._available_slots()]:
+            task_id = _field(fields, TASK_ID_FIELD)
             with self._in_flight_lock:
                 if len(self._in_flight) >= self.worker_count:
                     break
+                duplicate = task_id is not None and task_id in self._active_tasks
+                if not duplicate:
+                    self._active_ids.add(message_id)
+                    if task_id:
+                        self._active_tasks.add(task_id)
+            if duplicate:
+                # The running copy carries the task on; it reads the current status, not this message.
+                self.redis.xack(self.stream, self.group, message_id)
+                continue
+            with self._in_flight_lock:
                 future = self._executor.submit(self._process_and_ack, message_id, fields)
                 self._in_flight.add(future)
+            future.add_done_callback(
+                lambda _, message_id=message_id, task_id=task_id: self._release(message_id, task_id))
             future.add_done_callback(self._log_worker_failure)
             submitted += 1
         return submitted
+
+    def _release(self, message_id: str, task_id: str | None = None) -> None:
+        with self._in_flight_lock:
+            self._active_ids.discard(message_id)
+            self._active_tasks.discard(task_id)
 
     @staticmethod
     def _log_worker_failure(future: Future[object]) -> None:
@@ -323,7 +375,9 @@ class Consumer:
             except SandboxNotFoundError:
                 self.runtime.create(sandbox_id)
             else:
-                if not health.healthy:
+                if health.state is SandboxState.STOPPED:  # destroyed by an earlier attempt of this task
+                    self.runtime.create(sandbox_id)
+                elif not health.healthy:
                     raise RuntimeOperationError(f"sandbox is unhealthy: {sandbox_id}")
         except Exception as exc:
             self._destroy(sandbox_id)
@@ -341,6 +395,7 @@ class Consumer:
                 context["instruction"],
             )
         except Exception as exc:
+            log.warning("task %s failed to initialize in %s", task_id, sandbox_id, exc_info=True)
             self._destroy(sandbox_id)
             self._store_call("mark_failed_allocation", task_id, episode_id, str(exc))
             return
@@ -375,6 +430,7 @@ class Consumer:
         try:
             self._run_episode(task_id, episode_id, sandbox_id, lease["lease_id"])
         except Exception as exc:
+            log.warning("task %s failed in %s", task_id, sandbox_id, exc_info=True)
             self._destroy_if_lease_owner(sandbox_id, lease["lease_id"])
             self._store_call("mark_failed_execution", task_id, episode_id, str(exc), lease["lease_id"])
             self._store_call("clear_sandbox_if_terminal", task_id, sandbox_id)
@@ -399,8 +455,9 @@ class Consumer:
                 observation = self.runtime.observe(sandbox_id)
                 action, model_output = self._next_action(context, observation, sandbox_id, lease_id)
             except InvalidActionOutputError as exc:
-                # Record the rejected output as a step (its raw text becomes a training row with the
-                # episode's penalty), then end the episode as invalid output; nothing runs on the screen.
+                # Raised only after _next_action spent its hinted retries. Record the rejected output as a
+                # step (its raw text becomes a training row with the episode's penalty), then end the
+                # episode as invalid output; nothing ran on the screen.
                 invalid = str(exc)
                 action = {"type": "terminate", "reason": "invalid_output"}
                 model_output = {"raw_output": exc.raw_output, "model_version": context["policy_version"],
@@ -484,29 +541,49 @@ class Consumer:
             self.runtime.pause(sandbox_id)
             if self.wait_mode == "snapshot_stop":
                 snapshot_id = self.runtime.snapshot(sandbox_id).snapshot_id
-            response = model_service.infer(
-                InferenceRequest(
-                    request_id=f"{context['episode_id']}-{context['current_step']}",
-                    model_version=context["policy_version"],
-                    instruction=context["instruction"],
-                    image_uri=_model_image_uri(
-                        str(observation.get("image_uri", f"memory://{sandbox_id}")),
-                        self.settings,
-                    ),
-                    ui_tree_uri=observation.get("ui_tree_uri"),
-                    temperature=context.get("temperature") or 0.0,
-                    timeout_ms=int(self.settings.model_request_timeout_seconds * 1000),
-                    seed=_step_seed(context.get("seed"), context["current_step"]),
-                )
+            request = InferenceRequest(
+                request_id=f"{context['episode_id']}-{context['current_step']}",
+                model_version=context["policy_version"],
+                instruction=context["instruction"],
+                image_uri=_model_image_uri(
+                    str(observation.get("image_uri", f"memory://{sandbox_id}")),
+                    self.settings,
+                ),
+                ui_tree_uri=observation.get("ui_tree_uri"),
+                history=self._store_call("recent_actions", context["episode_id"], MAX_HISTORY),
+                temperature=context.get("temperature") or 0.0,
+                timeout_ms=int(self.settings.model_request_timeout_seconds * 1000),
+                seed=_step_seed(context.get("seed"), context["current_step"]),
             )
+            # A malformed reply re-asks with a hint naming the fault, up to INVALID_OUTPUT_RETRIES times:
+            # a plain retry would repeat it under greedy decoding. Retries are not recorded as steps
+            # (nothing ran on the screen); one malformed reply used to end the episode at step 1.
+            for remaining in range(INVALID_OUTPUT_RETRIES, -1, -1):
+                try:
+                    response = model_service.infer(request)
+                    break
+                except InvalidActionOutputError as exc:
+                    if remaining == 0:
+                        raise
+                    log.info("task %s step %s: re-asking after %r",
+                             context["task_id"], context["current_step"], (exc.raw_output or "")[:80])
+                    request = request.model_copy(update={"hint": retry_hint(
+                        exc.raw_output, exc.output_format or "action-v1")})
             model_output = {
                 "raw_output": response.raw_output,
                 "model_version": response.model_version,
                 "latency_ms": response.latency_ms,
                 "output_format": response.output_format,
                 "entropy": response.entropy,
+                **({"invalid_retries": INVALID_OUTPUT_RETRIES - remaining} if remaining < INVALID_OUTPUT_RETRIES else {}),
             }
-            action = validate_action(response.action)
+            # A thought-action-v1 reply carries its reasoning alongside the action. Keep it on the recorded
+            # step (recent_actions feeds it back as history) but never hand it to the runtime, whose action
+            # models forbid unknown keys.
+            thought = response.action.get("thought") if isinstance(response.action, dict) else None
+            action = validate_action({k: v for k, v in response.action.items() if k != "thought"})
+            if isinstance(thought, str) and thought.strip():
+                action = {**action, "thought": thought}
             if not self._store_call("heartbeat_lease", lease_id, sandbox_id, self.lease_ttl):
                 raise RuntimeOperationError("sandbox lease expired")
         finally:
@@ -551,10 +628,15 @@ class Consumer:
             self._destroy(sandbox_id)
 
     def _destroy(self, sandbox_id: str) -> None:
+        # Called from failure paths: a cleanup error must not replace the task's own failure. It used to
+        # escape (e.g. "sandbox has no network" after the VM died), leaving the task unmarked until its
+        # lease expired 5 min later and the retry reported a misleading "sandbox is unhealthy".
         try:
             self.runtime.destroy(sandbox_id)
         except SandboxNotFoundError:
             pass
+        except Exception:
+            log.warning("destroying %s failed", sandbox_id, exc_info=True)
 
     def _store_call(self, method: str, *args: Any) -> Any:
         with connect(self.settings) as connection:

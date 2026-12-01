@@ -1,0 +1,203 @@
+"""Drive one AndroidWorld task by hand (or by a teacher model) and record an SFT trajectory.
+
+Reads one JSON action per line from stdin and writes the screenshot the policy would see to
+`<out>/<task>-<seed>/NNN.png` before each action. The episode is graded by the task's own
+is_successful, and rows are kept only when the task is actually solved, so a trajectory that
+goes wrong costs nothing but the time spent on it.
+
+    mkfifo /tmp/teach.in
+    scripts/teach_android_world.py --env-file var/platform.env --task MarkorCreateFolder \
+        --seed 0 --out var/teacher --commands /tmp/teach.in &
+    echo '{"type":"swipe","x1":360,"y1":1100,"x2":360,"y2":300,"duration_ms":300}' > /tmp/teach.in
+    echo '{"type":"terminate","reason":"done"}' > /tmp/teach.in
+
+`look` saves the current screen to look.png without acting.
+A line may also be {"thought": "...", "action": {...}}; the thought is kept with the row.
+
+A step that went wrong is marked by sending `mistake` on the next line: the step just taken keeps its
+screenshot but is flagged `mistake: true`, and the step that follows it becomes the correction. Both are
+written. Training then sees "this screen, this wrong action, and the action that recovers from it" —
+the state a policy actually lands in, which a perfect demonstration never contains.
+Every step is appended to `<out>/<task>-<seed>/steps.jsonl` as soon as it runs, so an
+interrupted session loses nothing: rerun with --resume to replay those steps in a fresh
+sandbox (same seed, same initial state) and continue from where it stopped.
+"""
+import argparse
+import dataclasses
+import itertools
+import json
+import os
+import shutil
+import time
+import uuid
+import warnings
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+from alvarezgui.config import Settings
+from alvarezgui.node_agent.android_tasks import default_instruction
+from alvarezgui.node_agent.factory import runtime_from_settings
+from alvarezgui.node_agent.firecracker import FirecrackerAndroidRuntime
+from alvarezgui.node_agent.runtime import RuntimeOperationError
+
+
+def emit(**payload) -> None:
+    print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+
+def observe(runtime, sandbox: str, attempts: int = 4) -> dict | None:
+    """A screenshot, retrying transient runtime errors (adb hiccup, screen bridge 503).
+
+    Losing one of these used to end the session, and at the end of a solved episode it threw the whole
+    trajectory away, so every observe retries before giving up.
+    """
+    for attempt in range(attempts):
+        try:
+            return runtime.observe(sandbox)
+        except RuntimeOperationError as exc:
+            emit(event="observe_failed", attempt=attempt + 1, error=str(exc)[:200])
+            if attempt + 1 == attempts:
+                return None
+            time.sleep(2 * (attempt + 1))
+    return None
+
+
+def _rewrite_log(log: Path, rows: list[dict]) -> None:
+    """Rewrite steps.jsonl so --resume replays the mistake flags too."""
+    log.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+
+
+def main(args) -> int:
+    warnings.filterwarnings("ignore")
+    env_files = (Path(__file__).resolve().parents[1] / ".env", args.env_file)
+    runtime = runtime_from_settings(Settings(_env_file=env_files))
+    if not isinstance(runtime, FirecrackerAndroidRuntime):
+        raise SystemExit("RUNTIME_BACKEND is not firecracker")
+    if args.rootfs is not None:
+        runtime.config = dataclasses.replace(runtime.config, rootfs_image=args.rootfs.resolve(strict=True))
+    image = f"android_world:{args.task}:{args.seed}"
+    instruction = default_instruction("android_world", image)
+    out = args.out / f"{args.task}-{args.seed}"
+    out.mkdir(parents=True, exist_ok=True)
+    sandbox = f"teach-{uuid.uuid4().hex[:12]}"
+    rows: list[dict] = []
+    log = out / "steps.jsonl"
+    replay = [json.loads(x) for x in log.read_text().splitlines() if x.strip()] if args.resume and log.exists() else []
+    if not args.resume:
+        if (out / "trajectory.jsonl").exists() or log.exists():
+            raise SystemExit(f"{out} already has a recording; use --resume or another seed")
+        log.unlink(missing_ok=True)
+        (out / "trajectory.jsonl").unlink(missing_ok=True)
+    runtime.create(sandbox)
+    try:
+        # Empty expected instruction: tasks whose goal is only decided during setup would fail the
+        # runtime's match check, so the goal actually in effect is read back and used for every row.
+        initialized = runtime.initialize_task(sandbox, "android_world", image, "")
+        instruction = initialized.get("instruction") or instruction
+        emit(event="ready", task=args.task, seed=args.seed, instruction=instruction, sandbox=sandbox)
+        # Opened read-write so the FIFO never reports EOF when a shell that wrote an action
+        # exits; otherwise the session would end after the first command.
+        commands = os.fdopen(os.open(args.commands, os.O_RDWR), "r", buffering=1)
+        replayed = itertools.chain.from_iterable(
+            ([json.dumps({"thought": r.get("thought", ""), "action": json.loads(r["conversations"][1]["content"])})]
+             + (["mistake"] if r.get("mistake") else []))
+            for r in replay)
+        for line in itertools.chain(replayed, commands):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            is_replay = len(rows) < len(replay)
+            if is_replay:
+                time.sleep(3)  # Live steps had seconds between them; back-to-back replay taps land mid-transition.
+            observation = observe(runtime, sandbox)
+            if observation is None:
+                continue  # No screenshot, so no row to record; the teacher can look again.
+            source = urlsplit(observation["image_uri"])
+            frame = out / ("look.png" if line == "look" else f"{len(rows):03d}.png")
+            shutil.copyfile(unquote(source.path), frame)
+            if line == "look":
+                emit(event="look", step=len(rows), frame=str(frame))
+                continue
+            if line == "quit":
+                emit(event="quit", frame=str(frame))
+                return 1
+            if line == "mistake":
+                if not rows:
+                    emit(event="bad_mistake", error="no step to mark")
+                    continue
+                # Marks the step just taken, so the teacher can judge it after seeing its effect.
+                rows[-1]["mistake"] = True
+                if len(rows) >= len(replay):  # Mid-replay the log still holds steps rows has not reached.
+                    _rewrite_log(log, rows)
+                emit(event="mistake", step=rows[-1]["step_id"])
+                continue
+            try:
+                action = json.loads(line)
+            except json.JSONDecodeError as exc:
+                emit(event="bad_json", error=str(exc), frame=str(frame))
+                continue
+            thought = ""
+            if isinstance(action, dict) and "action" in action:
+                thought, action = action.get("thought", ""), action["action"]
+            try:
+                result = runtime.execute(sandbox, action)
+            except (RuntimeOperationError, ValueError) as exc:
+                # A transient adb failure, or an action the schema rejects (a coordinate outside 0..999),
+                # used to end the session and lose the episode; the step simply did not happen, so report
+                # it and let the teacher look and retry.
+                emit(event="action_failed", step=len(rows), error=str(exc)[:300], frame=str(frame))
+                continue
+            reward = result["reward"]
+            rows.append({
+                "id": f"{args.task}:{args.seed}:{len(rows)}",
+                "episode_id": f"{args.task}:{args.seed}", "group_id": args.task, "step_id": len(rows),
+                "image": str(frame.resolve()),
+                "conversations": [
+                    {"role": "user", "content": instruction},
+                    {"role": "assistant", "content": json.dumps(action, separators=(",", ":"))},
+                ],
+                "reward": reward, "done": result["done"], "app_image": image, "thought": thought,
+                # A correction: the recovery the teacher chose after marking the previous step wrong.
+                **({"corrects_step": rows[-1]["step_id"]} if rows and rows[-1].get("mistake") else {}),
+            })
+            if not is_replay:
+                with log.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(rows[-1], ensure_ascii=False) + "\n")
+            emit(event="replay" if is_replay else "step", step=len(rows) - 1, frame=str(frame), action=action,
+                 invalid=bool(reward.get("invalid_action")), done=result["done"],
+                 reward=reward.get("total"), success=reward.get("success"))
+            if result["done"]:
+                break
+        # A trajectory whose last step is a marked mistake has no correction after it; drop that tail so
+        # the file never ends on a wrong action.
+        while rows and rows[-1].get("mistake"):
+            rows.pop()
+        solved = bool(rows and rows[-1]["reward"].get("success"))
+        final = observe(runtime, sandbox)
+        if final is not None:  # Only a picture for the record; never worth losing the trajectory over.
+            shutil.copyfile(unquote(urlsplit(final["image_uri"]).path), out / "final.png")
+        if solved:
+            # Rejection sampling: only graded-correct trajectories become training data.
+            (out / "trajectory.jsonl").write_text(
+                "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+        with (args.out / "episodes.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"task": args.task, "seed": args.seed, "solved": solved, "steps": len(rows),
+                                "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")}) + "\n")
+        emit(event="finished", solved=solved, steps=len(rows),
+             mistakes=sum(1 for row in rows if row.get("mistake")),
+             saved=str(out / "trajectory.jsonl") if solved else None)
+        return 0 if solved else 1
+    finally:
+        runtime.destroy(sandbox)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--env-file", type=Path, required=True)
+    parser.add_argument("--task", required=True)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--commands", type=Path, required=True, help="FIFO to read one JSON action per line")
+    parser.add_argument("--rootfs", type=Path)
+    parser.add_argument("--resume", action="store_true", help="replay <out>/<task>-<seed>/steps.jsonl first")
+    raise SystemExit(main(parser.parse_args()))

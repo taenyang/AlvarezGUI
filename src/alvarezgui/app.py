@@ -1,4 +1,6 @@
+import functools
 import json
+import subprocess
 import time
 import uuid
 import zlib
@@ -6,7 +8,7 @@ import shutil
 from collections.abc import Generator
 from datetime import timedelta
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote, urlparse
 from urllib.error import HTTPError
 from urllib.request import Request as UrlRequest, urlopen
 
@@ -29,6 +31,7 @@ from alvarezgui.console_store import (
     EvaluationRequest,
     ModelEndpointRequest,
     VersionEndpointRequest,
+    DeploymentStatusRequest,
     NodeHeartbeat,
     RolloutRequest,
     RolloutRetryRequest,
@@ -75,7 +78,8 @@ from alvarezgui.registry import (
     VersionNotFoundError,
 )
 from alvarezgui.db import get_db
-from alvarezgui.h800_launcher import cfs_checkpoint, cfs_staged_copy
+from alvarezgui.h800_launcher import cfs_checkpoint, cfs_staged_copy, serving_file
+from alvarezgui.sokoban import load_levels
 from alvarezgui.task_store import (
     CancelRequest,
     IdempotencyConflictError,
@@ -126,6 +130,9 @@ REPO_DIR = Path(__file__).resolve().parents[2]
 DOC_IMAGES_DIR = REPO_DIR / "docs" / "images"
 PUBLIC_PATHS = {"/console/login"}
 MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
+
+
+SOKOBAN_LEVELS = Path(__file__).resolve().parents[2] / "fixtures" / "sokoban" / "levels.json"
 
 
 def _valid_png(payload: bytes | bytearray) -> bool:
@@ -542,8 +549,12 @@ def create_app(
         url = current_settings.model_service_url.rstrip("/") + "/health"
         try:
             with urlopen(url, timeout=2) as response:
-                return {"backend": "http", "url": current_settings.model_service_url, "healthy": True,
-                        **json.loads(response.read())}
+                health = json.loads(response.read())
+            # The service's own labels go under their own key: the console decides what to offer from
+            # backend == "http", so a service that reports e.g. "backend": "sglang" must not overwrite it.
+            return {"backend": "http", "url": current_settings.model_service_url, "healthy": True,
+                    **{key: value for key, value in health.items() if key != "backend"},
+                    "service": health}
         except (OSError, ValueError) as exc:
             return {"backend": "http", "url": current_settings.model_service_url, "healthy": False,
                     "error": str(exc)[:200]}
@@ -683,6 +694,54 @@ def create_app(
             "runtime_capabilities": current_runtime.capabilities() if current_runtime else None,
         }
 
+    # Dataset versions are immutable (re-registering conflicts), so rows cache by version.
+    @functools.lru_cache(maxsize=4)
+    def dataset_rows(version: str, source: str) -> list[dict[str, Any]]:
+        parsed = urlparse(source)
+        if parsed.scheme not in {"", "file"}:
+            raise HTTPException(status_code=409, detail=f"dataset source is not a file: {source}")
+        try:
+            text = serving_file(unquote(parsed.path)).decode("utf-8")
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise HTTPException(status_code=503, detail=f"dataset file unavailable: {exc}") from None
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+    def dataset_by_version(version: str, connection: psycopg.Connection) -> list[dict[str, Any]]:
+        row = next((d for d in RegistryStore(connection).list_datasets() if d["dataset_version"] == version), None)
+        if row is None:
+            raise HTTPException(status_code=404, detail="dataset not found")
+        return dataset_rows(version, row["source"])
+
+    @app.get("/api/v1/datasets/{version}/rows")
+    def get_dataset_rows(
+        version: str, offset: int = Query(default=0, ge=0), limit: int = Query(default=20, ge=1, le=200),
+        connection: psycopg.Connection = Depends(database),
+    ) -> dict[str, Any]:
+        rows = dataset_by_version(version, connection)
+        return {"total": len(rows), "offset": offset, "rows": [
+            {"index": index, **row} for index, row in enumerate(rows[offset:offset + limit], offset)]}
+
+    @app.get("/api/v1/datasets/{version}/rows/{index}/image")
+    def get_dataset_image(version: str, index: int, connection: psycopg.Connection = Depends(database)) -> Response:
+        rows = dataset_by_version(version, connection)
+        if not 0 <= index < len(rows) or not isinstance(rows[index].get("image"), str):
+            raise HTTPException(status_code=404, detail="row not found")
+        try:
+            payload = serving_file(rows[index]["image"])
+        except (OSError, subprocess.SubprocessError):
+            raise HTTPException(status_code=404, detail="image not found") from None
+        if not _valid_png(payload):
+            raise HTTPException(status_code=404, detail="image is not a PNG")
+        return Response(content=payload, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+
+    @app.get("/api/v1/task-sets/{name}")
+    def get_task_set(name: str) -> dict[str, Any]:
+        if name not in TASK_SETS:
+            raise HTTPException(status_code=404, detail="task set not found")
+        boards = {level["id"]: level["board"] for level in load_levels(SOKOBAN_LEVELS)}
+        return {"name": name, **TASK_SETS[name], "tasks": [
+            {**task, "board": boards.get(task["app_image"].partition(":")[2])} for task in TASK_SETS[name]["tasks"]]}
+
     @app.get("/internal/v1/model-versions/{version}")
     def get_model_version(version: str, connection: psycopg.Connection = Depends(database)) -> dict:
         row = RegistryStore(connection).get_model_version(version)
@@ -691,11 +750,27 @@ def create_app(
         return row
 
     @app.post("/api/v1/model-versions/{version}/online")
-    def online_model_version(version: str, connection: psycopg.Connection = Depends(database)) -> dict[str, Any]:
+    def online_model_version(version: str, accelerator: Literal["4090", "h800"] = Query(default="4090"),
+                             connection: psycopg.Connection = Depends(database)) -> dict[str, Any]:
+        if accelerator == "h800":
+            row = RegistryStore(connection).request_deployment(version)
+            if row is None:
+                raise HTTPException(status_code=404, detail={
+                    "code": "MODEL_NOT_FOUND", "message": "model version not found",
+                })
+            return {"version": version, "accelerator": "h800", "online": row["endpoint"] is not None,
+                    "endpoint": row["endpoint"]}
         return model_operation(version, "/internal/v1/model/load", True, connection)
 
     @app.post("/api/v1/model-versions/{version}/offline")
-    def offline_model_version(version: str, connection: psycopg.Connection = Depends(database)) -> dict[str, Any]:
+    def offline_model_version(version: str, accelerator: Literal["4090", "h800"] = Query(default="4090"),
+                              connection: psycopg.Connection = Depends(database)) -> dict[str, Any]:
+        if accelerator == "h800":
+            if not RegistryStore(connection).withdraw_deployment(version):
+                raise HTTPException(status_code=404, detail={
+                    "code": "DEPLOYMENT_NOT_FOUND", "message": "this version is not online on H800",
+                })
+            return {"version": version, "accelerator": "h800", "online": False}
         return model_operation(version, "/internal/v1/model/unload", False, connection)
 
     @app.post("/api/v1/model-versions/{version}/promote")
@@ -750,6 +825,18 @@ def create_app(
         connection: psycopg.Connection = Depends(database),
     ) -> dict:
         remote_checkpoint_cleanup = None
+        # A resident H800 service is deleted with its version, and running trials may still be sampling
+        # from it: 下线 H800 first (that waits for no one, so it is the operator's call).
+        # Its own transaction: a bare execute opens an implicit one that turns the registry's later
+        # transactions into savepoints, so a failed cleanup would roll back the RETIRED mark too.
+        with connection.transaction():
+            deployed = connection.execute(
+                "SELECT endpoint FROM model_deployments WHERE model_version = %s", (version,)
+            ).fetchone()
+        if deployed is not None and deployed["endpoint"]:
+            raise HTTPException(status_code=409, detail={
+                "code": "MODEL_DEPLOYED", "message": "model version is online on H800; take it offline first",
+            })
         if current_settings.model_backend == "http":
             stats = model_service_stats()
             if not stats.get("healthy"):
@@ -764,9 +851,14 @@ def create_app(
                 })
             model = RegistryStore(connection).get_model_version(version)
             if model is not None and model["checkpoint_uri"]:
+                checkpoint_uri = model["checkpoint_uri"]
+
                 def remote_checkpoint_cleanup(target: str) -> bool:
                     try:
-                        result = model_service_command("/internal/v1/model/delete", target)
+                        # The 4090 sglang adapter serves only its base model and cannot resolve other
+                        # versions, so the checkpoint is named here.
+                        result = model_service_command("/internal/v1/model/delete", target,
+                                                       checkpoint_path=unquote(urlparse(checkpoint_uri).path))
                     except HTTPException as exc:
                         detail = exc.detail
                         message = detail.get("message", str(detail)) if isinstance(detail, dict) else str(detail)
@@ -883,13 +975,15 @@ def create_app(
     def training_metrics(
         run_id: str,
         since_step: int = Query(default=-1, ge=-1),
+        max_points: int | None = Query(default=None, ge=2, le=100_000),
         connection: psycopg.Connection = Depends(database),
     ) -> dict[str, Any]:
-        return {"run_id": run_id, "series": RegistryStore(connection).get_metrics(run_id, since_step)}
+        return {"run_id": run_id, "series": RegistryStore(connection).get_metrics(run_id, since_step, max_points)}
 
     @app.get("/api/v1/training/runs/{run_id}/rollouts")
-    def training_rollouts(run_id: str, connection: psycopg.Connection = Depends(database)) -> list[dict]:
-        return ConsoleStore(connection).list_rollouts(run_id)
+    def training_rollouts(run_id: str, actions_only: bool = False,
+                          connection: psycopg.Connection = Depends(database)) -> list[dict]:
+        return ConsoleStore(connection).list_rollouts(run_id, actions_only=actions_only)
 
     # --- training agent (GPU host) ------------------------------------------------
 
@@ -1006,6 +1100,20 @@ def create_app(
     @app.get("/internal/v1/evaluations/h800")
     def active_h800_evaluations(connection: psycopg.Connection = Depends(database)) -> list[dict]:
         return ConsoleStore(connection).active_h800_evaluations()
+
+    # H800 launcher: keep a pod for each resident deployment, then report its endpoint or why it failed.
+    @app.get("/internal/v1/deployments/h800")
+    def h800_deployments(connection: psycopg.Connection = Depends(database)) -> list[dict]:
+        return RegistryStore(connection).list_deployments()
+
+    @app.put("/internal/v1/deployments/{version}/endpoint")
+    def publish_deployment_endpoint(
+        version: str, request: DeploymentStatusRequest, connection: psycopg.Connection = Depends(database)
+    ) -> dict:
+        if not RegistryStore(connection).set_deployment_endpoint(
+                version, request.endpoint, request.token, request.error):
+            raise HTTPException(status_code=404, detail="H800 deployment not found")
+        return {"model_version": version, "online": request.endpoint is not None}
 
     @app.put("/internal/v1/evaluations/{eval_id}/model-endpoint")
     def publish_model_endpoint(

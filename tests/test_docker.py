@@ -22,7 +22,9 @@ class DockerAndroidRuntimeTest(unittest.TestCase):
             guest_ready_timeout=1.0,
             **overrides,
         )
-        return DockerAndroidRuntime(config)
+        runtime = DockerAndroidRuntime(config)
+        runtime._set_screen = Mock()  # Display sizing has its own test.
+        return runtime
 
     @staticmethod
     def completed(stdout: bytes = b"", stderr: bytes = b"", returncode: int = 0):
@@ -332,7 +334,7 @@ class DockerAndroidRuntimeTest(unittest.TestCase):
             runtime._adb_ports["sandbox-1"] = 40123
             runtime._containers["sandbox-1"] = "container-1"
             runtime._prepare_fixture_network = Mock()
-            png = b"\x89PNG\r\n\x1a\nimage"
+            png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x02\xd0\x00\x00\x05\x00image"
 
             def adb(_sandbox_id, *args, output=None, **_kwargs):
                 if output is not None:
@@ -345,10 +347,11 @@ class DockerAndroidRuntimeTest(unittest.TestCase):
             self.assertEqual(runtime._adb.call_args.args[1:], ("exec-out", "screencap", "-p"))
 
             for action, expected in (
-                ({"type": "tap", "x": 1, "y": 2}, ("shell", "input", "tap", "1", "2")),
+                # Normalized 0..999 coordinates mapped onto the 720x1280 screenshot.
+                ({"type": "tap", "x": 500, "y": 500}, ("shell", "input", "tap", "360", "640")),
                 (
-                    {"type": "swipe", "x1": 1, "y1": 2, "x2": 3, "y2": 4, "duration_ms": 5},
-                    ("shell", "input", "swipe", "1", "2", "3", "4", "5"),
+                    {"type": "swipe", "x1": 0, "y1": 250, "x2": 500, "y2": 750, "duration_ms": 5},
+                    ("shell", "input", "swipe", "0", "320", "360", "960", "5"),
                 ),
                 ({"type": "text", "text": "hello"}, ("shell", "input", "text", "hello")),
                 ({"type": "back"}, ("shell", "input", "keyevent", "4")),

@@ -5,8 +5,11 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 
-MODEL_SCREEN_WIDTH = 720
-MODEL_SCREEN_HEIGHT = 1280
+# Model coordinates are normalized to the screenshot: 0..999 on each axis, (0,0) top-left,
+# whatever the device resolution. The runtime maps them to device pixels at execution.
+COORDINATE_SCALE = 1000
+# Checkpoints record this; ones trained before it (absolute 720x1280 pixels) are refused.
+COORDINATE_SPACE = "normalized-1000"
 
 
 class Action(BaseModel):
@@ -17,16 +20,16 @@ class Action(BaseModel):
 
 class TapAction(Action):
     type: Literal["tap"] = "tap"
-    x: int = Field(ge=0, lt=MODEL_SCREEN_WIDTH)
-    y: int = Field(ge=0, lt=MODEL_SCREEN_HEIGHT)
+    x: int = Field(ge=0, lt=COORDINATE_SCALE)
+    y: int = Field(ge=0, lt=COORDINATE_SCALE)
 
 
 class SwipeAction(Action):
     type: Literal["swipe"] = "swipe"
-    x1: int = Field(ge=0, lt=MODEL_SCREEN_WIDTH)
-    y1: int = Field(ge=0, lt=MODEL_SCREEN_HEIGHT)
-    x2: int = Field(ge=0, lt=MODEL_SCREEN_WIDTH)
-    y2: int = Field(ge=0, lt=MODEL_SCREEN_HEIGHT)
+    x1: int = Field(ge=0, lt=COORDINATE_SCALE)
+    y1: int = Field(ge=0, lt=COORDINATE_SCALE)
+    x2: int = Field(ge=0, lt=COORDINATE_SCALE)
+    y2: int = Field(ge=0, lt=COORDINATE_SCALE)
     duration_ms: int = Field(default=300, ge=1, le=60_000)
 
 
@@ -39,6 +42,21 @@ class BackAction(Action):
     type: Literal["back"] = "back"
 
 
+class HomeAction(Action):
+    type: Literal["home"] = "home"
+
+
+class EnterAction(Action):
+    type: Literal["enter"] = "enter"
+
+
+class LongPressAction(Action):
+    type: Literal["long_press"] = "long_press"
+    x: int = Field(ge=0, lt=COORDINATE_SCALE)
+    y: int = Field(ge=0, lt=COORDINATE_SCALE)
+    duration_ms: int = Field(default=1_000, ge=500, le=10_000)
+
+
 class WaitAction(Action):
     type: Literal["wait"] = "wait"
     duration_ms: int = Field(default=1_000, ge=1, le=120_000)
@@ -47,6 +65,8 @@ class WaitAction(Action):
 class TerminateAction(Action):
     type: Literal["terminate"] = "terminate"
     reason: str = Field(default="model_requested", min_length=1, max_length=500)
+    # Information-retrieval tasks grade this text (android_world's interaction_cache).
+    answer: str | None = Field(default=None, max_length=2_000)
 
 
 _ACTION_TYPES = {
@@ -54,6 +74,9 @@ _ACTION_TYPES = {
     "swipe": SwipeAction,
     "text": TextAction,
     "back": BackAction,
+    "home": HomeAction,
+    "enter": EnterAction,
+    "long_press": LongPressAction,
     "wait": WaitAction,
     "terminate": TerminateAction,
 }
@@ -67,7 +90,7 @@ def validate_action(value: Any) -> dict[str, Any]:
     if model is None:
         raise ValueError(f"unsupported action type: {action_type!r}")
     try:
-        return model.model_validate(value).model_dump(mode="json")
+        return model.model_validate(value).model_dump(mode="json", exclude_none=True)
     except ValidationError as exc:
         raise ValueError(f"invalid {action_type} action: {exc.errors()[0]['msg']}") from exc
 
@@ -75,26 +98,23 @@ def validate_action(value: Any) -> dict[str, Any]:
 def scale_action_to_screen(
     action: dict[str, Any], width: int, height: int
 ) -> dict[str, Any]:
+    """Map normalized model coordinates onto a width x height device screen."""
     if width <= 0 or height <= 0:
         raise ValueError("screen dimensions must be positive")
     scaled = dict(action)
-    x_scale = width / MODEL_SCREEN_WIDTH
-    y_scale = height / MODEL_SCREEN_HEIGHT
-    coordinates = {
-        key: action[key]
-        for key in ("x", "y", "x1", "y1", "x2", "y2")
-        if key in action
-    }
-    for key, value in coordinates.items():
-        limit = MODEL_SCREEN_WIDTH if key.startswith("x") else MODEL_SCREEN_HEIGHT
-        if value >= limit:
-            raise ValueError(f"{key} is outside the model screen")
-    for key, value in coordinates.items():
-        scale = x_scale if key.startswith("x") else y_scale
+    for key in ("x", "y", "x1", "y1", "x2", "y2"):
+        if key not in action:
+            continue
+        value = action[key]
+        if not 0 <= value < COORDINATE_SCALE:
+            raise ValueError(f"{key} is outside the normalized screen")
         limit = width if key.startswith("x") else height
-        scaled[key] = min(limit - 1, round(value * scale))
+        scaled[key] = min(limit - 1, round(value * limit / COORDINATE_SCALE))
     return scaled
 
 
-def is_terminal(action: dict[str, Any]) -> bool:
-    return action.get("type") == "terminate"
+def normalize_point(x: float, y: float, width: int, height: int) -> tuple[int, int]:
+    """Device pixels (or any width x height frame) to normalized model coordinates."""
+    clamp = lambda value, size: min(COORDINATE_SCALE - 1, max(0, round(value * COORDINATE_SCALE / size)))
+    return clamp(x, width), clamp(y, height)
+

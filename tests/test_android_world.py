@@ -1,0 +1,250 @@
+import subprocess
+from unittest.mock import patch
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from pathlib import Path
+
+try:
+    import android_world  # noqa: F401
+except ImportError:  # The worker venv installs it; other environments skip.
+    android_world = None
+
+
+@unittest.skipIf(android_world is None, "android_world is not installed")
+class AndroidWorldTest(unittest.TestCase):
+    def test_app_image_resolves_only_whitelisted_tasks(self) -> None:
+        from alvarezgui.node_agent.android_tasks import UnsupportedAndroidTask, resolve_android_task
+
+        task = resolve_android_task("android_world", "android_world:ExpenseDeleteSingle:7")
+        self.assertEqual(task.android_world, ("ExpenseDeleteSingle", 7))
+        for bad in ("android_world:SimpleSmsSend:1", "android_world:NoSuchTask:1", "android_world:ExpenseDeleteSingle:x"):
+            with self.assertRaises(UnsupportedAndroidTask):
+                resolve_android_task("android_world", bad)
+
+    def test_hard_coded_whitelist_matches_registry_and_sets_split_seeds(self) -> None:
+        from alvarezgui.node_agent.android_tasks import TASK_SETS
+        from alvarezgui.node_agent.android_world_tasks import SUPPORTED_TASKS, supported_tasks
+        from alvarezgui.registry import TrainingConfig
+
+        self.assertEqual(sorted(SUPPORTED_TASKS), supported_tasks())
+        train = [t["app_image"] for t in TASK_SETS["android_world-train"]["tasks"]]
+        evaluation = [t["app_image"] for t in TASK_SETS["android_world-eval"]["tasks"]]
+        names = lambda images: sorted(image.split(":")[1] for image in images)
+        from alvarezgui.node_agent.android_world_tasks import DEGENERATE_TASKS, EASY_TASKS, EVAL_GOALS
+        # Both splits carry every preflighted task; the degenerate ones are in neither.
+        # System{Wifi,Bluetooth}TurnOff are 0/46 all-time with progress 0.00 while their "on" mirrors
+        # score 17/17 and 7/16, and a captured final screen shows the toggle already off -- the check
+        # cannot be satisfied, so those trials are constant-zero reward, not hard examples.
+        self.assertEqual(names(train), sorted(set(EVAL_GOALS) - DEGENERATE_TASKS))
+        self.assertEqual(names(evaluation), sorted(set(EVAL_GOALS) - DEGENERATE_TASKS))
+        self.assertFalse(DEGENERATE_TASKS & EASY_TASKS)  # an easy set may not promise an impossible task
+        from alvarezgui.node_agent.android_world_tasks import EASY_TASKS
+        easy = [t["app_image"] for t in TASK_SETS["android_world-eval-easy"]["tasks"]]
+        self.assertEqual(names(easy), sorted(EASY_TASKS))  # every easy task is preflighted
+        self.assertTrue(set(easy) < set(evaluation))  # same seed: scores compare with the full set
+        self.assertTrue(set(EVAL_GOALS) < set(SUPPORTED_TASKS))
+        self.assertFalse([n for n in EVAL_GOALS if n.endswith("Verify")])
+        self.assertFalse(set(train) & set(evaluation))
+        config = TrainingConfig(train_set="android_world-train", eval_set="android_world-eval", tasks_per_round=8)
+        TrainingConfig(**config.model_dump())
+
+    def test_instruction_is_seeded_goal(self) -> None:
+        from alvarezgui.node_agent.android_tasks import default_instruction
+
+        first = default_instruction("android_world", "android_world:ExpenseDeleteSingle:1")
+        self.assertEqual(first, default_instruction("android_world", "android_world:ExpenseDeleteSingle:1"))
+        self.assertTrue(first.startswith("Delete the following expenses"))
+        self.assertIn('"answer"', first)
+
+    def test_seeded_setup_matches_parallel_prompts_and_restores_random(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import random
+        from unittest.mock import patch
+        from alvarezgui.node_agent.android_world_tasks import instantiate, instruction, task_registry
+
+        names = ["SaveCopyOfReceiptTaskEval", "ExpenseDeleteSingle", "MarkorCreateFolder"] * 4
+        seed = 7  # Exercise the live upstream generator rather than the frozen eval manifest.
+        expected = {name: instruction(name, seed) for name in set(names)}
+        self.assertIn("folder_7", expected["MarkorCreateFolder"])
+        state = random.getstate()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(list(pool.map(lambda name: instruction(name, seed), names)), [expected[n] for n in names])
+        cls = task_registry()["ExpenseDeleteSingle"]
+        with patch.object(cls, "initialize_task", side_effect=lambda env: random.seed(0)):
+            with self.assertRaisesRegex(ValueError, "does not match initialized"):
+                instantiate("ExpenseDeleteSingle", seed, env=object(), expected_instruction="wrong task")
+        self.assertEqual(random.getstate(), state)
+
+    def test_push_creates_missing_parent_directories(self) -> None:
+        # Task setup clears a directory and then pushes into it; `adb push` would recreate the
+        # parent, so the shell-redirect fallback has to as well or the seed files are lost.
+        from alvarezgui.node_agent import android_world_env
+
+        calls: list[list[str]] = []
+
+        def run(args, timeout=None, input=None):
+            calls.append(args)
+            if args[:1] == ["shell"] and args[1].startswith("wc -c"):
+                return subprocess.CompletedProcess(args, 0, b"5", b"")
+            return subprocess.CompletedProcess(args, 0, b"", b"")
+
+        with tempfile.NamedTemporaryFile(suffix=".txt") as local:
+            local.write(b"hello")
+            local.flush()
+            android_world_env.AdbCommand(run, 10).execute_command(
+                ["push", local.name, "/storage/emulated/0/Documents/markor/seed.txt"]
+            )
+
+        mkdirs = [c[1] for c in calls if c[:1] == ["shell"] and c[1].startswith("mkdir -p")]
+        self.assertEqual(mkdirs, ["mkdir -p '/storage/emulated/0/Documents/markor'"])
+
+    def test_adb_command_streams_push_and_reads_pull(self) -> None:
+        from android_env.proto import adb_pb2
+        from alvarezgui.node_agent.android_world_env import AdbAndroidEnv, AdbCommand
+
+        device: dict[str, bytes] = {}
+        calls = []
+
+        def run(args, timeout=None, input=None):
+            calls.append(args)
+            command = args[1] if len(args) > 1 else ""
+            if args[0] == "shell" and command.startswith("cat > "):
+                device[command[7:-1]] = input
+                return subprocess.CompletedProcess(args, 0, b"", b"")
+            if args[0] == "shell" and command.startswith("wc -c < "):
+                return subprocess.CompletedProcess(args, 0, str(len(device[command[9:-1]])).encode(), b"")
+            if args[0] == "exec-out":
+                return subprocess.CompletedProcess(args, 0, device[command[5:-1]], b"")
+            return subprocess.CompletedProcess(args, 1, b"", b"unexpected")
+
+        env = AdbAndroidEnv(AdbCommand(run, 5))
+        payload = bytes(range(256)) * 10
+        push = env.execute_adb_call(adb_pb2.AdbRequest(push=adb_pb2.AdbRequest.Push(path="/sdcard/a b", content=payload)))
+        self.assertEqual(push.status, adb_pb2.AdbResponse.Status.OK)
+        self.assertEqual(device["/sdcard/a b"], payload)
+        pull = env.execute_adb_call(adb_pb2.AdbRequest(pull=adb_pb2.AdbRequest.Pull(path="/sdcard/a b")))
+        self.assertEqual(pull.pull.content, payload)
+        env.execute_adb_call(adb_pb2.AdbRequest(generic=adb_pb2.AdbRequest.GenericRequest(
+            args=["shell", "monkey", "-p", "pkg", "1"])))
+        self.assertIn(["shell", "monkey", "--pct-syskeys", "0", "-p", "pkg", "1"], calls)
+        emu = env.execute_adb_call(adb_pb2.AdbRequest(generic=adb_pb2.AdbRequest.GenericRequest(args=["emu", "sms"])))
+        self.assertNotEqual(emu.status, adb_pb2.AdbResponse.Status.OK)
+        self.assertNotIn(["emu", "sms"], calls)
+
+    def test_adb_root_reconnects_until_shell_is_root(self) -> None:
+        from alvarezgui.node_agent.android_world_env import AdbCommand
+
+        calls = []
+        whoami = iter([b"", b"root\n"])  # Offline right after adbd restarts, then back as root.
+
+        def run(args, timeout=None, input=None):
+            calls.append(args)
+            out = next(whoami) if args == ["shell", "whoami"] else b""
+            return subprocess.CompletedProcess(args, 0, out, b"")
+
+        reconnects = []
+        with patch("alvarezgui.node_agent.android_world_env.time.sleep"):
+            AdbCommand(run, 5, reconnect=lambda: reconnects.append(1)).execute_command(["root"])
+        self.assertEqual(calls, [["root"], ["shell", "whoami"], ["reconnect"], ["shell", "whoami"]])
+        self.assertEqual(reconnects, [1])  # full disconnect + connect alongside `adb reconnect`
+
+    def test_ui_dump_waits_out_an_empty_hierarchy_then_fails_clearly(self) -> None:
+        from alvarezgui.node_agent import android_world_env
+
+        controller = android_world_env.AdbController.__new__(android_world_env.AdbController)
+        controller._env = object()
+        dumps = iter(["", "", "<hierarchy><node text='ok' bounds='[0,0][1,1]'/></hierarchy>"])
+        with patch.object(android_world_env.adb_utils, "uiautomator_dump", lambda env: next(dumps)), \
+             patch.object(android_world_env.time, "sleep"):
+            self.assertEqual([e.text for e in controller.get_ui_elements()], ["ok"])
+        clock = iter(range(0, 1000, 10))
+        with patch.object(android_world_env.adb_utils, "uiautomator_dump", lambda env: ""), \
+             patch.object(android_world_env.time, "sleep"), \
+             patch.object(android_world_env.time, "monotonic", lambda: next(clock)), \
+             self.assertRaisesRegex(RuntimeError, "no UI hierarchy"):
+            controller.get_ui_elements()
+
+    def test_adb_root_keeps_trying_until_its_deadline(self) -> None:
+        from alvarezgui.node_agent import android_world_env
+
+        offline = lambda args, timeout=None, input=None: subprocess.CompletedProcess(args, 0, b"", b"")
+        clock = iter(range(0, 1000, 5))  # each loop "takes" 5 s
+        with patch.object(android_world_env.time, "monotonic", lambda: next(clock)), \
+             patch.object(android_world_env.time, "sleep"), self.assertRaises(subprocess.CalledProcessError):
+            reconnects = []
+            android_world_env.AdbCommand(offline, 5, reconnect=lambda: reconnects.append(1)).execute_command(["root"])
+        self.assertGreaterEqual(len(reconnects), 10)  # ~60 s of retries, not a fixed handful
+
+    def test_runtime_grades_only_on_terminate_with_answer(self) -> None:
+        from alvarezgui.node_agent.android import AndroidRuntime
+        from alvarezgui.node_agent.android_tasks import resolve_android_task
+        from alvarezgui.node_agent.runtime import Sandbox, SandboxState
+        from unittest.mock import Mock
+
+        runtime = AndroidRuntime(Mock(api_timeout=1, network_enabled=False, state_dir=Path(tempfile.mkdtemp())))
+        runtime._sandboxes["s"] = Mock(spec=Sandbox, state=SandboxState.RUNNING)
+        runtime._adb = Mock(return_value=b"")
+        env = Mock(interaction_cache="")
+        task_eval = Mock(name="t")
+        task_eval.name = "SimpleCalendarEventsOnDate"
+        task_eval.is_successful.side_effect = lambda e: 1.0 if e.interaction_cache == "Scrum meeting" else 0.0
+        runtime._tasks["s"] = resolve_android_task("android_world", "android_world:SimpleCalendarEventsOnDate:1")
+        runtime._android_world["s"] = (env, task_eval)
+
+        step = runtime.execute("s", {"type": "home"})
+        self.assertFalse(step["done"])
+        task_eval.is_successful.assert_not_called()
+        runtime._adb.assert_called_with("s", "shell", "input", "keyevent", "3")
+        runtime.execute("s", {"type": "text", "text": "Sleepytime Songs 865's"})
+        runtime._adb.assert_called_with("s", "shell", "input", "text", "'Sleepytime%sSongs%s865'\"'\"'s'")
+        runtime._adb.reset_mock()
+        runtime.execute("s", {"type": "text", "text": "x" * 120})
+        self.assertEqual([c.args[4] for c in runtime._adb.call_args_list], ["x" * 50, "x" * 50, "x" * 20])
+        wrong = runtime.execute("s", {"type": "terminate", "answer": "nope"})
+        self.assertEqual((wrong["done"], wrong["reward"]["success"]), (True, False))
+        right = runtime.execute("s", {"type": "terminate", "answer": "Scrum meeting"})
+        self.assertEqual(right["reward"]["reward_version"], "android-world-v1")
+        self.assertTrue(right["reward"]["success"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class BridgeRejectionTest(unittest.TestCase):
+    def test_bridge_400_scores_invalid_action_instead_of_failing_the_sandbox(self) -> None:
+        from unittest.mock import patch
+        from alvarezgui.node_agent.android import AndroidRuntime
+        from alvarezgui.node_agent.android_tasks import resolve_android_task
+        from alvarezgui.node_agent.firecracker import FirecrackerAndroidRuntime
+        from alvarezgui.node_agent.runtime import RejectedActionError
+
+        # Out-of-range coordinates never reach the bridge (validate_action rejects them first);
+        # the bridge refuses newline, empty and non-ASCII text, which a weak model does emit.
+
+        from alvarezgui.node_agent.runtime import Sandbox, SandboxState
+
+        runtime = FirecrackerAndroidRuntime.__new__(FirecrackerAndroidRuntime)
+        runtime._sandboxes = {"s": Sandbox(sandbox_id="s", state=SandboxState.READY, created_at=datetime.now(timezone.utc))}
+        runtime._tasks = {"s": resolve_android_task("android_world", "android_world:SystemWifiTurnOn:1000000")}
+        runtime._screen_sizes = {"s": (720, 1280)}
+        runtime._ui_texts = {}
+        runtime.config = SimpleNamespace(network_enabled=True, api_timeout=5.0)
+        with patch.object(FirecrackerAndroidRuntime, "_screen_bridge_request",
+                          side_effect=RejectedActionError("screen bridge POST /input returned 400")):
+            result = AndroidRuntime.execute(runtime, "s", {"type": "text", "text": "a\nb"})
+        self.assertFalse(result["done"])
+        self.assertTrue(result["reward"]["invalid_action"])
+        self.assertEqual(result["reward"]["reward_version"], "android-world-v1")
+
+
+class MarkorNotebookPathTest(unittest.TestCase):
+    def test_markor_data_matches_the_directory_the_app_uses(self) -> None:
+        # Sandbox storage is case-sensitive, so Documents/Markor and Documents/markor are two
+        # directories; seeding and grading have to use the one Markor itself writes.
+        from alvarezgui.node_agent import android_world_env  # noqa: F401  (imported for its patch)
+        from android_world.env import device_constants
+
+        self.assertEqual(device_constants.MARKOR_DATA, "/storage/emulated/0/Documents/markor")

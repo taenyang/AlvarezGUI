@@ -27,10 +27,10 @@ class SokobanTest(unittest.TestCase):
         self.assertEqual(list(DIRECTIONS), ["up", "down", "left", "right"])
         self.assertEqual(list(DIRECTIONS.values()), [(-1, 0), (1, 0), (0, -1), (0, 1)])
         self.assertEqual(ACTIONS, {
-            "up": {"type": "tap", "x": 360, "y": 836},
-            "down": {"type": "tap", "x": 360, "y": 980},
-            "left": {"type": "tap", "x": 176, "y": 980},
-            "right": {"type": "tap", "x": 544, "y": 980},
+            "up": {"type": "tap", "x": 500, "y": 653},
+            "down": {"type": "tap", "x": 500, "y": 766},
+            "left": {"type": "tap", "x": 244, "y": 766},
+            "right": {"type": "tap", "x": 756, "y": 766},
         })
         self.assertEqual(LEVEL_COUNTS, {"train": 48, "validation": 8, "test": 8})
 

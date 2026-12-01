@@ -11,7 +11,8 @@ from unittest.mock import Mock, patch
 from alvarezgui.minicpm_service import service_instruction
 from alvarezgui.minicpm_training import load_dataset
 from alvarezgui.node_agent.android_tasks import SOKOBAN_INSTRUCTION
-from alvarezgui.policy_output import OUTPUT_FORMATS, make_plan, parse_policy_output, policy_instruction
+from alvarezgui.policy_output import parse_policy_output, policy_instruction
+from alvarezgui.sokoban_sft import SOKOBAN_OUTPUT_FORMATS
 from alvarezgui.sokoban import ACTIONS, LEVEL_COUNTS, load_levels, parse_board, render_board, solve, transition
 from alvarezgui.sokoban_sft import (
     augment_targets, collect, collect_augment_level, collect_level, evaluate_states, export_paired,
@@ -79,7 +80,7 @@ class SokobanSFTTest(unittest.TestCase):
             self.assertEqual(len(load_dataset(output / "episodes/train-000.jsonl")), 3)
             self.assertEqual(rows[-1]["reward"]["total"], 1)
             self.assertEqual(json.loads(rows[-1]["conversations"][-1]["content"]),
-                             {"type": "tap", "x": 360, "y": 836})
+                             ACTIONS["up"])
             runtime.observe.side_effect = [observations[0], observations[0]]
             runtime.execute.side_effect = [{"done": False, "reward": {"total": 0, "success": False}}]
             bad = root / "bad"
@@ -153,7 +154,7 @@ class SokobanSFTTest(unittest.TestCase):
             root = Path(directory)
             image = root / "screen.png"
             image.write_bytes(b"screenshot")
-            action = {"type": "tap", "x": 176, "y": 980}
+            action = ACTIONS["left"]
             row = {"id": "validation-000:0", "episode_id": "validation-000", "group_id": "validation-000",
                    "step_id": 0, "image": str(image), "split": "validation", "board": self.board,
                    "conversations": [{"role": "user", "content": service_instruction(SOKOBAN_INSTRUCTION)},
@@ -229,7 +230,7 @@ class SokobanSFTTest(unittest.TestCase):
             report = export_paired(source, output)
             self.assertEqual(report["teacher_source"], "solver-verified")
             source_before = (source / "train.jsonl").read_bytes()
-            for output_format in OUTPUT_FORMATS:
+            for output_format in SOKOBAN_OUTPUT_FORMATS:
                 for split, original_rows in original.items():
                     rows = load_dataset(output / output_format / f"{split}.jsonl")
                     self.assertEqual([row["id"] for row in rows], [row["id"] for row in original_rows])
@@ -254,10 +255,11 @@ class SokobanSFTTest(unittest.TestCase):
                 export_paired(source, output)
             with self.assertRaisesRegex(ValueError, "registration requires"):
                 registration_dataset(output / "action-v1", "test.jsonl")
-            changed = output / "sokoban-plan-v1/train-small.jsonl"
+            self.assertFalse((output / "sokoban-plan-v1").exists())  # removed protocol is no longer exported
+            changed = output / "action-v1/train-small.jsonl"
             changed.write_text(changed.read_text() + "\n")
             with self.assertRaisesRegex(ValueError, "hash changed"):
-                registration_dataset(output / "sokoban-plan-v1", "train-small.jsonl")
+                registration_dataset(output / "action-v1", "train-small.jsonl")
 
     def test_export_rejects_changed_hashes_mixed_splits_and_wrong_labels_before_writing(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -315,25 +317,21 @@ class SokobanSFTTest(unittest.TestCase):
                    "reward": {"total": 0}, "done": False}
             dataset = root / "validation.jsonl"
             dataset.write_text((json.dumps(row) + "\n") * 3)
-            plan = make_plan(self.board, "left")
-            wrong = json.loads(json.dumps(plan))
-            wrong["expected_next_state"]["player"] = [4, 4]
-            wrong["board"] = ["########", "# .    #", "# $    #", "#  @   #", "#      #", "########"]
-            invalid = InvalidActionOutputError("bad plan")
+            wrong = ACTIONS["right"]
+            invalid = InvalidActionOutputError("bad action")
             invalid.raw_output = "not json"
-            invalid.output_format = "sokoban-plan-v1"
+            invalid.output_format = "action-v1"
             with patch("alvarezgui.model_http.HttpModelService") as service:
                 service.return_value.infer.side_effect = [
-                    SimpleNamespace(action=action, raw_output=json.dumps(plan), output_format="sokoban-plan-v1", latency_ms=12),
-                    SimpleNamespace(action=action, raw_output=json.dumps(wrong), output_format="sokoban-plan-v1", latency_ms=14),
+                    SimpleNamespace(action=action, raw_output=json.dumps(action), output_format="action-v1", latency_ms=12),
+                    SimpleNamespace(action=wrong, raw_output=json.dumps(wrong), output_format="action-v1", latency_ms=14),
                     invalid,
                 ]
-                report = evaluate_states(dataset, "http://model", ["plan"], [0.0], root / "results.jsonl", 7)
+                report = evaluate_states(dataset, "http://model", ["m"], [0.0], root / "results.jsonl", 7)
                 result = report["results"][0]
                 self.assertEqual(result["valid"], 2)
-                self.assertEqual(result["correct_rate"], 2 / 3)
-                self.assertEqual(result["board_exact_rate"], 1 / 3)
-                self.assertEqual(result["next_state_correct_rate"], 1 / 3)
+                self.assertEqual(result["correct_rate"], 1 / 3)
+                self.assertNotIn("board_exact_rate", result)
                 self.assertEqual(result["output_length_samples"], 3)
                 self.assertGreater(result["output_chars_mean"], 0)
                 for call in service.return_value.infer.call_args_list:
@@ -342,16 +340,16 @@ class SokobanSFTTest(unittest.TestCase):
                     self.assertIsNone(request.max_tokens)
                 records = [json.loads(line) for line in (root / "results.jsonl").read_text().splitlines()]
                 self.assertTrue(records[1]["valid"])
-                self.assertFalse(records[1]["next_state_correct"])
+                self.assertFalse(records[1]["correct"])
                 self.assertEqual(records[1]["raw_output"], json.dumps(wrong))
                 row["split"] = "train"
                 dataset.write_text(json.dumps(row) + "\n")
                 with self.assertRaisesRegex(ValueError, "allow-train"):
-                    evaluate_states(dataset, "http://model", ["plan"], [0.0], root / "denied.jsonl", 7)
+                    evaluate_states(dataset, "http://model", ["m"], [0.0], root / "denied.jsonl", 7)
                 service.return_value.infer.side_effect = [invalid]
-                diagnostic = evaluate_states(dataset, "http://model", ["plan"], [0.0], root / "diag.jsonl", 7, allow_train=True)
+                diagnostic = evaluate_states(dataset, "http://model", ["m"], [0.0], root / "diag.jsonl", 7, allow_train=True)
                 self.assertTrue(diagnostic["diagnostic_only"])
-                self.assertEqual(diagnostic["results"][0]["next_state_correct_rate"], 0)
+                self.assertEqual(diagnostic["results"][0]["correct_rate"], 0)
 
     def test_state_reading_fails_closed_and_equivalent_optimal_moves_count(self):
         for observation in ({}, {"ui_text": ["Sokoban board: bad"]}):

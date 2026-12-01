@@ -20,6 +20,11 @@ class AndroidTask:
     # Start from the launcher's app list instead of the home screen.
     open_app_drawer: bool = False
     sokoban_level: str | None = None
+    # android_world:<TaskName>:<seed>; graded by the task's own is_successful, not package/text.
+    android_world: tuple[str, int] | None = None
+    # (width, height, density) the device is set to before the task starts. The fixtures were
+    # calibrated on the image's native 720x1280@320, so that stays their default.
+    screen: tuple[int, int, int] = (720, 1280, 320)
 
     def succeeded(
         self, foreground_package: str | None, ui_text: set[str] | None = None
@@ -85,6 +90,12 @@ def resolve_android_task(task_type: str, app_image: str) -> AndroidTask:
                 target_text="Sokoban complete",
                 sokoban_level=level or None,
             )
+    if task_type == "android_world":
+        from alvarezgui.node_agent.android_world_tasks import parse_app_image
+
+        parsed = parse_app_image(app_image)
+        if parsed is not None:
+            return AndroidTask(task_kind="android_world", target_package="", android_world=parsed)
     raise UnsupportedAndroidTask(
         f"no offline Android task oracle for task_type={task_type!r}, "
         f"app_image={app_image!r}"
@@ -93,8 +104,7 @@ def resolve_android_task(task_type: str, app_image: str) -> AndroidTask:
 
 SHOPPING_INSTRUCTION = (
     "Buy the Blue Widget test item. Tap Buy test item and finish only after Order complete is visible.\n"
-    "The model canvas is 720x1280; tap/swipe coordinates use that canvas, "
-    "not normalized 0..1000 or cropped-WebView coordinates."
+    "Tap/swipe coordinates are normalized 0..999 over the whole screenshot, not cropped-WebView coordinates."
 )
 
 SOKOBAN_INSTRUCTION = (
@@ -102,10 +112,10 @@ SOKOBAN_INSTRUCTION = (
     "Board legend: # is a wall, @ is the player, $ is the box, . is the goal, "
     "* is the box on the goal, and + is the player on the goal. "
     "Inspect the current board after every action and choose the next direction from the current positions. "
-    "Coordinates use the entire 720x1280 image, with (0,0) at its top-left including Android chrome. "
+    "Coordinates are normalized 0..999 over the entire screenshot, with (0,0) at its top-left including Android chrome. "
     "Use only the four direction buttons above the Android navigation bar. "
-    "Tap these full-screen button centers exactly: Up (360,836), Left (176,980), "
-    "Down (360,980), Right (544,980). "
+    "Tap these full-screen button centers exactly: Up (500,653), Left (244,766), "
+    "Down (500,766), Right (756,766). "
     "Never swipe, type, press Back, tap the board, tap the status bar, or tap Android navigation. "
     "Finish only after Sokoban complete is visible."
 )
@@ -129,26 +139,34 @@ TASK_CATALOG: tuple[dict[str, str], ...] = (
         "app_image": "android-settings-v1",
         "label": "从应用列表打开设置",
         "instruction": "Open the Android Settings app. The app list is already open: tap the Settings icon.\n"
-        "Screenshot is 720x1280; tap/swipe coordinates are absolute screenshot pixels.",
+        "Tap/swipe coordinates are normalized 0..999 over the whole screenshot.",
     },
 )
 
-SOKOBAN_SPLIT_LABELS = {"train": "推箱子训练关卡", "validation": "推箱子验证关卡", "test": "推箱子测试关卡"}
 
 # Named task sets: RL training pools and evaluation sets. A run stores the expanded task list,
 # so editing this table never changes what an existing run trained or evaluated on.
 # Single fixed tasks (shop, default Sokoban board, settings) stay out: RL on them repeats one
-# problem every round; they remain in TASK_CATALOG for manual evaluations.
+# problem every round. purpose keeps the two sides apart: training picks only "train" sets,
+# evaluation (manual or a run's automatic one) only "eval" sets.
+def _sokoban_levels(*splits: str) -> list[dict[str, str]]:
+    return [{"task_type": "sokoban", "app_image": f"android-sokoban-v1:{split}-{index:03d}"}
+            for split in splits for index in range(LEVEL_COUNTS[split])]
+
+
 TASK_SETS: dict[str, dict[str, Any]] = {
-    f"sokoban-{split}": {
-        "label": SOKOBAN_SPLIT_LABELS[split],
-        "tasks": [
-            {"task_type": "sokoban", "app_image": f"android-sokoban-v1:{split}-{index:03d}"}
-            for index in range(count)
-        ],
-    }
-    for split, count in LEVEL_COUNTS.items()
+    "sokoban-train": {"label": "推箱子训练关卡", "purpose": "train", "tasks": _sokoban_levels("train")},
+    "sokoban-eval": {"label": "推箱子评测关卡", "purpose": "eval", "tasks": _sokoban_levels("validation", "test")},
 }
+
+
+def _android_world_task_sets() -> dict[str, dict[str, Any]]:
+    from alvarezgui.node_agent.android_world_tasks import TASK_SETS as sets
+
+    return sets
+
+
+TASK_SETS.update(_android_world_task_sets())
 
 
 def sokoban_action_allowed(action: dict[str, Any]) -> bool:
@@ -159,15 +177,20 @@ def sokoban_action_allowed(action: dict[str, Any]) -> bool:
     if action_type != "tap":
         return False
     x, y = action["x"], action["y"]
+    # Normalized 0..999 bounds of the four buttons (the 720x1280 pixel boxes divided out).
     return (
-        (276 <= x <= 443 and 773 <= y <= 900)
-        or (92 <= x <= 259 and 917 <= y <= 1044)
-        or (276 <= x <= 443 and 917 <= y <= 1044)
-        or (460 <= x <= 627 and 917 <= y <= 1044)
+        (383 <= x <= 615 and 604 <= y <= 703)
+        or (128 <= x <= 360 and 716 <= y <= 816)
+        or (383 <= x <= 615 and 716 <= y <= 816)
+        or (639 <= x <= 871 and 716 <= y <= 816)
     )
 
 
 def default_instruction(task_type: str, app_image: str) -> str:
+    if task_type == "android_world":
+        from alvarezgui.node_agent.android_world_tasks import instruction
+
+        return instruction(*resolve_android_task(task_type, app_image).android_world)
     if task_type == "sokoban":
         resolve_android_task(task_type, app_image)
         return SOKOBAN_INSTRUCTION

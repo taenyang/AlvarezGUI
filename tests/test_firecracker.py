@@ -64,7 +64,12 @@ class FirecrackerTest(unittest.TestCase):
             guest_ready_timeout=1.0,
             **overrides,
         )
-        return FirecrackerAndroidRuntime(config)
+        runtime = FirecrackerAndroidRuntime(config)
+        runtime._set_screen = Mock()  # Display sizing has its own test.
+        # The allocator probes the host's real routes for subnets other processes hold; tests
+        # (and this machine, which runs sandboxes) must not leak that in.
+        runtime._subnet_claimed = lambda subnet: False
+        return runtime
 
     def test_http_none_body_is_empty(self):
         sock = _FakeSocket()
@@ -324,7 +329,7 @@ class FirecrackerTest(unittest.TestCase):
             ns = runtime._netns_name("sandbox-1")
 
             with patch("alvarezgui.node_agent.firecracker.subprocess.run", return_value=completed) as run, \
-                    patch("alvarezgui.node_agent.firecracker.random.randrange", return_value=31000):
+                    patch("alvarezgui.node_agent.firecracker.SystemRandom.randrange", return_value=31000):
                 runtime.create("sandbox-1")
                 runtime._prepare_rootfs.assert_called_once_with("sandbox-1", root / "rootfs")
                 setup = [list(call.args[0]) for call in run.call_args_list]
@@ -406,7 +411,7 @@ class FirecrackerTest(unittest.TestCase):
                 [], 0, stdout="List of devices attached\n192.168.100.2:30000\toffline\n\n", stderr="")
 
             with patch("alvarezgui.node_agent.firecracker.subprocess.run", return_value=devices), \
-                    patch("alvarezgui.node_agent.firecracker.random.randrange", side_effect=[30000, 30001, 30000]):
+                    patch("alvarezgui.node_agent.firecracker.SystemRandom.randrange", side_effect=[30000, 30001, 30000]):
                 runtime._setup_network("sandbox-1")
                 runtime._setup_network("sandbox-2")
 
@@ -426,6 +431,59 @@ class FirecrackerTest(unittest.TestCase):
                 runtime._cleanup_network("sandbox-1")
                 runtime._cleanup_network("sandbox-2")
             self.assertEqual((runtime._network_endpoints, runtime._adb_ports), ({}, {}))
+
+    def test_adb_reconnects_once_when_the_shared_server_dropped_the_device(self):
+        # `adb kill-server` is the only way to clear ghost offline entries, and it drops every
+        # peer's connection too: one lane clearing its ghosts must not fail the other lane's step.
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = self.runtime(Path(directory), network_enabled=True)
+            runtime._allocate_network_endpoint("sandbox-1")
+            runtime._adb_ports["sandbox-1"] = 31000
+            gone = subprocess.CompletedProcess(
+                [], 1, stdout=b"", stderr=b"error: device '192.168.100.2:31000' not found")
+            connected = subprocess.CompletedProcess(
+                [], 0, stdout=b"connected to 192.168.100.2:31000", stderr=b"")
+            ok = subprocess.CompletedProcess([], 0, stdout=b"device\n", stderr=b"")
+
+            with patch("alvarezgui.node_agent.firecracker.subprocess.run",
+                       side_effect=[gone, connected, ok]) as run:
+                self.assertEqual(runtime._adb("sandbox-1", "get-state"), b"device\n")
+
+            calls = [call.args[0][1:3] for call in run.call_args_list]
+            self.assertEqual(calls, [["-s", "192.168.100.2:31000"], ["connect", "192.168.100.2:31000"],
+                                     ["-s", "192.168.100.2:31000"]])
+
+    def test_adb_gives_up_after_one_reconnect(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = self.runtime(Path(directory), network_enabled=True)
+            runtime._allocate_network_endpoint("sandbox-1")
+            runtime._adb_ports["sandbox-1"] = 31000
+            gone = subprocess.CompletedProcess(
+                [], 1, stdout=b"", stderr=b"error: device '192.168.100.2:31000' not found")
+            connected = subprocess.CompletedProcess([], 0, stdout=b"connected", stderr=b"")
+
+            with patch("alvarezgui.node_agent.firecracker.subprocess.run",
+                       side_effect=[gone, connected, gone]) as run:
+                with self.assertRaisesRegex(RuntimeOperationError, "not found"):
+                    runtime._adb("sandbox-1", "get-state")
+            self.assertEqual(len(run.call_args_list), 3)
+
+    def test_network_endpoint_skips_subnet_another_process_already_holds(self):
+        # Two runtimes in two processes (a worker and a hand-driven session) share the host's
+        # routes but not each other's `_network_endpoints`, so the pool must be probed.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            one, two = self.runtime(root, network_enabled=True), self.runtime(root, network_enabled=True)
+            held = set()
+            one._subnet_claimed = lambda subnet: str(subnet) in held
+            two._subnet_claimed = lambda subnet: str(subnet) in held
+
+            first = one._allocate_network_endpoint("sandbox-1")
+            held.add("192.168.100.0/30")
+            second = two._allocate_network_endpoint("sandbox-2")
+
+            self.assertEqual((first.host_ip, first.guest_ip), ("192.168.100.1", "192.168.100.2"))
+            self.assertEqual((second.host_ip, second.guest_ip), ("192.168.100.5", "192.168.100.6"))
 
     def test_network_pool_keeps_last_subnet_for_template_builder(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -704,13 +762,43 @@ class FirecrackerTest(unittest.TestCase):
                     self.runtime(root, network_enabled=True, network_host_ip=host_ip,
                                  network_prefix_len=prefix_len)._check_assets()
 
+    def test_screen_bridge_retries_only_idempotent_gets(self):
+        """A slow 1080x2400 screencap timing out once must not end the trial; a tap is never sent twice."""
+        def flaky(outcomes):
+            def once(method, path, body, *, sandbox_id):
+                outcome = next(outcomes)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+            return once
+
+        def transport_error():
+            try:
+                raise TimeoutError("timed out")
+            except TimeoutError as cause:
+                error = RuntimeOperationError("screen bridge request failed: /screen")
+                error.__cause__ = cause
+                return error
+
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = self.runtime(Path(directory), network_enabled=True)
+            runtime._screen_bridge_once = flaky(iter([transport_error(), b"png"]))
+            self.assertEqual(runtime._screen_bridge_request("GET", "/screen", sandbox_id="s"), b"png")
+            runtime._screen_bridge_once = flaky(iter([transport_error(), b"ok"]))
+            with self.assertRaises(RuntimeOperationError):
+                runtime._screen_bridge_request("POST", "/input", {"action": "tap"}, sandbox_id="s")
+            # An HTTP error status is an answer, not a lost request: no retry.
+            runtime._screen_bridge_once = flaky(iter([RuntimeOperationError("returned 500"), b"png"]))
+            with self.assertRaisesRegex(RuntimeOperationError, "500"):
+                runtime._screen_bridge_request("GET", "/screen", sandbox_id="s")
+
     def test_ui_text_is_dumped_once_per_action_and_reused_by_observe(self):
         with tempfile.TemporaryDirectory() as directory:
             runtime = self.runtime(Path(directory), network_enabled=True)
             runtime._sandboxes["sandbox-1"] = Sandbox(
                 "sandbox-1", SandboxState.READY, datetime.now(timezone.utc)
             )
-            runtime._screen_bridge_request = Mock(return_value=b"\x89PNG\r\n\x1a\nimage")
+            runtime._screen_bridge_request = Mock(return_value=b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x02\xd0\x00\x00\x05\x00image")
             screens = iter(["Push the box onto the goal.", "Push the box onto the goal.", "Sokoban complete"])
             dumps = []
 
@@ -733,16 +821,16 @@ class FirecrackerTest(unittest.TestCase):
 
                 # The dump finishes past the 2 s success window, so it is not repeated.
                 with patch("alvarezgui.node_agent.android.time.monotonic", side_effect=[0.0, 2.3]):
-                    self.assertFalse(runtime.execute("sandbox-1", {"type": "tap", "x": 360, "y": 836})["done"])
+                    self.assertFalse(runtime.execute("sandbox-1", {"type": "tap", "x": 500, "y": 653})["done"])
                 self.assertEqual(len(dumps), 2)
                 self.assertEqual(runtime.observe("sandbox-1")["ui_text"], ["Push the box onto the goal."])
                 self.assertEqual(len(dumps), 2)
 
                 # A failed input drops the reused text, so the next observe dumps afresh.
                 runtime._screen_bridge_request.side_effect = [RuntimeOperationError("bridge down"),
-                                                              b"\x89PNG\r\n\x1a\nimage"]
+                                                              b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x02\xd0\x00\x00\x05\x00image"]
                 with self.assertRaises(RuntimeOperationError):
-                    runtime.execute("sandbox-1", {"type": "tap", "x": 360, "y": 836})
+                    runtime.execute("sandbox-1", {"type": "tap", "x": 500, "y": 653})
                 self.assertEqual(runtime.observe("sandbox-1")["ui_text"], ["Sokoban complete"])
                 self.assertEqual(len(dumps), 3)
 
@@ -752,10 +840,10 @@ class FirecrackerTest(unittest.TestCase):
             runtime._sandboxes["sandbox-1"] = Sandbox(
                 "sandbox-1", SandboxState.READY, datetime.now(timezone.utc)
             )
-            runtime._screen_bridge_request = Mock(return_value=b"\x89PNG\r\n\x1a\nimage")
+            runtime._screen_bridge_request = Mock(return_value=b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x02\xd0\x00\x00\x05\x00image")
 
             observation = runtime.observe("sandbox-1")
-            result = runtime.execute("sandbox-1", {"type": "tap", "x": 1, "y": 2})
+            result = runtime.execute("sandbox-1", {"type": "tap", "x": 500, "y": 500})
 
             self.assertTrue(observation["image_uri"].endswith(".png"))
             self.assertFalse(result["done"])
@@ -763,7 +851,7 @@ class FirecrackerTest(unittest.TestCase):
                 runtime._screen_bridge_request.call_args_list,
                 [
                     call("GET", "/screen", sandbox_id="sandbox-1"),
-                    call("POST", "/input", {"action": "tap", "x": 1, "y": 2}, sandbox_id="sandbox-1"),
+                    call("POST", "/input", {"action": "tap", "x": 360, "y": 640}, sandbox_id="sandbox-1"),
                 ],
             )
 
@@ -839,6 +927,7 @@ class FirecrackerTest(unittest.TestCase):
             runtime._tasks["sandbox-1"] = resolve_android_task(
                 "android_launch_smoke", "builtin:settings"
             )
+            runtime._screen_sizes["sandbox-1"] = (720, 1280)
             runtime._adb = Mock(
                 side_effect=[
                     b"",
@@ -932,6 +1021,7 @@ class FirecrackerTest(unittest.TestCase):
             runtime._tasks["sandbox-1"] = resolve_android_task(
                 "android_launch_smoke", "builtin:settings"
             )
+            runtime._screen_sizes["sandbox-1"] = (720, 1280)
             runtime._adb = Mock(
                 return_value=b"mResumedActivity: ActivityRecord{ com.android.launcher3/.Launcher }"
             )

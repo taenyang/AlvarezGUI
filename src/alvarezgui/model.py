@@ -15,6 +15,10 @@ class InferenceRequest(BaseModel):
     instruction: str = Field(min_length=1)
     image_uri: str = Field(min_length=1)
     ui_tree_uri: str | None = None
+    # This episode's previous actions, oldest first (at most MAX_HISTORY); each checkpoint uses its last history_steps.
+    history: list[dict[str, Any]] = Field(default_factory=list, max_length=16)
+    # Set only when re-asking after a rejected output: appended to the prompt so a greedy retry can differ.
+    hint: str | None = Field(default=None, max_length=400)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     seed: int | None = None
     max_tokens: int | None = Field(default=None, ge=1, le=4_096)
@@ -27,7 +31,7 @@ class InferenceResponse(BaseModel):
     raw_output: str
     model_version: str
     latency_ms: int = Field(ge=0)
-    output_format: Literal["action-v1", "sokoban-plan-v1"] = "action-v1"
+    output_format: Literal["action-v1", "thought-action-v1"] = "action-v1"
     # Mean per-token entropy (nats) of the distribution each output token was sampled from.
     entropy: float | None = Field(default=None, ge=0)
 

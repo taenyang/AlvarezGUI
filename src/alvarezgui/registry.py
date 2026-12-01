@@ -3,7 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
-import uuid
+import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal
 from urllib.parse import urlparse
@@ -57,12 +58,15 @@ class IncompatibleBaseModelError(Exception):
 ACCELERATOR_SQL = "COALESCE(config->>'accelerator', '4090')"
 
 # Official base weights every experiment trains from; never deletable through the API.
-PROTECTED_MODEL_VERSIONS = ("minicpm-v-4.7-1b", "qwen3-vl-8b-instruct")
+PROTECTED_MODEL_VERSIONS = ("minicpm-v-4.7-1b", "qwen3-vl-8b-instruct",
+                            "qwen3.6-35b-a3b", "minicpm-v-4.7-35b-a3b")
 
 # The trainer records finetuning_method in every model it registers; LoRA output is a PEFT adapter.
 # ponytail: models registered without trainer metrics read as full weights; the claim-time
 # adapter_config.json check stays as the backstop.
 ADAPTER_SQL = "COALESCE(metrics->>'finetuning_method', '') = 'lora'"
+# A version's resident H800 service, if the console requested one; never the token (it is a secret).
+DEPLOYMENT_COLUMNS = "d.endpoint AS h800_endpoint, d.requested_at AS h800_requested_at, d.error AS h800_error"
 
 
 class CheckpointCleanupError(Exception):
@@ -111,13 +115,14 @@ class TrainingConfig(BaseModel):
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
     )
     finetuning_method: Literal["full", "lora"] = "full"
-    output_format: Literal["action-v1", "sokoban-plan-v1"] = "action-v1"
+    output_format: Literal["action-v1", "thought-action-v1"] = "action-v1"
     train_merger_mlp: bool = False
     multiview: bool = False
     batch_size: int = Field(default=1, ge=1, le=16)
     cache_preprocessed: bool = False
     gradient_checkpointing: bool = True
-    shuffle: bool = False
+    # SFT reshuffles rows every epoch by default; policy algorithms keep rollout order (forced off below).
+    shuffle: bool = True
     # 4090: the co-located training agent (one run at a time); h800: on-demand Kubernetes pods, concurrent.
     accelerator: Literal["4090", "h800"] = "4090"
     learning_rate: float = Field(default=1e-6, gt=0, le=1e-3)
@@ -126,6 +131,8 @@ class TrainingConfig(BaseModel):
     # Clip range [1 - clip_epsilon, 1 + clip_epsilon_high]; clip_epsilon_high None means symmetric.
     clip_epsilon: float = Field(default=0.2, gt=0, le=1)
     clip_epsilon_high: float | None = Field(default=None, gt=0, le=1)
+    # Gradient L2-norm clip per optimizer update; None leaves gradients unclipped.
+    max_grad_norm: float | None = Field(default=None, gt=0, le=1000)
     # Policy-algorithm components (training_agent.step_advantages). None takes the algorithm's preset
     # (ALGORITHM_PRESETS), so a run that sets none of them trains exactly as that algorithm did before.
     advantage_std: bool | None = None  # divide (r - mean) by the group std
@@ -140,11 +147,11 @@ class TrainingConfig(BaseModel):
     group_size: int = Field(default=4, ge=2, le=16)
     # ponytail: 100 is only a runaway guard (about 18-36 h at 11-23 min a round), not a tuned limit.
     rounds: int = Field(default=1, ge=1, le=100)
-    # Online RL pool; SFT and runs without eval_tasks also evaluate on it.
-    tasks: list[TaskSpec] = Field(default_factory=list, max_length=64)
+    # Online RL pool. A run's automatic evaluation uses only eval_tasks, never this pool.
+    tasks: list[TaskSpec] = Field(default_factory=list)
     # Online RL draws this many pool tasks per round (seeded, every task once before repeats); None = all.
     tasks_per_round: int | None = Field(default=None, ge=1, le=16)
-    eval_tasks: list[TaskSpec] = Field(default_factory=list, max_length=48)
+    eval_tasks: list[TaskSpec] = Field(default_factory=list)
     # Names from TASK_SETS, expanded into tasks / eval_tasks at creation.
     train_set: str | None = None
     eval_set: str | None = None
@@ -157,20 +164,20 @@ class TrainingConfig(BaseModel):
 
     @model_validator(mode="after")
     def _task_sets(self) -> "TrainingConfig":
-        for name, key in ((self.train_set, "tasks"), (self.eval_set, "eval_tasks")):
+        for name, key, purpose in ((self.train_set, "tasks", "train"), (self.eval_set, "eval_tasks", "eval")):
             if name is None:
                 continue
             if name not in TASK_SETS:
                 raise ValueError(f"unknown task set {name!r}")
+            if TASK_SETS[name]["purpose"] != purpose:
+                raise ValueError(f"{name!r} is not {'a training' if purpose == 'train' else 'an evaluation'} set")
             expanded = [TaskSpec(**task) for task in TASK_SETS[name]["tasks"]]
             if getattr(self, key) and getattr(self, key) != expanded:
                 raise ValueError(f"{key} conflicts with task set {name!r}")
             setattr(self, key, expanded)
-        # Limits of one rollout request (16 groups) and one evaluation (8 tasks).
+        # One rollout request carries at most 16 groups.
         if self.tasks_per_round is None and len(self.tasks) > 16:
             raise ValueError("tasks_per_round is required for more than 16 tasks")
-        if self.eval_trials and len(self.eval_tasks or self.tasks) > 48:
-            raise ValueError("automatic evaluation takes at most 48 tasks; set eval_set or eval_tasks")
         return self
 
 
@@ -187,11 +194,13 @@ class TrainingRunRequest(BaseModel):
     def _data_source(self) -> "TrainingRunRequest":
         # Policy algorithms may use language LoRA (FP32 adapter), micro-batches and the preprocessing cache;
         # the rest of the recipe stays SFT-only.
+        explicit_shuffle = "shuffle" in self.config.model_fields_set and self.config.shuffle
         if self.algorithm != "sft" and (
-            self.config.output_format != "action-v1"
-            or self.config.train_merger_mlp or self.config.multiview or self.config.shuffle
+            self.config.train_merger_mlp or self.config.multiview or explicit_shuffle
         ):
-            raise ValueError("merger, multiview, shuffling and structured output currently require SFT")
+            raise ValueError("merger, multiview and shuffling currently require SFT")
+        if self.algorithm != "sft":
+            self.config.shuffle = False
         if self.config.train_merger_mlp and self.config.finetuning_method != "lora":
             raise ValueError("train_merger_mlp requires LoRA")
         components = ("advantage_std", "drop_zero_variance_groups", "overlong", "loss_normalization",
@@ -277,6 +286,25 @@ class RegistryStore:
             except psycopg.errors.UniqueViolation as exc:
                 raise RegistryConflictError("dataset version already exists") from exc
 
+    def _new_run_id(self, request: TrainingRunRequest, start: datetime | None = None) -> str:
+        """run_<algorithm>_<data>_<YYYYmmdd-HHMMSS> in UTC+8; data is the online train_set or
+        dataset_version. A taken second moves to the next free one. At most 63 characters, the
+        Kubernetes label limit (H800 launcher labels pods alvarez-run=<run_id>)."""
+        data = re.sub(r"[^A-Za-z0-9.-]+", "-", request.config.train_set or request.dataset_version or "tasks")
+        head = f"run_{request.algorithm}_"
+        prefix = head + data[:63 - len(head) - len("_20261126-165322")].strip(".-") + "_"
+        moment = start or datetime.now(timezone(timedelta(hours=8))).replace(microsecond=0)
+        # Serialize concurrent submissions of the same algorithm and data: without this, two requests in
+        # the same second both see an empty SELECT and the second INSERT dies on the run_id primary key.
+        # Held to the end of the caller's transaction, which is where the INSERT happens.
+        self.connection.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (prefix,))
+        # ponytail: one SELECT per taken second; fine for human-paced submissions.
+        while True:
+            run_id = prefix + moment.strftime("%Y%m%d-%H%M%S")
+            if self.connection.execute("SELECT 1 FROM training_runs WHERE run_id = %s", (run_id,)).fetchone() is None:
+                return run_id
+            moment += timedelta(seconds=1)
+
     def create_training_run(
         self,
         request: TrainingRunRequest,
@@ -288,7 +316,7 @@ class RegistryStore:
         accepted_fingerprints = {fingerprint}
         if request.runtime_backend == "firecracker":
             accepted_fingerprints.add(_fingerprint(legacy_values))
-        run_id = f"run_{uuid.uuid4().hex}"
+        run_id = None
         with self.connection.transaction():
             existing = self.connection.execute(
                 """
@@ -304,7 +332,7 @@ class RegistryStore:
                     raise RegistryConflictError("idempotency key conflict")
                 return existing, False
             base = self.connection.execute(
-                f"SELECT {ADAPTER_SQL} AS adapter, metrics->>'output_format' AS output_format"
+                f"SELECT {ADAPTER_SQL} AS adapter"
                 " FROM model_versions WHERE version = %s AND status != 'RETIRED' FOR UPDATE",
                 (request.base_model,),
             ).fetchone()
@@ -315,11 +343,6 @@ class RegistryStore:
                 raise IncompatibleBaseModelError(
                     f"base model {request.base_model} is a LoRA adapter checkpoint: only SFT with LoRA can "
                     f"continue it; merge it into full weights first for {request.algorithm} or full fine-tuning"
-                )
-            if request.algorithm != "sft" and (base["output_format"] or "action-v1") != "action-v1":
-                raise IncompatibleBaseModelError(
-                    f"base model {request.base_model} uses output format {base['output_format']}; "
-                    f"{request.algorithm} currently requires action-v1"
                 )
             if request.dataset_version is not None and self.connection.execute(
                 "SELECT 1 FROM datasets WHERE dataset_version = %s",
@@ -333,6 +356,7 @@ class RegistryStore:
             ).fetchone()
             if active:
                 raise TrainingAlreadyRunningError
+            run_id = self._new_run_id(request)
             inserted = self.connection.execute(
                 """
                 INSERT INTO training_runs (
@@ -495,16 +519,35 @@ class RegistryStore:
                     [(run_id, point.name, point.step, point.value) for point in points],
                 )
 
-    def get_metrics(self, run_id: str, since_step: int = -1) -> dict[str, list[list[float]]]:
+    def get_metrics(self, run_id: str, since_step: int = -1,
+                    max_points: int | None = None) -> dict[str, list[list[float]]]:
+        """``max_points`` averages each series into at most that many equal runs of consecutive points,
+        each at its last step; shorter series come back unchanged."""
         with self.connection.transaction():
-            rows = self.connection.execute(
-                """
-                SELECT name, step, value FROM training_metrics
-                WHERE run_id = %s AND step > %s
-                ORDER BY name, step
-                """,
-                (run_id, since_step),
-            ).fetchall()
+            if max_points is None:
+                rows = self.connection.execute(
+                    """
+                    SELECT name, step, value FROM training_metrics
+                    WHERE run_id = %s AND step > %s
+                    ORDER BY name, step
+                    """,
+                    (run_id, since_step),
+                ).fetchall()
+            else:
+                rows = self.connection.execute(
+                    """
+                    SELECT name, max(step) AS step, avg(value) AS value FROM (
+                        SELECT name, step, value,
+                               (row_number() OVER w - 1) * %s / count(*) OVER (PARTITION BY name) AS bucket
+                        FROM training_metrics
+                        WHERE run_id = %s AND step > %s
+                        WINDOW w AS (PARTITION BY name ORDER BY step)
+                    ) points
+                    GROUP BY name, bucket
+                    ORDER BY name, step
+                    """,
+                    (max_points, run_id, since_step),
+                ).fetchall()
         series: dict[str, list[list[float]]] = {}
         for row in rows:
             series.setdefault(row["name"], []).append([row["step"], row["value"]])
@@ -790,11 +833,65 @@ class RegistryStore:
             return self.connection.execute(
                 f"""
                 SELECT version, base_model, checkpoint_uri, status, metrics, created_at, run_id, kind,
-                       version = ANY(%s) AS protected, {ADAPTER_SQL} AS adapter
-                FROM model_versions ORDER BY created_at
+                       version = ANY(%s) AS protected, {ADAPTER_SQL} AS adapter,
+                       {DEPLOYMENT_COLUMNS}
+                FROM model_versions AS m LEFT JOIN model_deployments AS d ON d.model_version = m.version
+                ORDER BY created_at
                 """,
                 (list(PROTECTED_MODEL_VERSIONS),),
             ).fetchall()
+
+    # --- resident H800 deployments ---------------------------------------------------
+    # A version can stay online on H800 on its own, next to the 4090 service: the console requests it,
+    # the launcher keeps one pod serving it and reports the pod's endpoint, and trials of that version
+    # reuse that endpoint instead of deploying a pod per evaluation.
+
+    def list_deployments(self) -> list[dict[str, Any]]:
+        with self.connection.transaction():
+            return self.connection.execute(
+                # Seconds, not a timestamp: the launcher compares it with a file's mtime.
+                "SELECT model_version, EXTRACT(EPOCH FROM requested_at)::float8 AS requested_epoch, "
+                "endpoint, token, error FROM model_deployments ORDER BY requested_at"
+            ).fetchall()
+
+    def request_deployment(self, version: str) -> dict[str, Any] | None:
+        """Request a resident H800 service, or re-request it: that restarts a pod whose startup failed.
+
+        None when the version does not exist or is retired.
+        """
+        with self.connection.transaction():
+            known = self.connection.execute(
+                "SELECT 1 FROM model_versions WHERE version = %s AND status != 'RETIRED' FOR UPDATE", (version,)
+            ).fetchone()
+            if known is None:
+                return None
+            return self.connection.execute(
+                """
+                INSERT INTO model_deployments (model_version) VALUES (%s)
+                ON CONFLICT (model_version) DO UPDATE
+                    SET requested_at = CURRENT_TIMESTAMP, error = NULL, updated_at = CURRENT_TIMESTAMP
+                RETURNING model_version, endpoint, error
+                """,
+                (version,),
+            ).fetchone()
+
+    def withdraw_deployment(self, version: str) -> bool:
+        with self.connection.transaction():
+            return self.connection.execute(
+                "DELETE FROM model_deployments WHERE model_version = %s", (version,)
+            ).rowcount == 1
+
+    def set_deployment_endpoint(self, version: str, endpoint: str | None, token: str | None,
+                               error: str | None) -> bool:
+        """Publish the launcher's pod (or withdraw it while it restarts); False once the console withdrew it."""
+        with self.connection.transaction():
+            return self.connection.execute(
+                """
+                UPDATE model_deployments SET endpoint = %s, token = %s, error = %s, updated_at = CURRENT_TIMESTAMP
+                WHERE model_version = %s
+                """,
+                (endpoint, token, error, version),
+            ).rowcount == 1
 
     def promote_model_version(self, version: str) -> dict[str, Any]:
         """Make ``version`` its run's model; the run's previous model becomes a checkpoint."""

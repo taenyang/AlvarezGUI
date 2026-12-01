@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from alvarezgui.h800_launcher import H800_IMAGE, deployment_manifest, sglang_servable
-from alvarezgui.model import InferenceRequest, InvalidActionOutputError
+from alvarezgui.model import InferenceRequest, InvalidActionOutputError, ModelVersionNotFoundError
 from alvarezgui.sglang_adapter import SglangService, topk_entropy
 
 
@@ -68,7 +68,7 @@ class SglangAdapterTest(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             with tempfile.TemporaryDirectory() as directory:
-                Path(directory, "policy_config.json").write_text(json.dumps({"visual_views": "full+board-crop"}))
+                Path(directory, "policy_config.json").write_text(json.dumps({"visual_views": "full+board-crop", "coordinate_space": "normalized-1000"}))
                 Path(directory, "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
                 service = SglangService("v", directory, f"http://127.0.0.1:{server.server_address[1]}")
                 request = InferenceRequest(request_id="r", model_version="v", instruction="solve",
@@ -91,6 +91,179 @@ class SglangAdapterTest(unittest.TestCase):
         finally:
             server.shutdown()
 
+    def test_fallback_sends_other_versions_to_the_hf_service(self):
+        """The 4090's sglang service holds only the base model; a fine-tuned version used to answer
+        "model version not found", so every trained model scored 0 in 4090 evaluations."""
+        from alvarezgui.model import InferenceResponse
+        from alvarezgui.sglang_adapter import Fallback
+
+        calls = []
+
+        class FakeHf(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                return
+
+            def _send(self, status, body):
+                payload = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                self._send(200, {"loaded_versions": ["ft"], "offline_versions": []})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+                calls.append((self.path, body.get("model_version")))
+                if body.get("model_version") == "missing":
+                    return self._send(404, {"detail": "model version not found"})
+                if self.path.endswith("/infer"):
+                    return self._send(200, InferenceResponse(
+                        request_id=body["request_id"], action={"type": "back"}, raw_output='{"type":"back"}',
+                        model_version=body["model_version"], latency_ms=1).model_dump(mode="json"))
+                self._send(200, {"unloaded": [body.get("model_version")], "checkpoint": "/m/merged"})
+
+        hf = ThreadingHTTPServer(("127.0.0.1", 0), FakeHf)
+        threading.Thread(target=hf.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                Path(directory, "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
+                base = SglangService("base", directory, "http://127.0.0.1:1")
+                fallback = Fallback(base, f"http://127.0.0.1:{hf.server_address[1]}")
+                request = InferenceRequest(request_id="r", model_version="ft", instruction="x", image_uri="data:,")
+                self.assertEqual(fallback.infer(request).action, {"type": "back"})
+                with self.assertRaises(ModelVersionNotFoundError):
+                    fallback.infer(request.model_copy(update={"model_version": "missing"}))
+                with patch.object(base, "infer", return_value="sglang") as own:
+                    self.assertEqual(fallback.infer(request.model_copy(update={"model_version": "base"})), "sglang")
+                own.assert_called_once()
+                self.assertEqual(fallback.health()["loaded_versions"], ["base", "ft"])
+                self.assertEqual(fallback.merge("ft", "ft-merged"), "/m/merged")
+                base.checkpoint_root = Path(directory)
+                old = Path(directory, "run_x", "final")
+                old.mkdir(parents=True)
+                self.assertTrue(fallback.delete("ft", str(old)))  # unloaded on HF first, then removed here
+                self.assertFalse(old.exists())
+                self.assertIn(("/internal/v1/model/unload", "ft"), calls)
+        finally:
+            hf.shutdown()
+
+    def test_full_resolution_screenshot_fits_one_infer_request(self):
+        """AndroidWorld's 1080x2400 home screen is 1.8 MB as base64; a 1 MiB body cap broke every task's
+        first step with a broken pipe that the platform reported as an unavailable model service."""
+        import socket
+        import time
+
+        from alvarezgui.minicpm_service import serve
+        from alvarezgui.model_http import HttpModelService
+
+        fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeSglang)
+        threading.Thread(target=fake.serve_forever, daemon=True).start()
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                Path(directory, "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
+                service = SglangService("v", directory, f"http://127.0.0.1:{fake.server_address[1]}")
+                threading.Thread(target=serve, args=(service, "127.0.0.1", port), daemon=True).start()
+                time.sleep(0.3)
+                FakeSglang.reply = '{"type": "tap", "x": 1, "y": 2}'
+                import os
+                from PIL import Image
+
+                buffer = BytesIO()  # Noise does not compress: about 1.47 MB of PNG, like the wallpaper.
+                Image.frombytes("RGB", (700, 700), os.urandom(700 * 700 * 3)).save(buffer, format="PNG")
+                self.assertGreater(len(buffer.getvalue()), 1_048_576)
+                image = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+                response = HttpModelService(f"http://127.0.0.1:{port}", 30).infer(
+                    InferenceRequest(request_id="big", model_version="v", instruction="solve", image_uri=image))
+                self.assertEqual(response.action, {"type": "tap", "x": 1, "y": 2})
+        finally:
+            fake.shutdown()
+
+    def test_sampling_params_come_from_the_checkpoints_generation_config(self):
+        """transformers' generate() reads generation_config.json; sglang must send the same values or the
+        two backends sample from different distributions (observed: 33.9% vs 12.5% invalid at temperature 1)."""
+        from PIL import Image
+
+        buffer = BytesIO()
+        Image.new("RGB", (4, 4)).save(buffer, format="PNG")
+        png = base64.b64encode(buffer.getvalue()).decode()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FakeSglang)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                Path(directory, "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
+                Path(directory, "generation_config.json").write_text(
+                    json.dumps({"temperature": 1.0, "top_k": 20, "top_p": 0.95}))
+                service = SglangService("v", directory, f"http://127.0.0.1:{server.server_address[1]}")
+                FakeSglang.reply = '{"type": "tap", "x": 1, "y": 2}'
+                sampling = InferenceRequest(request_id="r", model_version="v", instruction="solve",
+                                            image_uri="data:image/png;base64," + png, temperature=1.0)
+                service.infer(sampling)
+                body = FakeSglang.bodies[-1]
+                self.assertEqual((body["temperature"], body["top_p"], body["top_k"]), (1.0, 0.95, 20))
+                # Greedy must not carry them: they are sampling parameters.
+                greedy = sampling.model_copy(update={"temperature": 0.0})
+                service.infer(greedy)
+                body = FakeSglang.bodies[-1]
+                self.assertEqual(body["temperature"], 0.0)
+                self.assertNotIn("top_p", body)
+                self.assertNotIn("top_k", body)
+        finally:
+            server.shutdown()
+
+    def test_admin_endpoints_match_the_hf_service_or_the_console_breaks(self):
+        """The console's online/offline, merge and delete call /internal/v1/model/{load,unload,merge,delete}.
+        The adapter reuses the HF handler, so a service object without these methods answers 503."""
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory, "ckpt")
+            checkpoint.mkdir()
+            (checkpoint / "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
+            (checkpoint / "model.safetensors").write_bytes(b"")
+            service = SglangService("v1", str(checkpoint), "http://127.0.0.1:1")
+            for method in ("load", "unload", "delete", "merge", "unload_all"):
+                self.assertTrue(callable(getattr(service, method, None)), f"SglangService has no {method}")
+
+            service.unload("v1")  # Console "offline": inference must refuse until it is loaded again.
+            with self.assertRaises(ModelVersionNotFoundError):
+                service.infer(InferenceRequest(request_id="r", model_version="v1", instruction="x",
+                                               image_uri="data:image/png;base64,AA=="))
+            # Same split as the HF service: offline versions leave loaded_versions, which is what the
+            # console checks before allowing a delete.
+            self.assertEqual(service.health()["loaded_versions"], [])
+            self.assertEqual(service.health()["offline_versions"], ["v1"])
+            service.load("v1")
+            self.assertEqual(service.health()["loaded_versions"], ["v1"])
+            self.assertEqual(service.health()["offline_versions"], [])
+
+            # merge() is the one console action that produces a new on-disk checkpoint.
+            adapter = Path(directory, "adapter")
+            adapter.mkdir()
+            (adapter / "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
+            (adapter / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": str(checkpoint)}))
+            service2 = SglangService("a1", str(adapter), "http://127.0.0.1:1")
+            service2.checkpoint_root = Path(directory)
+            with patch("alvarezgui.sglang_adapter.merge_adapter",
+                       side_effect=lambda source, output: (output.mkdir(parents=True), (output / "config.json")
+                                                           .write_text("{}"))):
+                merged = service2.merge("a1", "a1-merged")
+            self.assertEqual(merged, str(Path(directory) / "merged" / "a1-merged"))
+
+            # A version the adapter does not serve (an old fine-tune) is deleted by the path the console names,
+            # under the same guard as the HF service; the served model stays online.
+            old = Path(directory, "run_x", "round-4")
+            old.mkdir(parents=True)
+            self.assertTrue(service2.delete("old-r4", str(old)))
+            self.assertFalse(old.exists())
+            self.assertEqual(service2.health()["loaded_versions"], ["a1"])
+            with self.assertRaises(ValueError):
+                service2.delete("elsewhere", tempfile.gettempdir())
+            with self.assertRaises(ModelVersionNotFoundError):
+                service2.delete("old-r4")
+
     def test_servable_and_manifest_image(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
@@ -99,7 +272,7 @@ class SglangAdapterTest(unittest.TestCase):
                 (path / "config.json").write_text(json.dumps({"model_type": model_type}))
                 self.assertEqual(sglang_servable(path), servable, model_type)
             (path / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
-            (path / "policy_config.json").write_text(json.dumps({"inference_mode": "perception_direction"}))
+            (path / "policy_config.json").write_text(json.dumps({"inference_mode": "perception_direction", "coordinate_space": "normalized-1000"}))
             self.assertFalse(sglang_servable(path))  # Custom inference heads stay on HF.
             (path / "policy_config.json").unlink()
             (path / "adapter_config.json").write_text("{}")
@@ -125,6 +298,7 @@ class RolloutBackendTest(unittest.TestCase):
                 path.mkdir(parents=True)
             (policy / "adapter_config.json").write_text("{}")
             (merged / "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
+            (merged / "model.safetensors").write_bytes(b"")
             launcher = FakeLauncher(root, Path(directory, "gpu"), MagicMock())
             work = root / "alvarez-runs/run_abc/round-1"
             state = {"policy_version": "abc-r0", "policy_path": str(policy)}
@@ -284,6 +458,7 @@ class StartRetryTest(unittest.TestCase):
             base = root / "alvarez-checkpoints/merged/sokoban-sd1-merged"  # Same shape as the real base model.
             base.mkdir(parents=True)
             (base / "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
+            (base / "model.safetensors").write_bytes(b"")
             launcher = FakeLauncher(root, Path(directory, "gpu"), MagicMock())
             work = root / "alvarez-runs/run_abc/round-0"
             launcher.rollout_service_ready({"run_id": "run_abc"},
@@ -305,9 +480,12 @@ class EvaluationServingTest(unittest.TestCase):
             for path in (full, lora, qwen, other):
                 path.mkdir(parents=True)
             (full / "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
+            (full / "model.safetensors").write_bytes(b"")
             (lora / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": str(full)}))
             (qwen / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
+            (qwen / "model.safetensors").write_bytes(b"")
             (other / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
+            (other / "model.safetensors").write_bytes(b"")
             (other / "perception_config.json").write_text("{}")  # Perception heads: HF only.
             launcher = FakeLauncher(root, Path(directory, "gpu"), MagicMock())
             launcher.serving_model = lambda version: root / "alvarez-checkpoints" / version
@@ -450,6 +628,34 @@ class ResidentSwapTest(unittest.TestCase):
                 self.assertEqual(calls, ["r0"])
         finally:
             server.shutdown()
+
+    def test_watch_swaps_survives_next_json_briefly_missing(self):
+        from alvarezgui import sglang_adapter
+
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            service = lambda version, path: type("S", (), {"version": version, "path": path})()
+            resident = sglang_adapter.ResidentService(service("r0", "/m/r0"))
+            swapped = []
+            resident.swap = lambda version, path: swapped.append(version) or setattr(
+                resident, "service", service(version, path))
+            # next.json exists but is unreadable, like mid-replace on NFS (the old exists() check passed).
+            (work / "next.json").mkdir()
+            polls = iter([None, "r1"])
+
+            def sleep(_seconds):
+                version = next(polls, StopIteration)
+                if version is StopIteration:
+                    raise StopIteration
+                if version:
+                    (work / "next.json").rmdir()
+                    (work / "next.json").write_text(json.dumps({"version": version, "path": "/m/r1"}))
+
+            with patch.object(sglang_adapter.time, "sleep", sleep):
+                with self.assertRaises(StopIteration):
+                    sglang_adapter.watch_swaps(work, resident)
+            self.assertEqual(swapped, ["r1"])
+            self.assertEqual(json.loads((work / "current.json").read_text())["version"], "r1")
 
     def test_restarted_resident_pod_resumes_the_served_round(self):
         from alvarezgui import sglang_adapter
