@@ -1,6 +1,5 @@
 import functools
 import json
-import subprocess
 import time
 import uuid
 import zlib
@@ -9,8 +8,6 @@ from collections.abc import Generator
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
-from urllib.error import HTTPError
-from urllib.request import Request as UrlRequest, urlopen
 
 import psycopg
 import redis
@@ -73,12 +70,12 @@ from alvarezgui.registry import (
     ModelVersionRequest,
     RegistryConflictError,
     RegistryStore,
-    TrainingAlreadyRunningError,
     TrainingRunRequest,
     VersionNotFoundError,
 )
 from alvarezgui.db import get_db
-from alvarezgui.h800_launcher import cfs_checkpoint, cfs_staged_copy, serving_file
+from alvarezgui.device_lab import DeviceLab, add_device_routes
+from alvarezgui.h800_launcher import CFS_ROOT, MERGE_TARGET, cfs_checkpoint, cfs_staged_copy, serving_file
 from alvarezgui.sokoban import load_levels
 from alvarezgui.task_store import (
     CancelRequest,
@@ -117,12 +114,8 @@ class FinishRequest(BaseModel):
 
 
 class MergeRequest(BaseModel):
-    # Becomes a directory name on the serving host; the model service checks it again.
-    target_version: str | None = Field(default=None, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-
-
-# Loading, merging and saving a 1–8B checkpoint on CPU takes about 1–3 minutes.
-MERGE_TIMEOUT_SECONDS = 900
+    # Becomes a directory name on CFS (alvarez-checkpoints/merged/<target>).
+    target_version: str | None = Field(default=None, pattern=f"^{MERGE_TARGET}$")
 
 
 CONSOLE_DIR = Path(__file__).parent / "console"
@@ -373,8 +366,6 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from None
         except IncompatibleBaseModelError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
-        except TrainingAlreadyRunningError:
-            raise HTTPException(status_code=409, detail="training already running") from None
         except RegistryConflictError:
             raise HTTPException(status_code=409, detail="idempotency key conflict") from None
         response.status_code = 201 if created else 200
@@ -543,68 +534,6 @@ def create_app(
         except redis.RedisError as exc:
             return {"available": False, "error": str(exc)[:200]}
 
-    def model_service_stats() -> dict[str, Any]:
-        if current_settings.model_backend != "http":
-            return {"backend": current_settings.model_backend, "healthy": True}
-        url = current_settings.model_service_url.rstrip("/") + "/health"
-        try:
-            with urlopen(url, timeout=2) as response:
-                health = json.loads(response.read())
-            # The service's own labels go under their own key: the console decides what to offer from
-            # backend == "http", so a service that reports e.g. "backend": "sglang" must not overwrite it.
-            return {"backend": "http", "url": current_settings.model_service_url, "healthy": True,
-                    **{key: value for key, value in health.items() if key != "backend"},
-                    "service": health}
-        except (OSError, ValueError) as exc:
-            return {"backend": "http", "url": current_settings.model_service_url, "healthy": False,
-                    "error": str(exc)[:200]}
-
-    def model_service_command(path: str, version: str, timeout: float | None = None, **extra: Any) -> dict[str, Any]:
-        request = UrlRequest(
-            current_settings.model_service_url.rstrip("/") + path,
-            data=json.dumps({"model_version": version, **extra}).encode(),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urlopen(request, timeout=timeout or current_settings.model_request_timeout_seconds) as response:
-                body = json.loads(response.read())
-        except HTTPError as exc:
-            if exc.code == 404:
-                raise HTTPException(status_code=404, detail={
-                    "code": "MODEL_NOT_FOUND", "message": "model version not found in model service",
-                }) from None
-            try:
-                reason = json.loads(exc.read()).get("detail")
-            except (OSError, ValueError, AttributeError):
-                reason = None
-            raise HTTPException(status_code=503, detail={
-                "code": "MODEL_SERVICE_ERROR",
-                "message": f"model service returned HTTP {exc.code}" + (f": {reason}" if reason else ""),
-            }) from None
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            raise HTTPException(status_code=503, detail={
-                "code": "MODEL_SERVICE_UNAVAILABLE", "message": str(exc)[:200],
-            }) from None
-        if not isinstance(body, dict):
-            raise HTTPException(status_code=503, detail={
-                "code": "MODEL_SERVICE_ERROR", "message": "model service returned invalid JSON",
-            })
-        return body
-
-    def model_operation(version: str, path: str, online: bool, connection: psycopg.Connection) -> dict[str, Any]:
-        if current_settings.model_backend != "http":
-            raise HTTPException(status_code=409, detail={
-                "code": "MODEL_SERVICE_DISABLED", "message": "model online/offline requires HTTP model service",
-            })
-        model = RegistryStore(connection).get_model_version(version)
-        if model is None or model["status"] == "RETIRED":
-            raise HTTPException(status_code=404, detail={
-                "code": "MODEL_NOT_FOUND", "message": "model version not found",
-            })
-        result = model_service_command(path, version)
-        return {"version": version, "online": online, "loaded_versions": result.get("loaded_versions", [])}
-
     def sandboxes_with_health(store: ConsoleStore) -> list[dict[str, Any]]:
         rows = store.list_sandboxes()
         for row in rows:
@@ -628,7 +557,6 @@ def create_app(
             "sandboxes": sandboxes_with_health(store),
             "task_status_counts": store.task_status_counts(),
             "queue": queue_stats(),
-            "model_service": model_service_stats(),
         }
 
     @app.post("/internal/v1/nodes/{node_id}/heartbeat")
@@ -702,7 +630,7 @@ def create_app(
             raise HTTPException(status_code=409, detail=f"dataset source is not a file: {source}")
         try:
             text = serving_file(unquote(parsed.path)).decode("utf-8")
-        except (OSError, subprocess.SubprocessError) as exc:
+        except OSError as exc:
             raise HTTPException(status_code=503, detail=f"dataset file unavailable: {exc}") from None
         return [json.loads(line) for line in text.splitlines() if line.strip()]
 
@@ -728,7 +656,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="row not found")
         try:
             payload = serving_file(rows[index]["image"])
-        except (OSError, subprocess.SubprocessError):
+        except OSError:
             raise HTTPException(status_code=404, detail="image not found") from None
         if not _valid_png(payload):
             raise HTTPException(status_code=404, detail="image is not a PNG")
@@ -750,28 +678,22 @@ def create_app(
         return row
 
     @app.post("/api/v1/model-versions/{version}/online")
-    def online_model_version(version: str, accelerator: Literal["4090", "h800"] = Query(default="4090"),
-                             connection: psycopg.Connection = Depends(database)) -> dict[str, Any]:
-        if accelerator == "h800":
-            row = RegistryStore(connection).request_deployment(version)
-            if row is None:
-                raise HTTPException(status_code=404, detail={
-                    "code": "MODEL_NOT_FOUND", "message": "model version not found",
-                })
-            return {"version": version, "accelerator": "h800", "online": row["endpoint"] is not None,
-                    "endpoint": row["endpoint"]}
-        return model_operation(version, "/internal/v1/model/load", True, connection)
+    def online_model_version(version: str, connection: psycopg.Connection = Depends(database)) -> dict[str, Any]:
+        row = RegistryStore(connection).request_deployment(version)
+        if row is None:
+            raise HTTPException(status_code=404, detail={
+                "code": "MODEL_NOT_FOUND", "message": "model version not found",
+            })
+        return {"version": version, "accelerator": "h800", "online": row["endpoint"] is not None,
+                "endpoint": row["endpoint"]}
 
     @app.post("/api/v1/model-versions/{version}/offline")
-    def offline_model_version(version: str, accelerator: Literal["4090", "h800"] = Query(default="4090"),
-                              connection: psycopg.Connection = Depends(database)) -> dict[str, Any]:
-        if accelerator == "h800":
-            if not RegistryStore(connection).withdraw_deployment(version):
-                raise HTTPException(status_code=404, detail={
-                    "code": "DEPLOYMENT_NOT_FOUND", "message": "this version is not online on H800",
-                })
-            return {"version": version, "accelerator": "h800", "online": False}
-        return model_operation(version, "/internal/v1/model/unload", False, connection)
+    def offline_model_version(version: str, connection: psycopg.Connection = Depends(database)) -> dict[str, Any]:
+        if not RegistryStore(connection).withdraw_deployment(version):
+            raise HTTPException(status_code=404, detail={
+                "code": "DEPLOYMENT_NOT_FOUND", "message": "this version is not online on H800",
+            })
+        return {"version": version, "accelerator": "h800", "online": False}
 
     @app.post("/api/v1/model-versions/{version}/promote")
     def promote_model_version(version: str, connection: psycopg.Connection = Depends(database)) -> dict[str, Any]:
@@ -782,15 +704,12 @@ def create_app(
         except RegistryConflictError as exc:
             raise HTTPException(status_code=409, detail={"code": "NOT_A_RUN_CHECKPOINT", "message": str(exc)}) from None
 
-    @app.post("/api/v1/model-versions/{version}/merge", status_code=201)
+    @app.post("/api/v1/model-versions/{version}/merge", status_code=202)
     def merge_model_version(
         version: str, request: MergeRequest, connection: psycopg.Connection = Depends(database),
     ) -> dict[str, Any]:
-        """Register ``version``'s LoRA adapter merged into full weights as a new model (child of ``version``)."""
-        if current_settings.model_backend != "http":
-            raise HTTPException(status_code=409, detail={
-                "code": "MODEL_SERVICE_DISABLED", "message": "merging requires the HTTP model service",
-            })
+        """Queue merging ``version``'s LoRA adapter into full weights on H800; the launcher registers the
+        result as ``target_version`` (child of ``version``) once its pod finishes, usually in a few minutes."""
         store = RegistryStore(connection)
         model = store.get_model_version(version)
         if model is None or model["status"] == "RETIRED":
@@ -800,23 +719,25 @@ def create_app(
                 "code": "NOT_ADAPTER", "message": f"{version} already has full weights",
             })
         target = request.target_version or f"{version}-merged"
-        if len(target) > 100 or store.get_model_version(target) is not None:
+        work, output = CFS_ROOT / "alvarez-merges" / target, CFS_ROOT / "alvarez-checkpoints" / "merged" / target
+        if len(target) > 100 or store.get_model_version(target) is not None or output.exists():
             raise HTTPException(status_code=409, detail={
                 "code": "MODEL_EXISTS", "message": f"model version {target} already exists or is too long",
             })
-        # ponytail: synchronous request; make it a background job if merges outgrow the timeout.
-        result = model_service_command("/internal/v1/model/merge", version, MERGE_TIMEOUT_SECONDS,
-                                       target_version=target)
-        metrics = {key: model["metrics"][key] for key in ("output_format", "visual_views") if key in model["metrics"]}
+        if (work / "FAILED").exists() and (work / "DONE").exists():
+            shutil.rmtree(work)  # A failed earlier attempt; its reason was logged by the launcher.
         try:
-            return store.register_model(ModelVersionRequest(
-                version=target, base_model=version, checkpoint_uri=Path(result["checkpoint"]).as_uri(),
-                metrics={**metrics, "merged_from": version},
-            ))
-        except (RegistryConflictError, VersionNotFoundError) as exc:
+            work.mkdir(parents=True)
+        except FileExistsError:
             raise HTTPException(status_code=409, detail={
-                "code": "MODEL_EXISTS", "message": f"merged into {result['checkpoint']} but not registered: {exc}",
+                "code": "MERGE_PENDING", "message": f"a merge into {target} is already queued",
             }) from None
+        metrics = {key: model["metrics"][key] for key in ("output_format", "visual_views") if key in model["metrics"]}
+        pending = work / "request.json.tmp"
+        pending.write_text(json.dumps({"version": version, "target": target,
+                                       "metrics": {**metrics, "merged_from": version}}))
+        pending.replace(work / "request.json")
+        return {"version": target, "merged_from": version, "status": "QUEUED"}
 
     @app.delete("/api/v1/model-versions/{version}")
     def delete_model_version(
@@ -824,7 +745,6 @@ def create_app(
         cascade_training_runs: bool = Query(default=False),
         connection: psycopg.Connection = Depends(database),
     ) -> dict:
-        remote_checkpoint_cleanup = None
         # A resident H800 service is deleted with its version, and running trials may still be sampling
         # from it: 下线 H800 first (that waits for no one, so it is the operator's call).
         # Its own transaction: a bare execute opens an implicit one that turns the registry's later
@@ -837,42 +757,14 @@ def create_app(
             raise HTTPException(status_code=409, detail={
                 "code": "MODEL_DEPLOYED", "message": "model version is online on H800; take it offline first",
             })
-        if current_settings.model_backend == "http":
-            stats = model_service_stats()
-            if not stats.get("healthy"):
-                raise HTTPException(status_code=503, detail={
-                    "code": "MODEL_SERVICE_UNAVAILABLE",
-                    "message": "model service health could not be confirmed",
-                })
-            if version in stats.get("loaded_versions", []):
-                raise HTTPException(status_code=409, detail={
-                    "code": "MODEL_LOADED",
-                    "message": "model version is currently loaded",
-                })
-            model = RegistryStore(connection).get_model_version(version)
-            if model is not None and model["checkpoint_uri"]:
-                checkpoint_uri = model["checkpoint_uri"]
-
-                def remote_checkpoint_cleanup(target: str) -> bool:
-                    try:
-                        # The 4090 sglang adapter serves only its base model and cannot resolve other
-                        # versions, so the checkpoint is named here.
-                        result = model_service_command("/internal/v1/model/delete", target,
-                                                       checkpoint_path=unquote(urlparse(checkpoint_uri).path))
-                    except HTTPException as exc:
-                        detail = exc.detail
-                        message = detail.get("message", str(detail)) if isinstance(detail, dict) else str(detail)
-                        raise CheckpointCleanupError(message) from exc
-                    return bool(result.get("checkpoint_deleted"))
         model = RegistryStore(connection).get_model_version(version)
         try:
             result = RegistryStore(connection).delete_model_version(
                 version,
                 current_settings.checkpoint_cleanup_root,
                 cascade_training_runs=cascade_training_runs,
-                checkpoint_cleanup=remote_checkpoint_cleanup,
             )
-            # H800 runs keep their original checkpoint on CFS next to the serving copy.
+            # Launcher checkpoints and merges live on CFS, outside the managed checkpoint root.
             original = cfs_checkpoint(model["checkpoint_uri"]) if model else None
             if original is not None and original.is_dir():
                 shutil.rmtree(original)
@@ -985,14 +877,11 @@ def create_app(
                           connection: psycopg.Connection = Depends(database)) -> list[dict]:
         return ConsoleStore(connection).list_rollouts(run_id, actions_only=actions_only)
 
-    # --- training agent (GPU host) ------------------------------------------------
+    # --- H800 launcher -------------------------------------------------------------
 
     @app.post("/internal/v1/training/claim")
-    def claim_training_run(
-        accelerator: Literal["4090", "h800"] = Query(default="4090"),
-        connection: psycopg.Connection = Depends(database),
-    ) -> dict[str, Any]:
-        return {"run": RegistryStore(connection).claim_next_training_run(accelerator)}
+    def claim_training_run(connection: psycopg.Connection = Depends(database)) -> dict[str, Any]:
+        return {"run": RegistryStore(connection).claim_next_training_run()}
 
     def require_run(store: RegistryStore, run_id: str) -> str:
         status = store.run_status(run_id)
@@ -1171,5 +1060,7 @@ def create_app(
         if evaluation is None:
             raise HTTPException(status_code=404, detail="evaluation not found")
         return evaluation
+
+    add_device_routes(app, DeviceLab(current_settings, current_runtime, model_service))
 
     return app

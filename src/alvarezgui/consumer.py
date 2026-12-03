@@ -51,6 +51,16 @@ ALLOCATING_TOUCH_SECONDS = 60
 # ponytail: fixed count; make it a per-evaluation knob if rollouts need a different budget.
 INVALID_OUTPUT_RETRIES = 2
 
+
+def harness_hints_enabled(context: dict[str, Any]) -> bool:
+    """Whether this trial may be steered by a prompt hint.
+
+    A hint changes the prompt, so the step it produces is off-policy: an RL rollout row is rebuilt from the
+    plain prompt, and training on a hinted completion teaches the model against a context it never saw.
+    Hints are therefore evaluation-only; production rollouts keep every prompt byte-identical to training.
+    """
+    return bool(context.get("eval_id")) and not context.get("run_id")
+
 # ponytail: fixed budget; a replacement H800 serving pod took ~3 minutes on 2026-11-23.
 H800_MODEL_WAIT_SECONDS = 900
 H800_MODEL_POLL_SECONDS = 10
@@ -105,12 +115,7 @@ class Consumer:
         self._last_touch = 0.0
         self.node_id = node_id if node_id is not None else self.settings.node_id
         self.lease_ttl = lease_ttl
-        self.model_service = model_service
-        if self.model_service is None and self.settings.model_backend == "http":
-            self.model_service = HttpModelService(
-                self.settings.model_service_url,
-                self.settings.model_request_timeout_seconds,
-            )
+        self.model_service = model_service  # Tests inject one; production uses each task's H800 endpoint.
         if wait_mode not in {"pause", "snapshot_stop"}:
             raise ValueError("wait_mode must be pause or snapshot_stop")
         if wait_mode == "snapshot_stop" and not self.runtime.capabilities().snapshot:
@@ -464,12 +469,10 @@ class Consumer:
                                 "output_format": exc.output_format, "invalid": True}
             except ModelUnavailableError as exc:
                 # The H800 serving pod is preemptible: wait for the launcher to publish its replacement.
-                if context.get("accelerator") != "h800":
-                    raise
                 model_lost_at = model_lost_at or time.monotonic()
                 if time.monotonic() - model_lost_at > H800_MODEL_WAIT_SECONDS:
                     raise RuntimeOperationError(
-                        f"H800 model service for this evaluation was unavailable for {H800_MODEL_WAIT_SECONDS}s"
+                        f"H800 model service was unavailable for {H800_MODEL_WAIT_SECONDS}s"
                     ) from exc
                 time.sleep(H800_MODEL_POLL_SECONDS)
                 continue
@@ -502,6 +505,7 @@ class Consumer:
             )
             if invalid is not None and recorded:
                 raise InvalidActionOutputError(invalid)  # mark_failed_execution: outcome invalid_output.
+
             if not recorded or result["done"]:
                 if result["done"]:
                     self._destroy_if_lease_owner(sandbox_id, lease_id)
@@ -518,13 +522,14 @@ class Consumer:
         lease_id: str,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         model_service = self.model_service
-        if context.get("accelerator") == "h800":
-            # The H800 launcher publishes an on-demand model service; never fall back to the 4090 one.
-            if not context.get("model_endpoint"):
-                raise ModelUnavailableError("H800 model service for this evaluation is not available")
+        if context.get("model_endpoint"):
             model_service = HttpModelService(
                 context["model_endpoint"], self.settings.model_request_timeout_seconds, context.get("model_token")
             )
+        elif model_service is None and self.settings.model_backend == "http":
+            # Every model is served on H800: its evaluation pod, its run's rollout service, or a version
+            # put online there from the console.
+            raise ModelUnavailableError(f"{context['policy_version']} is not online on H800")
         if model_service is None:
             return {"type": "terminate", "reason": "fixed_policy"}, None
         if not self._store_call(
@@ -558,7 +563,11 @@ class Consumer:
             # A malformed reply re-asks with a hint naming the fault, up to INVALID_OUTPUT_RETRIES times:
             # a plain retry would repeat it under greedy decoding. Retries are not recorded as steps
             # (nothing ran on the screen); one malformed reply used to end the episode at step 1.
-            for remaining in range(INVALID_OUTPUT_RETRIES, -1, -1):
+            # Evaluation-only: the retried completion was produced under a hint, so it is off-policy and
+            # must not become an RL training row. A rollout keeps its unretried invalid output, which is
+            # exactly the format failure the policy has to learn to avoid.
+            retries = INVALID_OUTPUT_RETRIES if harness_hints_enabled(context) else 0
+            for remaining in range(retries, -1, -1):
                 try:
                     response = model_service.infer(request)
                     break
@@ -575,7 +584,7 @@ class Consumer:
                 "latency_ms": response.latency_ms,
                 "output_format": response.output_format,
                 "entropy": response.entropy,
-                **({"invalid_retries": INVALID_OUTPUT_RETRIES - remaining} if remaining < INVALID_OUTPUT_RETRIES else {}),
+                **({"invalid_retries": retries - remaining} if remaining < retries else {}),
             }
             # A thought-action-v1 reply carries its reasoning alongside the action. Keep it on the recorded
             # step (recent_actions feeds it back as history) but never hand it to the runtime, whose action

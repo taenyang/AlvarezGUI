@@ -13,6 +13,7 @@ from alvarezgui.consumer import _model_image_uri
 from alvarezgui.console_store import trial_outcome
 from alvarezgui.minicpm_service import MiniCPMService, _parse_action
 from alvarezgui.model import InvalidActionOutputError
+from alvarezgui.node_agent.runtime import RuntimeOperationError
 from alvarezgui.sokoban import ACTIONS
 
 
@@ -51,23 +52,18 @@ class MiniCPMServiceTest(unittest.TestCase):
                         adapter.merge_and_unload.assert_not_called()
                     self.assertEqual((checkpoint / "adapter_config.json").read_text(), "{}")
 
-    def test_merge_writes_full_checkpoint_with_adapter_metadata_under_root(self) -> None:
+    def test_merge_writes_full_checkpoint_with_adapter_metadata(self) -> None:
+        from alvarezgui.minicpm_service import merge_adapter
+
         with tempfile.TemporaryDirectory() as directory:
             root, base = Path(directory, "checkpoints"), Path(directory, "base")
-            adapter, full = root / "run" / "final", root / "full"
-            for path in (adapter, full, base):
+            adapter = root / "run" / "final"
+            for path in (adapter, base):
                 path.mkdir(parents=True)
             for name in ("adapter_config.json", "adapter_model.safetensors", "README.md", "metrics.json",
                          "tokenizer.json", "chat_template.jinja"):
                 (adapter / name).write_text(name)
             (adapter / "policy_config.json").write_text('{"visual_views": "full+board-crop", "finetuning_method": "lora", "coordinate_space": "normalized-1000"}')
-            service = MiniCPMService(lambda version: str({"adapter-v1": adapter, "full-v1": full}[version]),
-                                     checkpoint_root=root)
-            for version, target, message in (("adapter-v1", "../x", "invalid target"),
-                                             ("full-v1", "x", "not a LoRA adapter")):
-                with self.subTest(target), self.assertRaisesRegex(ValueError, message):
-                    service.merge(version, target)
-
             merged = Mock()
             merged.save_pretrained.side_effect = lambda path, **_: Path(path, "model.safetensors").write_text("full")
             peft = SimpleNamespace(PeftConfig=Mock(), PeftModel=Mock())
@@ -76,10 +72,9 @@ class MiniCPMServiceTest(unittest.TestCase):
             transformers = SimpleNamespace(AutoModelForImageTextToText=Mock(), AutoConfig=Mock())
             transformers.AutoConfig.from_pretrained.return_value = SimpleNamespace(model_type="minicpmv4_7")
             with patch.dict("sys.modules", {"peft": peft, "transformers": transformers}):
-                output = Path(service.merge("adapter-v1", "adapter-v1-merged"))
-                with self.assertRaisesRegex(ValueError, "already exists"):
-                    service.merge("adapter-v1", "adapter-v1-merged")
-            self.assertEqual(output, root / "merged" / "adapter-v1-merged")
+                output = root / "merged" / "adapter-v1-merged"
+                output.parent.mkdir()
+                merge_adapter(adapter, output)
             peft.PeftModel.from_pretrained.return_value.merge_and_unload.assert_called_once_with(safe_merge=True)
             self.assertEqual(sorted(path.name for path in output.iterdir()),
                              ["chat_template.jinja", "model.safetensors", "policy_config.json", "tokenizer.json"])
@@ -203,9 +198,6 @@ class MiniCPMServiceTest(unittest.TestCase):
                 patch("alvarezgui.consumer.time.monotonic", side_effect=itertools.count(0, 500)), \
                 self.assertRaisesRegex(Exception, "unavailable for 900s"):
             consumer._run_episode("t", "e", "s", "l")
-        context["accelerator"] = "4090"
-        with self.assertRaises(ModelUnavailableError):
-            consumer._run_episode("t", "e", "s", "l")
 
     def test_invalid_output_and_off_control_tap_are_recorded_then_fail_the_trial(self) -> None:
         from alvarezgui.consumer import Consumer
@@ -250,7 +242,8 @@ class MiniCPMServiceTest(unittest.TestCase):
         consumer.runtime = Mock()
         consumer._store_call = lambda method, *args: [] if method == "recent_actions" else True
         context = {"status": "RUNNING_ENV", "current_step": 0, "max_steps": 20, "policy_version": "v",
-                   "task_id": "t", "episode_id": "e", "instruction": "Do it."}
+                   "task_id": "t", "episode_id": "e", "instruction": "Do it.",
+                   "eval_id": "eval_x", "run_id": None}
         bad = InvalidActionOutputError("rejected", raw_output='{"type":"tap","x":499,703}',
                                        output_format="action-v1")
         good = InferenceResponse(request_id="r", action={"type": "tap", "x": 499, "y": 703},
@@ -275,6 +268,47 @@ class MiniCPMServiceTest(unittest.TestCase):
         self.assertEqual(consumer.model_service.infer.call_count, INVALID_OUTPUT_RETRIES + 1)
         # The hint only ever appends: without it the prompt is byte-identical to the trained one.
         self.assertTrue(policy_instruction("Do it.", hint=second.hint).startswith(policy_instruction("Do it.")))
+
+        # An RL rollout keeps its unretried invalid output: one ask, then the step fails. The retried
+        # completion would be off-policy, so it must never reach a training row as if it were sampled.
+        consumer.model_service = Mock(infer=Mock(side_effect=InvalidActionOutputError(
+            "rejected", raw_output='{"type":"tap","x":1,2}', output_format="action-v1")))
+        with self.assertRaises(InvalidActionOutputError):
+            consumer._next_action({**context, "eval_id": None, "run_id": "run_x"},
+                                  {"image_uri": "memory://s"}, "s", "l")
+        self.assertEqual(consumer.model_service.infer.call_count, 1)
+
+    def test_repeated_dead_actions_carry_no_prompt_hint(self) -> None:
+        # A loop-break hint was tried and removed: it fired 359 times in one evaluation and changed the
+        # next action twice, and any hinted completion is off-policy for training.
+        from alvarezgui.consumer import Consumer
+
+        consumer = Consumer.__new__(Consumer)
+        consumer.lease_ttl = None
+        tap = {"type": "tap", "x": 1, "y": 2}
+        runtime = Mock()
+        runtime.observe.side_effect = lambda _s: {"screen_hash": "h1"}
+        runtime.execute.return_value = {"done": False, "reward": {"total": 0.0, "success": False}}
+        consumer.runtime = runtime
+        consumer._final_observation = Mock(return_value={"image_uri": "memory://x"})
+        consumer._upload_observation = Mock(return_value=None)
+        consumer._destroy_if_lease_owner = Mock()
+        context = {"status": "RUNNING_ENV", "current_step": 0, "max_steps": 6, "policy_version": "v",
+                   "task_id": "t", "episode_id": "e", "eval_id": "eval_x", "run_id": None}
+        consumer._store_call = lambda method, *args: context if method == "get_execution_context" else True
+        calls: list[tuple[Any, ...]] = []
+
+        def next_action(*args, **kwargs):
+            calls.append((args, kwargs))
+            context["current_step"] += 1
+            return tap, {}
+
+        consumer._next_action = Mock(side_effect=next_action)
+        with self.assertRaises(RuntimeOperationError):
+            consumer._run_episode("t", "e", "s", "l")
+        self.assertGreater(len(calls), 2)  # well past the third dead repeat
+        self.assertEqual([kwargs for _, kwargs in calls], [{} for _ in calls])
+
 
     def test_replayed_invalid_outputs_remain_rejected_with_evidence(self) -> None:
         for raw in (
@@ -312,7 +346,7 @@ class MiniCPMServiceTest(unittest.TestCase):
                     service.infer(request)
                 self.assertEqual(error.exception.raw_output, generate.return_value[0])
                 self.assertEqual(error.exception.output_format, "action-v1")
-            service.unload("v")
+            service.unload_all()
             self.assertNotIn("v", service.policy_configs)
 
     def test_removed_structured_protocol_checkpoint_is_refused(self) -> None:
@@ -395,7 +429,7 @@ class MiniCPMServiceTest(unittest.TestCase):
             self.assertEqual(response.raw_output, '{"type":"tap","x":244,"y":766}')
             self.assertEqual(response.output_format, "action-v1")
             predict.assert_called_once()
-            service.unload("perception")
+            service.unload_all()
             self.assertNotIn("perception", service.perception_heads)
 
     def test_http_rejection_preserves_structured_output_evidence(self) -> None:
@@ -514,50 +548,6 @@ class MiniCPMServiceTest(unittest.TestCase):
                 service = MiniCPMService.load_checkpoint(checkpoint, "model-v1")
             load.assert_called_once_with("model-v1")
             self.assertEqual(service.max_loaded, 1)
-
-    def test_delete_removes_checkpoint_and_unloads_model(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            checkpoint = root / "model-v1"
-            checkpoint.mkdir()
-            service = MiniCPMService(
-                lambda version: str(checkpoint),
-                loader=lambda path: (object(), object(), None),
-                checkpoint_root=root,
-            )
-            service.load("model-v1")
-
-            self.assertTrue(service.delete("model-v1"))
-            self.assertFalse(checkpoint.exists())
-            self.assertNotIn("model-v1", service.models)
-            self.assertIn("model-v1", service.disabled_versions)
-
-    def test_delete_rejects_unmanaged_and_symlinked_checkpoints(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            outside = root / "outside"
-            outside.mkdir()
-            service = MiniCPMService(
-                lambda version: str(outside),
-                checkpoint_root=root / "managed",
-            )
-            with self.assertRaisesRegex(ValueError, "outside"):
-                service.delete("outside-v1")
-
-            managed = root / "managed"
-            managed.mkdir()
-            target = managed / "real-v1"
-            target.mkdir()
-            link = managed / "link-v1"
-            link.symlink_to(target, target_is_directory=True)
-            service.resolver = lambda version: str(link)
-            with self.assertRaisesRegex(ValueError, "symlink"):
-                service.delete("link-v1")
-
-    def test_delete_requires_checkpoint_root(self) -> None:
-        service = MiniCPMService(lambda version: "/tmp/model-v1")
-        with self.assertRaisesRegex(ValueError, "root is not configured"):
-            service.delete("model-v1")
 
 
 if __name__ == "__main__":

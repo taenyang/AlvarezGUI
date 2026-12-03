@@ -1,6 +1,5 @@
 import json
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -13,12 +12,9 @@ from alvarezgui.h800_launcher import (
     cfs_checkpoint,
     cfs_staged_copy,
     deployment_manifest,
-    from_cfs,
-    sha256_tree,
     tensor_parallel_size,
     to_cfs,
 )
-from alvarezgui.training_agent import epoch_checkpoints
 
 # One card, as the real template asks for it; multi-card pods scale these three proportionally.
 GPU_RESOURCES = {"baidu.com/gpu_core_best_effort": "100", "baidu.com/gpu_count_best_effort": "1",
@@ -38,13 +34,13 @@ TEMPLATE = {
 
 
 class FakeLauncher(H800Launcher):
-    """Records kubectl calls; ``remote``/``command`` act on a local "serving host" directory."""
+    """Records kubectl calls; ``command`` (rsync) reads /home paths from a local stand-in directory."""
 
     def __init__(self, root: Path, serving: Path, cp: MagicMock) -> None:
         agent = MagicMock()
         agent.cp = cp
         agent.register.return_value = "run_abc-final"
-        super().__init__(agent, kubectl=["kubectl"], template="template", root=root, serving_host="gpu")
+        super().__init__(agent, kubectl=["kubectl"], template="template", root=root)
         self.serving, self.deployments = serving, {}
 
     def kube(self, *args: str, stdin: str | None = None) -> str:
@@ -78,26 +74,11 @@ class FakeLauncher(H800Launcher):
     def local(self, path: str) -> Path:
         return self.serving / path.lstrip("/")
 
-    def remote(self, script: str, stdin: str | None = None) -> str:
-        if script.startswith("cat > "):
-            self.local(script.split("'")[1] + "/adapter_config.json").write_text(stdin)
-            return ""
-        if script.startswith("cat "):
-            return self.local(script.split("'")[1]).read_text()
-        if script.startswith("mkdir -p "):
-            self.local(script.split("'")[1]).mkdir(parents=True, exist_ok=True)
-            return ""
-        target = self.local(script.split("'")[1])
-        return "".join(f"{digest}  {name}\n" for name, digest in sha256_tree(target).items()
-                       if name != "adapter_config.json")
-
     def command(self, args: list[str], stdin: str | None = None) -> str:
         assert args[0] == "rsync", args
         source, target = args[-2], args[-1]
-        if source.startswith("gpu:"):
-            source = str(self.local(source[4:]))
-        if target.startswith("gpu:"):
-            target = str(self.local(target[4:]))
+        if source.startswith("/home/"):
+            source = str(self.local(source))
         names = stdin.split() if stdin else [str(p.relative_to(source)) for p in Path(source).rglob("*") if p.is_file()]
         for name in names:
             if name == ".alvarez-synced":
@@ -113,7 +94,6 @@ class H800LauncherTest(unittest.TestCase):
         self.assertEqual(to_cfs("/home/alvarez-models/M", root), Path("/cfs/alvarez-models/M"))
         self.assertEqual(to_cfs("/home/alvarez-datasets/d/a.png", root), Path("/cfs/alvarez-data/d/a.png"))
         self.assertEqual(to_cfs("/cfs/alvarez-models/M", root), Path("/cfs/alvarez-models/M"))
-        self.assertEqual(from_cfs("/cfs/alvarez-checkpoints/run_x/final", root), "/home/alvarez-checkpoints/run_x/final")
         with self.assertRaises(ValueError):
             to_cfs("/etc/passwd", root)
 
@@ -154,8 +134,10 @@ class H800LauncherTest(unittest.TestCase):
             image = serving / "home/alvarez-datasets/d/images/0.png"
             image.parent.mkdir(parents=True)
             image.write_bytes(b"png")
-            (serving / "home/alvarez-datasets/d/train.jsonl").write_text(json.dumps({"image": "/home/alvarez-datasets/d/images/0.png"}) + "\n")
-            model = serving / "home/alvarez-models/M"
+            # The dataset file is on CFS; its image only in this host's /home copy, synced on staging.
+            (root / "alvarez-data/d").mkdir(parents=True)
+            (root / "alvarez-data/d/train.jsonl").write_text(json.dumps({"image": "/home/alvarez-datasets/d/images/0.png"}) + "\n")
+            model = root / "alvarez-models/M"
             model.mkdir(parents=True)
             (model / "config.json").write_text("{}")
             (model / "model.safetensors").write_bytes(b"")
@@ -196,29 +178,31 @@ class H800LauncherTest(unittest.TestCase):
             (run_dir / "resume").mkdir()
             (output.parent / "epoch-2").mkdir()
             (output.parent / "epoch-2/adapter_model.safetensors").write_bytes(b"epoch-2")
-            launcher.agent.register_epochs.side_effect = lambda run, directory, copy: [
-                copy(path) for path in epoch_checkpoints(directory)]
             (run_dir / "COMPLETE").write_text("{}")
             launcher.tick()
-            self.assertEqual((serving / "home/alvarez-checkpoints/run_abc/epoch-2/adapter_model.safetensors").read_bytes(),
-                             b"epoch-2")
+            launcher.agent.register_epochs.assert_called_once_with(json.loads((run_dir / "run.json").read_text()),
+                                                                   output.parent)
             launcher.agent.publish.assert_called_once()
 
             self.assertEqual(launcher.deployments, {})
-            target = serving / "home/alvarez-checkpoints/run_abc/final"
-            self.assertEqual((target / "adapter_model.safetensors").read_bytes(), b"weights")
-            self.assertEqual(json.loads((target / "adapter_config.json").read_text()),
-                             {"base_model_name_or_path": "/home/alvarez-models/M"})
-            uri = "file:///home/alvarez-checkpoints/run_abc/final"
-            self.assertEqual(launcher.agent.register.call_args.kwargs["checkpoint_uri"], uri)
+            # Registered where it was trained: the CFS path, with no copy anywhere else.
+            self.assertEqual(launcher.agent.register.call_args.args[1:], (output, {"loss": 0.1}, "final"))
+            uri = output.as_uri()
             launcher.agent.finish.assert_called_once()
             self.assertEqual(launcher.agent.finish.call_args.args[:2], ("run_abc", True))
+            self.assertEqual(launcher.agent.finish.call_args.args[3], uri)
+            self.assertFalse((serving / "home/alvarez-checkpoints").exists())
             self.assertTrue((run_dir / "DONE").exists())
             self.assertFalse((run_dir / "resume").exists())
             posted = {call.args[1]: call.args[2] for call in cp.call.call_args_list if len(call.args) > 2}
             self.assertEqual(posted["/internal/v1/training/runs/run_abc/metrics"]["points"][0]["value"], 0.5)
             self.assertEqual(posted["/internal/v1/training/runs/run_abc/logs"], {"lines": ["step 1"]})
             self.assertEqual(cfs_checkpoint(uri, root), root / "alvarez-checkpoints/run_abc/final")
+            # Versions registered before CFS-only serving name the old 4090 path.
+            self.assertEqual(cfs_checkpoint("file:///home/alvarez-checkpoints/run_abc/final", root),
+                             root / "alvarez-checkpoints/run_abc/final")
+            self.assertEqual(cfs_checkpoint((root / "alvarez-checkpoints/merged/m-merged").as_uri(), root),
+                             root / "alvarez-checkpoints/merged/m-merged")
             self.assertEqual(cfs_checkpoint("file:///home/alvarez-checkpoints/run_abc/round-1", root),
                              root / "alvarez-checkpoints/run_abc/round-1")
             self.assertEqual(cfs_checkpoint("file:///home/alvarez-checkpoints/run_abc/epoch-2", root),
@@ -229,7 +213,7 @@ class H800LauncherTest(unittest.TestCase):
     def test_online_grpo_trains_each_round_on_h800_and_samples_with_published_policy(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root, serving = Path(directory, "cfs"), Path(directory, "gpu")
-            model = serving / "home/alvarez-models/M"
+            model = root / "alvarez-models/M"
             model.mkdir(parents=True)
             (model / "config.json").write_text("{}")
             (model / "model.safetensors").write_bytes(b"")
@@ -248,7 +232,7 @@ class H800LauncherTest(unittest.TestCase):
             cp.call.side_effect = call
             launcher = FakeLauncher(root, serving, cp)
             agent = launcher.agent
-            agent.register.side_effect = lambda run, output, metrics, suffix, checkpoint_uri: f"abc-{suffix}"
+            agent.register.side_effect = lambda run, output, metrics, suffix: f"abc-{suffix}"
             variance = {0: True, 1: False, 2: True}  # Round 1 has no reward variance and is skipped.
             agent.finished_rollouts.side_effect = lambda run, number: [
                 {"outcome": "success" if variance[number] else "max_steps", "group_id": "g", "reward_total": 1.0,
@@ -299,10 +283,8 @@ class H800LauncherTest(unittest.TestCase):
             self.assertEqual(list(launcher.deployments), ["alvarez-train-abc-0"])
             self.assertIn(str(run_dir / "src"), (run_dir / "round-0/pod.sh").read_text())
             finish_pod(0)
-            launcher.tick()  # Publish round 0 to the serving host and, in the same tick, start round 1's service.
+            launcher.tick()  # Register round 0 and, in the same tick, start round 1's service.
             self.assertEqual(list(launcher.deployments), ["alvarez-roll-abc-1"])
-            self.assertEqual((serving / "home/alvarez-checkpoints/run_abc/round-0/model.safetensors").read_bytes(),
-                             b"round-0")
             serve_round(1, "abc-r0")  # Round 1 sampled with the round-0 policy...
             launcher.tick()  # ...and skipped; round 2's service starts in the same tick.
             self.assertEqual(list(launcher.deployments), ["alvarez-roll-abc-2"])
@@ -316,16 +298,16 @@ class H800LauncherTest(unittest.TestCase):
             launcher.tick()  # Round 2 registered and, with all rounds done, the run succeeds in the same tick.
             self.assertEqual(agent.finish.call_args.args[:2], ("run_abc", True))
             self.assertEqual(agent.finish.call_args.args[2]["model_version"], "abc-r2")
-            self.assertEqual(agent.finish.call_args.args[3], "file:///home/alvarez-checkpoints/run_abc/round-2")
+            self.assertEqual(agent.finish.call_args.args[3], (root / "alvarez-checkpoints/run_abc/round-2").as_uri())
             agent.publish.assert_called_once_with(run | {"run_id": "run_abc"}, "abc-r2")
             self.assertTrue((run_dir / "DONE").exists())
 
     def test_resident_online_run_keeps_one_worker_and_one_rollout_service(self) -> None:
         """One worker and one sglang service for the whole run, weights swapped
-        per round, endpoint published only for the round's own policy, 4090 copies off the critical path."""
+        per round, endpoint published only for the round's own policy."""
         with tempfile.TemporaryDirectory() as directory:
             root, serving = Path(directory, "cfs"), Path(directory, "gpu")
-            model = serving / "home/alvarez-models/M"
+            model = root / "alvarez-models/M"
             model.mkdir(parents=True)
             (model / "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
             (model / "model.safetensors").write_bytes(b"")
@@ -345,7 +327,7 @@ class H800LauncherTest(unittest.TestCase):
             launcher = FakeLauncher(root, serving, cp)
             launcher.healthy = MagicMock(return_value=True)
             agent = launcher.agent
-            agent.register.side_effect = lambda run, output, metrics, suffix, checkpoint_uri: f"run_abc-{suffix}"
+            agent.register.side_effect = lambda run, output, metrics, suffix: f"run_abc-{suffix}"
             agent.finished_rollouts.side_effect = lambda run, number: [
                 {"outcome": "success", "group_id": "g", "reward_total": 1.0, "steps": 1, "episode_id": "e"}]
             agent.rows.side_effect = lambda run, number, rollouts: [{"id": number}]
@@ -353,8 +335,6 @@ class H800LauncherTest(unittest.TestCase):
             serve = run_dir / "serve"
             endpoints = lambda: [body for method, path, body in calls
                                  if path == "/internal/v1/training/runs/run_abc/model-endpoint"]
-            copied = []
-            launcher.copy_to_serving = lambda run_id, output: copied.append(output.name) or f"file:///home/{output.name}"
 
             def swapped(version: str, path: Path) -> None:
                 """What the adapter does on next.json: serve ``version`` and say so in current.json."""
@@ -407,11 +387,8 @@ class H800LauncherTest(unittest.TestCase):
             launcher.tick()  # Lost worker: recreated.
             self.assertIn("alvarez-train-abc-w", launcher.deployments)
             output0 = finish_round(0, merged=True)
-            launcher.tick()  # Round 0 done: registered without a 4090 copy (retention drops it), swap to its merge.
-            self.assertEqual(copied, [])
-            self.assertEqual(agent.register.call_args.args[3], "r0")
-            self.assertEqual(agent.register.call_args.kwargs["checkpoint_uri"],
-                             "file:///home/alvarez-checkpoints/run_abc/round-0")
+            launcher.tick()  # Round 0 done: registered at its CFS path, swap to its merge.
+            self.assertEqual(agent.register.call_args.args[1:4:2], (output0, "r0"))
             launcher.tick()  # Not yet swapped: nothing published.
             merged0 = Path(str(output0) + "-merged")
             swapped("run_abc-r0", merged0)
@@ -421,55 +398,12 @@ class H800LauncherTest(unittest.TestCase):
             self.assertTrue(merged0.is_dir())  # In use by the service.
             launcher.tick()  # Round 1 rollouts done.
             finish_round(1, merged=False)  # The last round is not merged.
-            copying = threading.Event()
-            launcher.copy_to_serving = lambda run_id, output: (copying.wait(10), copied.append(output.name),
-                                                               f"file:///home/{output.name}")[2]
-            launcher.tick()
-            agent.finish.assert_not_called()  # Round 1 is not on the 4090 yet.
-            copying.set()
-            launcher.copy_threads["run_abc"].join()
-            self.assertEqual(copied, ["round-1"])  # The last round is the run's model: copied to the 4090.
-            launcher.tick()  # Register round 1; all rounds on the 4090: succeed and delete both deployments.
+            launcher.tick()  # Register round 1; all rounds done: succeed and delete both deployments.
             self.assertEqual(agent.finish.call_args.args[:2], ("run_abc", True))
             self.assertEqual(agent.finish.call_args.args[2]["model_version"], "run_abc-r1")
             self.assertEqual(launcher.deployments, {})
             self.assertFalse(merged0.exists())  # The service's merged copies go with it.
             self.assertTrue(output0.exists())  # The checkpoint itself stays.
-
-    def test_resident_run_copies_only_rounds_that_retention_keeps(self) -> None:
-        """Rounds that prune_checkpoints will delete are registered (rollouts need a version) but not copied."""
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory, "cfs")
-            launcher = FakeLauncher(root, Path(directory, "gpu"), MagicMock())
-            launcher.agent.register.side_effect = lambda run, output, metrics, suffix, checkpoint_uri: f"run_abc-{suffix}"
-            copied = []
-            launcher.copy_to_serving = lambda run_id, output: copied.append(output.name) or f"file:///home/{output.name}"
-            launcher.trained_resident = MagicMock(return_value=True)
-            run = {"run_id": "run_abc", "base_model": "base",
-                   "config": {"rounds": 5, "checkpoint_every": 2}}
-            run_dir = root / "alvarez-runs/run_abc"
-            run_dir.mkdir(parents=True)
-            state = {"round": 0, "policy_version": "base", "policy_path": "/b", "step_offset": 0, "metrics": {},
-                     "resident": True}
-            (run_dir / "online.json").write_text(json.dumps(state))
-            for number in range(5):
-                work, output = run_dir / f"round-{number}", root / f"alvarez-checkpoints/run_abc/round-{number}"
-                output.mkdir(parents=True)
-                (output / "metrics.json").write_text(json.dumps({"step_count": 1}))
-                work.mkdir()
-                (work / "spec.json").write_text(json.dumps({"output_dir": str(output)}))
-                (work / "rollout-summary.json").write_text("{}")
-                launcher.advance_online(run, run_dir)
-                if launcher.copy_threads.get("run_abc"):
-                    launcher.copy_threads["run_abc"].join()
-                    launcher.publish_copies(run, run_dir)
-                state = json.loads((run_dir / "online.json").read_text())
-                self.assertEqual((state["round"], state["policy_version"]), (number + 1, f"run_abc-r{number}"))
-                self.assertEqual(state["checkpoint_uri"], f"file:///home/alvarez-checkpoints/run_abc/round-{number}")
-            # Kept by every-2 retention (rounds 1 and 3) and the last round; 0 and 2 only registered.
-            self.assertEqual(copied, ["round-1", "round-3", "round-4"])
-            registered = [c.args[3] for c in launcher.agent.register.call_args_list]
-            self.assertEqual(sorted(registered), ["r0", "r1", "r2", "r3", "r4"])
 
     def test_resident_pod_restart_cap_fails_the_run(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -505,17 +439,18 @@ class H800LauncherTest(unittest.TestCase):
     def test_h800_evaluation_serving_publishes_endpoint_and_cleans_up(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root, serving = Path(directory, "cfs"), Path(directory, "gpu")
-            # A checkpoint the launcher produced (CFS original) and one only present on the 4090.
+            # A checkpoint the launcher produced (CFS original) and a legacy 4090 path staged on CFS earlier.
             (root / "alvarez-runs/run_x").mkdir(parents=True)
             (root / "alvarez-runs/run_x/run.json").write_text("{}")
             (root / "alvarez-runs/run_x/DONE").write_text("succeeded\n")
             (root / "alvarez-checkpoints/run_x/final").mkdir(parents=True)
-            base = serving / "home/alvarez-models/M"
+            base = root / "alvarez-models/M"
             base.mkdir(parents=True)
             (base / "config.json").write_text("{}")
             (base / "model.safetensors").write_bytes(b"")  # tensor_parallel_size sizes the adapter by its base
-            candidate = serving / "home/alvarez-checkpoints/cand"
+            candidate = root / "alvarez-checkpoints/cand"
             candidate.mkdir(parents=True)
+            (candidate / ".alvarez-synced").write_text("/home/alvarez-checkpoints/cand")
             (candidate / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": "/home/alvarez-models/M"}))
             uris = {"trained": "file:///home/alvarez-checkpoints/run_x/final",
                     "cand": "file:///home/alvarez-checkpoints/cand", "remote": "s3://bucket/model"}
@@ -664,7 +599,7 @@ class H800LauncherTest(unittest.TestCase):
         and withdrawing the version deletes the pod."""
         with tempfile.TemporaryDirectory() as directory:
             root, serving = Path(directory, "cfs"), Path(directory, "gpu")
-            model = serving / "home/alvarez-models/M"
+            model = root / "alvarez-models/M"
             model.mkdir(parents=True)
             (model / "config.json").write_text("{}")
             (model / "model.safetensors").write_bytes(b"")
@@ -723,7 +658,7 @@ class H800LauncherTest(unittest.TestCase):
     def test_failed_deployment_is_reported_once_and_restarted_when_asked_again(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root, serving = Path(directory, "cfs"), Path(directory, "gpu")
-            model = serving / "home/alvarez-models/M"
+            model = root / "alvarez-models/M"
             model.mkdir(parents=True)
             (model / "config.json").write_text("{}")
             (model / "model.safetensors").write_bytes(b"")
@@ -804,15 +739,11 @@ class H800LauncherTest(unittest.TestCase):
         """SFT pods are sized like evaluation pods: by the base model's weights."""
         with tempfile.TemporaryDirectory() as directory:
             root, serving = Path(directory, "cfs"), Path(directory, "gpu")
-            (serving / "home/alvarez-datasets/d").mkdir(parents=True)
-            (serving / "home/alvarez-datasets/d/train.jsonl").write_text("")
-            model = serving / "home/alvarez-models/Big"
-            model.mkdir(parents=True)
-            (model / "config.json").write_text("{}")
+            (root / "alvarez-data/d").mkdir(parents=True)
+            (root / "alvarez-data/d/train.jsonl").write_text("")
             launcher = FakeLauncher(root, serving, MagicMock())
             staged = root / "alvarez-models/Big"
             staged.mkdir(parents=True)
-            (staged / ".alvarez-synced").write_text("")
             (staged / "config.json").write_text("{}")
             with (staged / "model.safetensors").open("wb") as handle:
                 handle.truncate(70 * 1000**3)  # Sparse; only st_size matters.
@@ -846,3 +777,45 @@ class H800LauncherTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MergeJobTest(unittest.TestCase):
+    def test_merge_request_runs_one_pod_then_registers_the_merged_version(self) -> None:
+        from unittest.mock import patch
+
+        from alvarezgui.h800_launcher import run_pod
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory, "cfs")
+            (root / "alvarez-runs/run_x").mkdir(parents=True)
+            (root / "alvarez-runs/run_x/run.json").write_text("{}")
+            adapter = root / "alvarez-checkpoints/run_x/final"
+            adapter.mkdir(parents=True)
+            work = root / "alvarez-merges/lora-merged"
+            work.mkdir(parents=True)
+            (work / "request.json").write_text(json.dumps(
+                {"version": "lora", "target": "lora-merged", "metrics": {"merged_from": "lora"}}))
+            cp = MagicMock()
+            cp.call.side_effect = lambda method, path, body=None, *a, **k: (
+                {"checkpoint_uri": "file:///home/alvarez-checkpoints/run_x/final"} if method == "GET" else {})
+            launcher = FakeLauncher(root, Path(directory, "local"), cp)
+            launcher.tick_merges()
+            spec = json.loads((work / "spec.json").read_text())
+            output = root / "alvarez-checkpoints/merged/lora-merged"
+            self.assertEqual(spec["merge"], {"source": str(adapter), "output": str(output)})
+            self.assertEqual(len(launcher.deployments), 1)
+            launcher.tick_merges()  # Still merging: no second pod, nothing registered.
+            self.assertEqual(len(launcher.deployments), 1)
+
+            def merge(source: Path, target: Path) -> None:
+                target.mkdir()
+            with patch("alvarezgui.minicpm_service.merge_adapter", side_effect=merge):
+                run_pod(work)
+            self.assertTrue(output.is_dir() and (work / "COMPLETE").exists())
+            launcher.tick_merges()
+            self.assertEqual(launcher.deployments, {})
+            cp.call.assert_called_with("POST", "/internal/v1/model-versions", {
+                "version": "lora-merged", "base_model": "lora", "checkpoint_uri": output.as_uri(),
+                "metrics": {"merged_from": "lora"}})
+            self.assertTrue((work / "DONE").exists())
+            self.assertEqual(cfs_checkpoint(output.as_uri(), root), output)  # Deleting the version removes it.

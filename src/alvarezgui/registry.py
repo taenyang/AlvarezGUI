@@ -25,10 +25,6 @@ class VersionNotFoundError(Exception):
     pass
 
 
-class TrainingAlreadyRunningError(Exception):
-    pass
-
-
 class ModelInUseError(Exception):
     def __init__(
         self,
@@ -53,9 +49,6 @@ class ModelProtectedError(Exception):
 class IncompatibleBaseModelError(Exception):
     pass
 
-
-# Runs created before the accelerator knob existed belong to the 4090 agent.
-ACCELERATOR_SQL = "COALESCE(config->>'accelerator', '4090')"
 
 # Official base weights every experiment trains from; never deletable through the API.
 PROTECTED_MODEL_VERSIONS = ("minicpm-v-4.7-1b", "qwen3-vl-8b-instruct",
@@ -123,8 +116,8 @@ class TrainingConfig(BaseModel):
     gradient_checkpointing: bool = True
     # SFT reshuffles rows every epoch by default; policy algorithms keep rollout order (forced off below).
     shuffle: bool = True
-    # 4090: the co-located training agent (one run at a time); h800: on-demand Kubernetes pods, concurrent.
-    accelerator: Literal["4090", "h800"] = "4090"
+    # Every run trains on H800 (on-demand Kubernetes pods, concurrent); older runs may record "4090".
+    accelerator: Literal["h800"] = "h800"
     learning_rate: float = Field(default=1e-6, gt=0, le=1e-3)
     epochs: int = Field(default=1, ge=1, le=10)
     gradient_accumulation: int = Field(default=1, ge=1, le=64)
@@ -349,13 +342,6 @@ class RegistryStore:
                 (request.dataset_version,),
             ).fetchone() is None:
                 raise VersionNotFoundError("dataset version not found")
-            # H800 runs each get their own pod, so only the single 4090 agent is exclusive.
-            active = request.config.accelerator == "4090" and self.connection.execute(
-                f"SELECT 1 FROM training_runs WHERE runtime_backend IN ('firecracker', 'docker')"
-                f" AND status IN ('QUEUED', 'RUNNING') AND {ACCELERATOR_SQL} = '4090' LIMIT 1"
-            ).fetchone()
-            if active:
-                raise TrainingAlreadyRunningError
             run_id = self._new_run_id(request)
             inserted = self.connection.execute(
                 """
@@ -397,7 +383,7 @@ class RegistryStore:
                 raise RegistryConflictError("idempotency key conflict")
             return existing, False
 
-    def claim_next_training_run(self, accelerator: str = "4090") -> dict[str, Any] | None:
+    def claim_next_training_run(self) -> dict[str, Any] | None:
         with self.connection.transaction():
             row = self.connection.execute(
                 """
@@ -410,12 +396,11 @@ class RegistryStore:
                            AS dataset_source
                 FROM training_runs
                 WHERE status = 'QUEUED' AND runtime_backend IN ('firecracker', 'docker')
-                  AND """ + ACCELERATOR_SQL + """ = %s
+                  AND config->>'accelerator' = 'h800'
                 ORDER BY created_at, run_id
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
                 """,
-                (accelerator,),
             ).fetchone()
             if row is None:
                 return None
@@ -842,7 +827,7 @@ class RegistryStore:
             ).fetchall()
 
     # --- resident H800 deployments ---------------------------------------------------
-    # A version can stay online on H800 on its own, next to the 4090 service: the console requests it,
+    # A version can stay online on H800 on its own: the console requests it,
     # the launcher keeps one pod serving it and reports the pod's endpoint, and trials of that version
     # reuse that endpoint instead of deploying a pod per evaluation.
 

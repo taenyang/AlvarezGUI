@@ -89,6 +89,33 @@ class ActionHistoryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _validate_protocol({**row, "history": actions[:1]}, "action-v1")
 
+    def test_history_outcomes_render_only_when_the_checkpoint_was_trained_with_them(self) -> None:
+        from alvarezgui.minicpm_training import DatasetValidationError, _validate_protocol
+        from alvarezgui.policy_output import format_history_action, policy_history_outcomes
+
+        # screen_changed is legacy runtime metadata too: never execute it or send it to the model.
+        annotated = {"type": "tap", "x": 1, "y": 2, "screen_changed": True,
+                     "foreground": "com.arduia.expense"}
+        # A checkpoint without the flag sees the plain line its rows were built with. Serving the
+        # annotation anyway made the 12-01 action model copy " -> com.arduia.expense" into its reply.
+        self.assertFalse(policy_history_outcomes({}))
+        self.assertEqual(format_history_action(annotated), '{"type":"tap","x":1,"y":2}')
+        served = policy_instruction("Do it.", history=[annotated])
+        self.assertNotIn("com.arduia.expense", served)
+        self.assertIn('{"type":"tap","x":1,"y":2}\n', served)
+        self.assertIn("com.arduia.expense", policy_instruction("Do it.", history=[annotated], history_outcomes=True))
+        with self.assertRaises(ValueError):
+            policy_history_outcomes({"history_outcomes": "yes"})
+        # The training validator recomputes each prompt with the flags the dataset declares, so a prompt
+        # carrying an annotation the flags do not cover is rejected instead of silently trained on.
+        row = {"output_format": "action-v1", "instruction": "Do it.", "history": [annotated], "history_steps": 1,
+               "conversations": [{"role": "user",
+                                  "content": policy_instruction("Do it.", history=[annotated], history_outcomes=True)},
+                                 {"role": "assistant", "content": json.dumps({"type": "back"})}]}
+        _validate_protocol(row, "action-v1", history_outcomes=True)
+        with self.assertRaises(DatasetValidationError):
+            _validate_protocol(row, "action-v1")
+
 
 class ThoughtActionFormatTest(unittest.TestCase):
     def test_thought_format_round_trips_and_stays_separate_from_action_v1(self) -> None:

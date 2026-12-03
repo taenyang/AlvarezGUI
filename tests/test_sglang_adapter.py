@@ -57,7 +57,7 @@ class SglangAdapterTest(unittest.TestCase):
         self.assertAlmostEqual(topk_entropy([[half, half], [{"logprob": 0.0}]]), 0.6931471805599453 / 2)
         self.assertIsNone(topk_entropy([]))
 
-    @unittest.skipUnless(importlib.util.find_spec("PIL"), "needs Pillow (run on the 4090 model-env)")
+    @unittest.skipUnless(importlib.util.find_spec("PIL"), "needs Pillow (run in the H800 image or /home/alvarez-model-env)")
     def test_infer_converts_request_and_rejects_invalid_output(self):
         from PIL import Image
 
@@ -90,64 +90,6 @@ class SglangAdapterTest(unittest.TestCase):
                 self.assertEqual((error.exception.raw_output, error.exception.output_format), ("up", "action-v1"))
         finally:
             server.shutdown()
-
-    def test_fallback_sends_other_versions_to_the_hf_service(self):
-        """The 4090's sglang service holds only the base model; a fine-tuned version used to answer
-        "model version not found", so every trained model scored 0 in 4090 evaluations."""
-        from alvarezgui.model import InferenceResponse
-        from alvarezgui.sglang_adapter import Fallback
-
-        calls = []
-
-        class FakeHf(BaseHTTPRequestHandler):
-            def log_message(self, *_):
-                return
-
-            def _send(self, status, body):
-                payload = json.dumps(body).encode()
-                self.send_response(status)
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-
-            def do_GET(self):
-                self._send(200, {"loaded_versions": ["ft"], "offline_versions": []})
-
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
-                calls.append((self.path, body.get("model_version")))
-                if body.get("model_version") == "missing":
-                    return self._send(404, {"detail": "model version not found"})
-                if self.path.endswith("/infer"):
-                    return self._send(200, InferenceResponse(
-                        request_id=body["request_id"], action={"type": "back"}, raw_output='{"type":"back"}',
-                        model_version=body["model_version"], latency_ms=1).model_dump(mode="json"))
-                self._send(200, {"unloaded": [body.get("model_version")], "checkpoint": "/m/merged"})
-
-        hf = ThreadingHTTPServer(("127.0.0.1", 0), FakeHf)
-        threading.Thread(target=hf.serve_forever, daemon=True).start()
-        try:
-            with tempfile.TemporaryDirectory() as directory:
-                Path(directory, "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
-                base = SglangService("base", directory, "http://127.0.0.1:1")
-                fallback = Fallback(base, f"http://127.0.0.1:{hf.server_address[1]}")
-                request = InferenceRequest(request_id="r", model_version="ft", instruction="x", image_uri="data:,")
-                self.assertEqual(fallback.infer(request).action, {"type": "back"})
-                with self.assertRaises(ModelVersionNotFoundError):
-                    fallback.infer(request.model_copy(update={"model_version": "missing"}))
-                with patch.object(base, "infer", return_value="sglang") as own:
-                    self.assertEqual(fallback.infer(request.model_copy(update={"model_version": "base"})), "sglang")
-                own.assert_called_once()
-                self.assertEqual(fallback.health()["loaded_versions"], ["base", "ft"])
-                self.assertEqual(fallback.merge("ft", "ft-merged"), "/m/merged")
-                base.checkpoint_root = Path(directory)
-                old = Path(directory, "run_x", "final")
-                old.mkdir(parents=True)
-                self.assertTrue(fallback.delete("ft", str(old)))  # unloaded on HF first, then removed here
-                self.assertFalse(old.exists())
-                self.assertIn(("/internal/v1/model/unload", "ft"), calls)
-        finally:
-            hf.shutdown()
 
     def test_full_resolution_screenshot_fits_one_infer_request(self):
         """AndroidWorld's 1080x2400 home screen is 1.8 MB as base64; a 1 MiB body cap broke every task's
@@ -214,55 +156,6 @@ class SglangAdapterTest(unittest.TestCase):
                 self.assertNotIn("top_k", body)
         finally:
             server.shutdown()
-
-    def test_admin_endpoints_match_the_hf_service_or_the_console_breaks(self):
-        """The console's online/offline, merge and delete call /internal/v1/model/{load,unload,merge,delete}.
-        The adapter reuses the HF handler, so a service object without these methods answers 503."""
-        with tempfile.TemporaryDirectory() as directory:
-            checkpoint = Path(directory, "ckpt")
-            checkpoint.mkdir()
-            (checkpoint / "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
-            (checkpoint / "model.safetensors").write_bytes(b"")
-            service = SglangService("v1", str(checkpoint), "http://127.0.0.1:1")
-            for method in ("load", "unload", "delete", "merge", "unload_all"):
-                self.assertTrue(callable(getattr(service, method, None)), f"SglangService has no {method}")
-
-            service.unload("v1")  # Console "offline": inference must refuse until it is loaded again.
-            with self.assertRaises(ModelVersionNotFoundError):
-                service.infer(InferenceRequest(request_id="r", model_version="v1", instruction="x",
-                                               image_uri="data:image/png;base64,AA=="))
-            # Same split as the HF service: offline versions leave loaded_versions, which is what the
-            # console checks before allowing a delete.
-            self.assertEqual(service.health()["loaded_versions"], [])
-            self.assertEqual(service.health()["offline_versions"], ["v1"])
-            service.load("v1")
-            self.assertEqual(service.health()["loaded_versions"], ["v1"])
-            self.assertEqual(service.health()["offline_versions"], [])
-
-            # merge() is the one console action that produces a new on-disk checkpoint.
-            adapter = Path(directory, "adapter")
-            adapter.mkdir()
-            (adapter / "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
-            (adapter / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": str(checkpoint)}))
-            service2 = SglangService("a1", str(adapter), "http://127.0.0.1:1")
-            service2.checkpoint_root = Path(directory)
-            with patch("alvarezgui.sglang_adapter.merge_adapter",
-                       side_effect=lambda source, output: (output.mkdir(parents=True), (output / "config.json")
-                                                           .write_text("{}"))):
-                merged = service2.merge("a1", "a1-merged")
-            self.assertEqual(merged, str(Path(directory) / "merged" / "a1-merged"))
-
-            # A version the adapter does not serve (an old fine-tune) is deleted by the path the console names,
-            # under the same guard as the HF service; the served model stays online.
-            old = Path(directory, "run_x", "round-4")
-            old.mkdir(parents=True)
-            self.assertTrue(service2.delete("old-r4", str(old)))
-            self.assertFalse(old.exists())
-            self.assertEqual(service2.health()["loaded_versions"], ["a1"])
-            with self.assertRaises(ValueError):
-                service2.delete("elsewhere", tempfile.gettempdir())
-            with self.assertRaises(ModelVersionNotFoundError):
-                service2.delete("old-r4")
 
     def test_servable_and_manifest_image(self):
         with tempfile.TemporaryDirectory() as directory:

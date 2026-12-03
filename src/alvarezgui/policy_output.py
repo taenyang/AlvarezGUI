@@ -47,13 +47,11 @@ THOUGHT_MAX_WORDS = 30
 HISTORY_ANNOTATIONS = ("thought", "screen_changed", "foreground")
 
 
-def format_history_action(action: dict[str, Any]) -> str:
-    """One previous action as the prompt shows it: why it was taken, what it was, and what it did.
+def format_history_action(action: dict[str, Any], history_outcomes: bool = False) -> str:
+    """One previous action as the prompt shows it: why it was taken and what it was.
 
-    ``thought`` goes in front, so the history says why each step was taken and not only where it tapped.
-    ``screen_changed`` false becomes "-> no effect", the state a policy lands in after tapping empty
-    space; ``foreground`` names the app the step left on screen. An action recorded without any of these
-    renders exactly as before, so older checkpoints see the prompt they were trained on.
+    ``history_outcomes`` is opt-in per checkpoint: serving the foreground package to a checkpoint that
+    never saw it made the model copy the annotation into its reply (22/84 AndroidWorld episodes, 12-01).
     """
     if not isinstance(action, dict):
         return json.dumps(validate_action(action), separators=(",", ":"), ensure_ascii=False)
@@ -62,13 +60,11 @@ def format_history_action(action: dict[str, Any]) -> str:
     thought = action.get("thought")
     if isinstance(thought, str) and thought.strip():
         rendered = f"{thought.strip()} {rendered}"
-    outcome = []
-    if action.get("screen_changed") is False:
-        outcome.append("no effect")
-    foreground = action.get("foreground")
-    if isinstance(foreground, str) and foreground.strip():
-        outcome.append(foreground.strip())
-    return f"{rendered} -> {', '.join(outcome)}" if outcome else rendered
+    if history_outcomes:
+        foreground = action.get("foreground")
+        if isinstance(foreground, str) and foreground.strip():
+            return f"{rendered} -> {foreground.strip()}"
+    return rendered
 
 
 def retry_hint(raw_output: str, output_format: str = "action-v1") -> str:
@@ -93,18 +89,32 @@ def retry_hint(raw_output: str, output_format: str = "action-v1") -> str:
 
 
 def policy_instruction(instruction: str, output_format: str = "action-v1",
-                       history: list[dict[str, Any]] | None = None, hint: str | None = None) -> str:
+                       history: list[dict[str, Any]] | None = None, hint: str | None = None,
+                       history_outcomes: bool = False) -> str:
     """The exact user prompt: the task, then (if any) this episode's previous actions, then the schema.
 
     Without history and hint the prompt is unchanged, so checkpoints trained before them keep their prompts.
+    ``history_outcomes`` must match the checkpoint's training data (see ``policy_history_outcomes``).
     """
     if output_format not in OUTPUT_FORMATS:
         raise ValueError(f"unsupported output format: {output_format!r}")
     past = ""
     if history:
         past = "Previous actions in this task, oldest first:\n" + "".join(
-            f"{format_history_action(action)}\n" for action in history)
+            f"{format_history_action(action, history_outcomes)}\n" for action in history)
     return f"{instruction}\n{past}{POLICY_SUFFIXES[output_format]}{hint or ''}"
+
+
+def policy_history_outcomes(policy: dict[str, Any]) -> bool:
+    """Whether a checkpoint's prompts carry "-> <package>" after each past action.
+
+    Absent means False: no dataset built so far carries them, and the checkpoints trained on those
+    datasets saw history lines without them.
+    """
+    value = policy.get("history_outcomes", False)
+    if not isinstance(value, bool):
+        raise ValueError("invalid checkpoint history_outcomes")
+    return value
 
 
 def history_steps(policy: dict[str, Any]) -> int:

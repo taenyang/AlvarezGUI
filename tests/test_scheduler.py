@@ -610,24 +610,21 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(self.status(created["task_id"])["status"], "ALLOCATING")
 
     def test_recent_actions_carry_what_each_step_did(self) -> None:
-        # The history says why a step was taken, what it was, and what it did; "no effect" is the state
-        # a policy lands in after tapping empty space, which is what it has to learn to recover from.
         created = self.create()
-        screens = ["a", "a", "b"]  # step 0 changed nothing; step 1 moved to a new screen
         apps = ["com.x", "com.x", "com.y"]
         with connect(self.settings) as connection:
-            for step, (screen, app) in enumerate(zip(screens, apps)):
+            for step, app in enumerate(apps):
                 connection.execute(
                     "INSERT INTO steps (episode_id, step_id, observation, action, reward, done) "
                     "VALUES (%s, %s, %s, %s, '{}', false)",
                     (created["episode_id"], step,
-                     json.dumps({"screen_hash": screen, "foreground_package": app}),
+                     json.dumps({"foreground_package": app}),
                      json.dumps({"type": "tap", "x": step, "y": 0, "thought": f"t{step}"})))
             history = TaskStore(connection).recent_actions(created["episode_id"], 8)
-        self.assertEqual([a.get("screen_changed") for a in history], [False, True, None])
         self.assertEqual([a.get("foreground") for a in history], ["com.x", "com.y", None])
-        rendered = format_history_action(history[0])
-        self.assertEqual(rendered, 't0 {"type":"tap","x":0,"y":0} -> no effect, com.x')
+        self.assertEqual(format_history_action(history[0], history_outcomes=True),
+                         't0 {"type":"tap","x":0,"y":0} -> com.x')
+        self.assertEqual(format_history_action(history[0]), 't0 {"type":"tap","x":0,"y":0}')
         # The newest step has no successor yet, so it carries no outcome and renders as it always did.
         self.assertEqual(format_history_action(history[-1]), 't2 {"type":"tap","x":2,"y":0}')
 

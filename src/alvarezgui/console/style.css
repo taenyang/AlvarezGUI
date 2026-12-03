@@ -12,6 +12,7 @@
   --axis: #40566b;
   --border: #26394c;
   --border-strong: #38556d;
+  --code-bg: rgba(110, 118, 129, 0.4);
   --series-1: #63c7e8;
   --wash: rgba(99, 199, 232, 0.1);
   --good: #62d8a4;
@@ -38,6 +39,7 @@
   --axis: #aebdca;
   --border: #dce5ee;
   --border-strong: #a9bfce;
+  --code-bg: rgba(175, 184, 193, 0.2);
   --series-1: #087e9f;
   --wash: rgba(8, 126, 159, 0.08);
   --good: #16875b;
@@ -236,6 +238,16 @@ details summary { color: var(--text-secondary); cursor: pointer; }
 .tooltip strong { font-variant-numeric: tabular-nums; }
 .tick { fill: var(--text-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 
+/* device lab */
+.device-grid { display: grid; gap: 14px; grid-template-columns: minmax(300px, 420px) minmax(0, 1fr); align-items: start; }
+.device-frame { position: relative; margin-top: 10px; }
+.device-frame img { display: block; width: 100%; aspect-ratio: auto; background: var(--page-raised); border: 1px solid var(--border); border-radius: 10px; touch-action: none; cursor: crosshair; user-select: none; -webkit-user-select: none; }
+.device-overlay { position: absolute; inset: 0; pointer-events: none; }
+.device-overlay svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.devsteps { margin: 0; padding-left: 26px; display: grid; gap: 10px; }
+.devsteps li { margin: 0; }
+.devsteps pre { margin: 6px 0 0; padding: 8px; background: var(--page); border-radius: 6px; }
+
 /* guide: rendered README */
 .readme { padding: 26px 30px; line-height: 1.7; overflow-wrap: anywhere; }
 .readme h1 { margin: 0 0 12px; font-size: 26px; }
@@ -244,7 +256,7 @@ details summary { color: var(--text-secondary); cursor: pointer; }
 .readme p, .readme li { color: var(--text-secondary); }
 .readme strong { color: var(--text-primary); }
 .readme a { color: var(--series-1); }
-.readme code { padding: 1px 5px; font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--surface-2); border-radius: 4px; }
+.readme code { padding: 1px 5px; font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--code-bg); border-radius: 6px; }
 .readme pre { overflow-x: auto; padding: 12px 14px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 7px; }
 .readme pre code { padding: 0; background: none; }
 .readme table { margin: 12px 0; border-collapse: collapse; }

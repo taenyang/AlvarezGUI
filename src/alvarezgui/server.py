@@ -23,7 +23,6 @@ from alvarezgui.console_store import ConsoleStore, NodeHeartbeat
 from alvarezgui.consumer import Consumer
 from alvarezgui.db import connect
 from alvarezgui.model import ModelService
-from alvarezgui.model_http import HttpModelService
 from alvarezgui.node_agent.factory import runtime_from_settings
 from alvarezgui.node_agent.runtime import Runtime
 from alvarezgui.queue import client
@@ -155,15 +154,10 @@ def main() -> None:
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     if settings.console_password is None:
         raise SystemExit("CONSOLE_PASSWORD must be set before exposing the console")
-    model_service = (
-        HttpModelService(settings.model_service_url, settings.model_request_timeout_seconds)
-        if settings.model_backend == "http"
-        else None
-    )
     redis_client = client(settings)
     consumer = None
     if settings.server_mode != "control_plane":
-        consumer = consumer_for_settings(settings, redis_client, model_service)
+        consumer = consumer_for_settings(settings, redis_client, None)
         if settings.runtime_backend == "firecracker":
             consumer.runtime.prefetch_template()
         forever("heartbeat", lambda: heartbeat(settings, consumer), HEARTBEAT_SECONDS)
@@ -180,7 +174,7 @@ def main() -> None:
     fixture = serve_fixture(settings.fixture_port) if consumer else None
     try:
         uvicorn.run(
-            create_app(settings, consumer.runtime if consumer else None, model_service, redis_client),
+            create_app(settings, consumer.runtime if consumer else None, redis_client=redis_client),
             host=settings.console_host,
             port=settings.console_port,
             log_level="info",

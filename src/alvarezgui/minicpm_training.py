@@ -39,7 +39,7 @@ class DatasetValidationError(ValueError):
     pass
 
 
-def _validate_protocol(row: dict[str, Any], output_format: str) -> None:
+def _validate_protocol(row: dict[str, Any], output_format: str, history_outcomes: bool = False) -> None:
     row_format = row.get("output_format", "action-v1")
     if not isinstance(row_format, str) or row_format not in POLICY_MAX_TOKENS or row_format != output_format:
         raise DatasetValidationError(f"row output_format {row_format!r} does not match {output_format!r}")
@@ -54,7 +54,7 @@ def _validate_protocol(row: dict[str, Any], output_format: str) -> None:
     if "instruction" in row:
         history = row.get("history", [])
         try:
-            expected = (policy_instruction(instruction, output_format, history)
+            expected = (policy_instruction(instruction, output_format, history, history_outcomes=history_outcomes)
                         if isinstance(instruction, str) and isinstance(history, list) else None)
         except ValueError:
             expected = None
@@ -102,7 +102,9 @@ def _validate_row(row: dict[str, Any], line_number: int) -> dict[str, Any]:
     if not isinstance(row["done"], bool):
         raise DatasetValidationError(f"line {line_number}: done must be boolean")
     try:
-        _validate_protocol(row, row.get("output_format", "action-v1"))
+        # A row declares its own outcome annotations; dataset-wide agreement is checked before training.
+        _validate_protocol(row, row.get("output_format", "action-v1"),
+                           bool(row.get("history_outcomes", False)))
     except DatasetValidationError as exc:
         raise DatasetValidationError(f"line {line_number}: {exc}") from exc
     reward = row["reward"]
@@ -1076,8 +1078,18 @@ def train(
                                              or not math.isfinite(sampling_temperature) or sampling_temperature < 0):
         raise ValueError("sampling_temperature must be finite and non-negative")
     logit_scale = float(sampling_temperature) if sampling_temperature else 1.0
+    # Whether history lines carry "-> app". Serving renders the same lines the checkpoint trained on.
+    declared = {bool(row.get("history_outcomes", False)) for row in rows}
+    if len(declared) > 1:
+        raise DatasetValidationError("rows disagree on history outcomes")
+    history_outcomes = declared.pop() if declared else False
     for row in rows:
-        _validate_protocol(row, output_format)
+        for action in row.get("history") or []:
+            if isinstance(action, dict) and "foreground" in action and not history_outcomes:
+                raise DatasetValidationError(f"row {row.get('id')!r} history carries foreground but "
+                                             "the dataset does not declare history_outcomes")
+    for row in rows:
+        _validate_protocol(row, output_format, history_outcomes)
         if row.get("invalid_output") is True and algorithm not in POLICY_ALGORITHMS:
             raise DatasetValidationError("invalid_output rows are only trainable by policy algorithms")
         # A step the teacher marked wrong is kept in a trajectory so the NEXT row can show the recovery;
@@ -1118,6 +1130,7 @@ def train(
         "visual_views": "full+board-crop" if multiview else "full",
         "seed": seed,
         **({"history_steps": window} if window else {}),
+        "history_outcomes": history_outcomes,
     }
     resume_path = None
     completed_epochs = 0

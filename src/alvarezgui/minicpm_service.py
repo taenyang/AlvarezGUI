@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import argparse
 import base64
 import gc
 import hmac
 import json
 import math
 import os
-import re
 import shutil
 import threading
 import time
@@ -17,15 +15,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import unquote, urlparse
 from urllib.request import Request, urlopen
 
 from alvarezgui.action import COORDINATE_SPACE
 from alvarezgui.model_families import model_family
 from alvarezgui.sokoban import ACTIONS
 from alvarezgui.policy_output import (MAX_TOKENS, OUTPUT_FORMATS, history_steps, parse_policy_output,
-                                      policy_instruction, recent)
+                                      policy_history_outcomes, policy_instruction, recent)
 from alvarezgui.model import (
     InferenceRequest,
     InferenceResponse,
@@ -205,29 +202,6 @@ def merge_adapter(checkpoint: Path, output: Path) -> None:
     pending.rename(output)
 
 
-def control_plane_resolver(base_url: str, password: str, timeout: float = 5.0) -> Resolver:
-    """Resolve model versions through the control plane registry (file:// checkpoints on this host)."""
-
-    def resolve(version: str) -> str:
-        request = Request(
-            f"{base_url.rstrip('/')}/internal/v1/model-versions/{quote(version, safe='')}",
-            headers={"Authorization": f"Bearer {password}"},
-        )
-        try:
-            with urlopen(request, timeout=timeout) as response:
-                row = json.loads(response.read())
-        except HTTPError as exc:
-            if exc.code == 404:
-                raise ModelVersionNotFoundError(version) from exc
-            raise
-        uri = row.get("checkpoint_uri") or ""
-        if not uri.startswith("file://"):
-            raise ModelVersionNotFoundError(f"{version} has no local checkpoint")
-        return unquote(urlparse(uri).path)
-
-    return resolve
-
-
 class MiniCPMService:
     """Serves several checkpoints, loading on demand and evicting the least recently used."""
 
@@ -236,7 +210,6 @@ class MiniCPMService:
         resolver: Resolver,
         max_loaded: int = 2,
         loader: Loader = load_pretrained,
-        checkpoint_root: Path | None = None,
         output_format: str | None = None,
     ) -> None:
         if max_loaded < 1:
@@ -249,14 +222,12 @@ class MiniCPMService:
         self.resolver = resolver
         self.max_loaded = max_loaded
         self.loader = loader
-        self.checkpoint_root = checkpoint_root
         self.models: OrderedDict[str, tuple[Any, Any]] = OrderedDict()
         self.policy_configs: dict[str, dict[str, Any]] = {}
         self.perception_heads: dict[str, Any] = {}
         self.disabled_versions: set[str] = set()
         self.torch: Any = None
         self.generation_lock = threading.Lock()
-        self.merge_lock = threading.Lock()
         self.waiting = 0
         self.requests = 0
         self.rejected = 0
@@ -323,6 +294,7 @@ class MiniCPMService:
             "inference_mode": inference_mode,
             "visual_views": visual_views,
             "history_steps": history_steps(policy),
+            "history_outcomes": policy_history_outcomes(policy),
         }
         return model, processor
 
@@ -355,41 +327,6 @@ class MiniCPMService:
                 return False
             self._clear(version)
             return True
-
-    def delete(self, version: str, checkpoint_path: str | None = None) -> bool:
-        # checkpoint_path is for services without a resolver (sglang adapter); this one asks the registry.
-        with self.generation_lock:
-            if self.checkpoint_root is None:
-                raise ValueError("checkpoint cleanup root is not configured")
-            self.disabled_versions.add(version)
-            if version in self.models:
-                self._clear(version)
-            path = _managed_checkpoint_path(self.resolver(version), self.checkpoint_root)
-            if not path.exists():
-                return False
-            if path.is_dir():
-                shutil.rmtree(path)
-            else:
-                path.unlink()
-            return True
-
-    def merge(self, version: str, target: str) -> str:
-        """Merge ``version``'s adapter into ``<checkpoint_root>/merged/<target>``; serving is not blocked."""
-        if self.checkpoint_root is None:
-            raise ValueError("checkpoint root is not configured")
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", target):
-            raise ValueError("invalid target_version")
-        source = Path(self.resolver(version))
-        if not (source / "adapter_config.json").is_file():
-            raise ValueError(f"{version} is not a LoRA adapter checkpoint")
-        output = self.checkpoint_root / "merged" / target
-        # One merge at a time, so a leftover .tmp can only come from an interrupted earlier merge.
-        with self.merge_lock:
-            if output.exists():
-                raise ValueError(f"{output} already exists")
-            output.parent.mkdir(parents=True, exist_ok=True)
-            merge_adapter(source, output)
-        return str(output)
 
     def unload_all(self) -> list[str]:
         with self.generation_lock:
@@ -433,7 +370,8 @@ class MiniCPMService:
                 content = [{"type": "image", "image": value} for value in images]
                 history = recent(request.history, policy["history_steps"])
                 content.append({"type": "text",
-                                "text": policy_instruction(request.instruction, output_format, history, request.hint)})
+                                "text": policy_instruction(request.instruction, output_format, history, request.hint,
+                                                          history_outcomes=policy["history_outcomes"])})
                 messages = [{"role": "user", "content": content}]
                 if request.max_tokens is None:
                     request = request.model_copy(update={"max_tokens": policy["max_tokens"]})
@@ -530,39 +468,11 @@ class MiniCPMService:
         return text, entropy if entropy is not None and math.isfinite(entropy) else None
 
 
-def _managed_checkpoint_path(path: str, root: Path) -> Path:
-    target = Path(path).expanduser()
-    cleanup_root = root.expanduser().resolve(strict=False)
-    resolved = target.resolve(strict=False)
-    if resolved == cleanup_root or cleanup_root not in resolved.parents:
-        raise ValueError("checkpoint is outside the cleanup root")
-    current = target
-    while current != current.parent and current != cleanup_root:
-        if current.is_symlink():
-            raise ValueError("checkpoint path contains a symlink")
-        current = current.parent
-    if target.is_symlink():
-        raise ValueError("checkpoint path is a symlink")
-    return target
-
-
 def _static_resolver(paths: dict[str, str]) -> Resolver:
     def resolve(version: str) -> str:
         if version not in paths:
             raise ModelVersionNotFoundError(version)
         return paths[version]
-
-    return resolve
-
-
-def _chain(*resolvers: Resolver) -> Resolver:
-    def resolve(version: str) -> str:
-        for resolver in resolvers[:-1]:
-            try:
-                return resolver(version)
-            except ModelVersionNotFoundError:
-                continue
-        return resolvers[-1](version)
 
     return resolve
 
@@ -599,47 +509,6 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         if not self._authorized():
-            return
-        if self.path in {
-            "/internal/v1/model/load",
-            "/internal/v1/model/unload",
-            "/internal/v1/model/delete",
-            "/internal/v1/model/merge",
-        }:
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if length <= 0 or length > 1_048_576:
-                    raise ValueError("invalid request body")
-                body = json.loads(self.rfile.read(length))
-                version = body.get("model_version") if isinstance(body, dict) else None
-                if self.path.endswith("/merge"):
-                    target = body.get("target_version") if isinstance(body, dict) else None
-                    if not isinstance(version, str) or not version or not isinstance(target, str):
-                        raise ValueError("model_version and target_version are required")
-                    self._reply(200, {"checkpoint": self.server.service.merge(version, target)})
-                elif self.path.endswith("/load"):
-                    if not isinstance(version, str) or not version:
-                        raise ValueError("model_version is required")
-                    self.server.service.load(version)
-                    self._reply(200, {"loaded": version, **self.server.service.health()})
-                elif self.path.endswith("/delete"):
-                    if not isinstance(version, str) or not version:
-                        raise ValueError("model_version is required")
-                    deleted = self.server.service.delete(version, body.get("checkpoint_path"))
-                    self._reply(200, {
-                        "deleted": version,
-                        "checkpoint_deleted": deleted,
-                        **self.server.service.health(),
-                    })
-                else:
-                    unloaded = self.server.service.unload(version) if version else self.server.service.unload_all()
-                    self._reply(200, {"unloaded": [version] if unloaded else [], **self.server.service.health()})
-            except ModelVersionNotFoundError:
-                self._reply(404, {"detail": "model version not found"})
-            except (OSError, ValueError, json.JSONDecodeError) as exc:
-                self._reply(400, {"detail": str(exc)})
-            except Exception as exc:
-                self._reply(503, {"detail": f"model unavailable: {exc}"})
             return
         if self.path != "/internal/v1/model/infer":
             self._reply(404, {"detail": "not found"})
@@ -686,42 +555,3 @@ def serve(service: MiniCPMService, host: str, port: int, *, token: str | None = 
         server.serve_forever()
     finally:
         server.server_close()
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--model", action="append", default=[], metavar="VERSION=PATH",
-                        help="statically known checkpoint; may repeat")
-    parser.add_argument("--control-plane-url", help="resolve other versions via the registry; "
-                        "password comes from CONSOLE_PASSWORD")
-    parser.add_argument("--max-loaded", type=int, default=2)
-    parser.add_argument("--checkpoint-root", type=Path)
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=18081, help="0 picks a free port; see --ready-file")
-    parser.add_argument("--ready-file", type=Path, help="write {\"port\": N} once listening")
-    args = parser.parse_args()
-    token = os.environ.get("MODEL_SERVICE_TOKEN") or None
-    if args.host not in {"127.0.0.1", "localhost", "::1"} and not token:
-        raise SystemExit("MODEL_SERVICE_TOKEN is required when listening beyond loopback")
-    static = dict(entry.split("=", 1) for entry in args.model)
-    resolvers = [_static_resolver(static)]
-    if args.control_plane_url:
-        password = os.environ.get("CONSOLE_PASSWORD")
-        if not password:
-            raise SystemExit("CONSOLE_PASSWORD is required with --control-plane-url")
-        resolvers.append(control_plane_resolver(args.control_plane_url, password))
-    serve(
-        MiniCPMService(
-            _chain(*resolvers),
-            max_loaded=args.max_loaded,
-            checkpoint_root=args.checkpoint_root,
-        ),
-        args.host,
-        args.port,
-        token=token,
-        ready_file=args.ready_file,
-    )
-
-
-if __name__ == "__main__":
-    main()

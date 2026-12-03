@@ -1,6 +1,5 @@
 import asyncio
 import hashlib
-import io
 import json
 import tempfile
 import unittest
@@ -9,7 +8,6 @@ import zlib
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
-from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 import redis
@@ -29,6 +27,7 @@ from alvarezgui.scheduler import Scheduler
 from alvarezgui.task_store import TaskStore
 from alvarezgui.training_agent import (
     TrainingAgent, checkpoint_retained, episode_advantages, round_tasks, rollout_metrics, step_advantages,
+    train_options,
 )
 
 PASSWORD = "test-console-password"
@@ -116,19 +115,27 @@ class ConsoleApiTest(unittest.TestCase):
         self.redis.delete(self.stream)
 
     def drain(self) -> None:
-        """Run scheduler + consumer until no task is left queued (fake runtime terminates immediately)."""
+        """Run scheduler + consumer until no task is left queued (fake runtime terminates immediately).
+
+        Every trial waits for an H800 endpoint, so this publishes one for each evaluation and run and
+        answers it with the fake model."""
         scheduler = Scheduler(self.settings, self.redis, stream=self.stream, group=self.group, max_active=1)
         consumer = Consumer(
             self.settings, StubRuntime(), self.redis, consumer_name="test", stream=self.stream,
             group=self.group, claim_idle_ms=0, model_service=FakeModelService(),
         )
-        for _ in range(50):
-            dispatched = scheduler.run_once()
-            consumer.run_once()
-            if dispatched is None:
+        with patch("alvarezgui.consumer.HttpModelService", lambda *args: FakeModelService()):
+            for _ in range(50):
                 with connect(self.settings) as connection:
-                    if connection.execute("SELECT 1 FROM tasks WHERE status = 'QUEUED'").fetchone() is None:
-                        return
+                    for table in ("evaluations", "training_runs"):
+                        connection.execute(f"UPDATE {table} SET model_endpoint = 'http://fake:1', "
+                                           "model_token = 't' WHERE model_endpoint IS NULL")
+                dispatched = scheduler.run_once()
+                consumer.run_once()
+                if dispatched is None:
+                    with connect(self.settings) as connection:
+                        if connection.execute("SELECT 1 FROM tasks WHERE status = 'QUEUED'").fetchone() is None:
+                            return
         self.fail("tasks did not drain")
 
     def test_login_flow_protects_console_and_api(self) -> None:
@@ -188,7 +195,7 @@ class ConsoleApiTest(unittest.TestCase):
         self.assertEqual(call(self.app, "GET", "/console/readme")[0], 303)
         status, _, readme = call(self.app, "GET", "/console/readme", headers={"Cookie": session})
         self.assertEqual((status, readme.startswith("# AlvarezGUI".encode())), (200, True))
-        self.assertEqual(call(self.app, "GET", "/console/docs/images/sokoban-v006-step0.png", headers={"Cookie": session})[0], 200)
+        self.assertEqual(call(self.app, "GET", "/console/docs/images/aw-delete-event-step0.png", headers={"Cookie": session})[0], 200)
         self.assertEqual(call(self.app, "GET", "/console/docs/images/..%2F..%2FREADME.md", headers={"Cookie": session})[0], 404)
         self.assertEqual(call(self.app, "GET", "/api/v1/overview", headers={"Cookie": session})[0], 200)
         self.assertEqual(call(self.app, "GET", "/api/v1/overview", headers=bearer())[0], 200)
@@ -264,7 +271,7 @@ class ConsoleApiTest(unittest.TestCase):
         claimed = json.loads(call(self.app, "POST", "/internal/v1/training/claim", headers=bearer())[2])["run"]
         self.assertEqual(claimed["runtime_backend"], "firecracker")
 
-    def test_h800_runs_run_concurrently_and_claim_separately_from_4090(self) -> None:
+    def test_h800_runs_run_concurrently(self) -> None:
         with connect(self.settings) as connection:
             RegistryStore(connection).register_dataset(DatasetRequest(
                 dataset_version="data-v1", source="file:///data.jsonl", schema_version="minicpm-sft-v1", sample_count=1))
@@ -279,17 +286,16 @@ class ConsoleApiTest(unittest.TestCase):
         for run_id in ids:
             self.assertRegex(run_id, r"^run_sft_data-v1_\d{8}-\d{6}$")
         self.assertNotEqual(*ids)
-        legacy = {**body, "config": {}}
-        self.assertEqual(call(self.app, "POST", "/api/v1/training/runs", legacy, bearer(**{"Idempotency-Key": "4090-a"}))[0], 201)
-        self.assertEqual(call(self.app, "POST", "/api/v1/training/runs", legacy, bearer(**{"Idempotency-Key": "4090-b"}))[0], 409)
-        claim = lambda query="": json.loads(call(self.app, "POST", f"/internal/v1/training/claim{query}", headers=bearer())[2])["run"]
-        self.assertEqual(claim()["config"]["accelerator"], "4090")
+        retired = {**body, "config": {"accelerator": "4090"}}
+        self.assertEqual(call(self.app, "POST", "/api/v1/training/runs", retired, bearer(**{"Idempotency-Key": "4090"}))[0], 422)
+        default = {**body, "config": {}}
+        self.assertEqual(call(self.app, "POST", "/api/v1/training/runs", default, bearer(**{"Idempotency-Key": "h800-c"}))[0], 201)
+        claim = lambda: json.loads(call(self.app, "POST", "/internal/v1/training/claim", headers=bearer())[2])["run"]
+        self.assertEqual([claim()["config"]["accelerator"] for _ in range(3)], ["h800"] * 3)
         self.assertIsNone(claim())
-        self.assertEqual([claim("?accelerator=h800")["config"]["accelerator"] for _ in range(2)], ["h800", "h800"])
-        self.assertIsNone(claim("?accelerator=h800"))
         grpo = {**body, "algorithm": "grpo"}
         self.assertEqual(call(self.app, "POST", "/api/v1/training/runs", grpo, bearer(**{"Idempotency-Key": "grpo"}))[0], 201)
-        self.assertEqual(claim("?accelerator=h800")["algorithm"], "grpo")
+        self.assertEqual(claim()["algorithm"], "grpo")
 
     def test_dataset_rows_images_and_task_set_boards_are_browsable(self) -> None:
         png = b"\x89PNG\r\n\x1a\n" + b"".join(
@@ -339,34 +345,25 @@ class ConsoleApiTest(unittest.TestCase):
                     "config": {"finetuning_method": "lora"}}
         self.assertEqual(create(lora_sft, "lora-sft")[0], 201)
 
-    def test_merge_registers_full_weight_child_through_model_service(self) -> None:
+    def test_merge_queues_an_h800_job_for_the_launcher(self) -> None:
         with connect(self.settings) as connection:
             RegistryStore(connection).register_model(ModelVersionRequest(
                 version="lora-v1", base_model="base-v1", status="READY",
                 metrics={"finetuning_method": "lora", "visual_views": "full+board-crop", "loss": 0.1}))
-        merge = lambda app, version, target=None: call(app, "POST", f"/api/v1/model-versions/{version}/merge",
-                                                       {"target_version": target}, bearer())
-        self.assertEqual(merge(self.app, "lora-v1")[0], 409)  # fake_policy backend has no model service
-        app = create_app(self.settings.model_copy(update={"model_backend": "http", "model_service_url": "http://model"}))
-        for version, target, code in (("base-v1", None, "NOT_ADAPTER"), ("lora-v1", "grpo-v1", "MODEL_EXISTS")):
-            status, _, payload = merge(app, version, target)
-            self.assertEqual((status, json.loads(payload)["detail"]["code"]), (409, code))
-        self.assertEqual(merge(app, "lora-v1", "../escape")[0], 422)
-        response = MagicMock()
-        response.__enter__.return_value = response
-        response.read.return_value = b'{"checkpoint":"/home/alvarez-checkpoints/merged/lora-v1-merged"}'
-        with patch("alvarezgui.app.urlopen", return_value=response) as request:
-            status, _, payload = merge(app, "lora-v1")
-        self.assertEqual(status, 201)
-        self.assertEqual(request.call_args.args[0].full_url, "http://model/internal/v1/model/merge")
-        self.assertEqual(json.loads(request.call_args.args[0].data),
-                         {"model_version": "lora-v1", "target_version": "lora-v1-merged"})
-        merged = json.loads(payload)
-        self.assertEqual((merged["version"], merged["base_model"], merged["checkpoint_uri"], merged["metrics"]), (
-            "lora-v1-merged", "lora-v1", "file:///home/alvarez-checkpoints/merged/lora-v1-merged",
-            {"visual_views": "full+board-crop", "merged_from": "lora-v1"}))
-        catalog = json.loads(call(app, "GET", "/api/v1/catalog", headers=bearer())[2])
-        self.assertFalse(next(m for m in catalog["model_versions"] if m["version"] == "lora-v1-merged")["adapter"])
+        merge = lambda version, target=None: call(self.app, "POST", f"/api/v1/model-versions/{version}/merge",
+                                                  {"target_version": target}, bearer())
+        with tempfile.TemporaryDirectory() as directory, patch("alvarezgui.app.CFS_ROOT", Path(directory)):
+            for version, target, code in (("base-v1", None, "NOT_ADAPTER"), ("lora-v1", "grpo-v1", "MODEL_EXISTS")):
+                status, _, payload = merge(version, target)
+                self.assertEqual((status, json.loads(payload)["detail"]["code"]), (409, code))
+            self.assertEqual(merge("lora-v1", "../escape")[0], 422)
+            status, _, payload = merge("lora-v1")
+            self.assertEqual((status, json.loads(payload)["version"]), (202, "lora-v1-merged"))
+            request = json.loads(Path(directory, "alvarez-merges/lora-v1-merged/request.json").read_text())
+            self.assertEqual(request, {"version": "lora-v1", "target": "lora-v1-merged",
+                                       "metrics": {"visual_views": "full+board-crop", "merged_from": "lora-v1"}})
+            status, _, payload = merge("lora-v1")
+            self.assertEqual((status, json.loads(payload)["detail"]["code"]), (409, "MERGE_PENDING"))
 
     def test_catalog_exposes_configured_docker_runtime_for_training(self) -> None:
         settings = self.settings.model_copy(update={"runtime_backend": "docker", "docker_image": "android:test"})
@@ -515,10 +512,9 @@ class ConsoleApiTest(unittest.TestCase):
     def test_h800_evaluation_waits_for_published_endpoint_and_uses_it(self) -> None:
         body = {"model_versions": ["base-v1"], "tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}],
                 "trials_per_task": 2, "accelerator": "h800"}
-        plain = {**body, "accelerator": "4090"}
         eval_id = json.loads(call(self.app, "POST", "/api/v1/evaluations", body, bearer(**{"Idempotency-Key": "h1"}))[2])["eval_id"]
-        resident = json.loads(call(self.app, "POST", "/api/v1/evaluations", plain, bearer(**{"Idempotency-Key": "h2"}))[2])["eval_id"]
-        self.assertEqual(call(self.app, "POST", "/api/v1/evaluations", plain, bearer(**{"Idempotency-Key": "h1"}))[0], 409)
+        retired = {**body, "accelerator": "4090"}
+        self.assertEqual(call(self.app, "POST", "/api/v1/evaluations", retired, bearer(**{"Idempotency-Key": "h2"}))[0], 422)
         self.assertEqual(call(self.app, "GET", "/internal/v1/evaluations/h800")[0], 401)
         listed = json.loads(call(self.app, "GET", "/internal/v1/evaluations/h800", headers=bearer())[2])
         # output_format None: each model serves the format it was trained on (a collection run sets it).
@@ -528,15 +524,9 @@ class ConsoleApiTest(unittest.TestCase):
         self.assertEqual((detail["accelerator"], detail["model_ready"]), ("h800", False))
         self.assertNotIn("model_token", detail)
 
-        # Until the launcher publishes an endpoint only the 4090 evaluation is dispatched.
+        # Nothing is dispatched until the launcher publishes an endpoint.
         with connect(self.settings) as connection:
-            store = TaskStore(connection)
-            claimed = []
-            while (row := store.claim_next_queued()) is not None:
-                claimed.append(row["task_id"])
-            waiting = connection.execute("SELECT task_id, eval_id FROM tasks WHERE status = 'QUEUED'").fetchall()
-        self.assertEqual({row["eval_id"] for row in waiting}, {eval_id})
-        self.assertEqual(len(claimed), 2)  # Both trials of the 4090 evaluation.
+            self.assertIsNone(TaskStore(connection).claim_next_queued())
 
         for bad in ({"endpoint": "http://10.0.0.5:4321"}, {"endpoint": "file:///etc", "token": "t" * 32},
                     {"endpoint": "http://h:1/x?y", "token": "t" * 32}):
@@ -544,7 +534,7 @@ class ConsoleApiTest(unittest.TestCase):
                 self.assertEqual(call(self.app, "PUT", f"/internal/v1/evaluations/{eval_id}/model-endpoint",
                                       bad, bearer())[0], 422)
         endpoint = {"endpoint": "http://10.0.0.5:4321", "token": "t" * 32}
-        self.assertEqual(call(self.app, "PUT", f"/internal/v1/evaluations/{resident}/model-endpoint",
+        self.assertEqual(call(self.app, "PUT", "/internal/v1/evaluations/eval_missing/model-endpoint",
                               endpoint, bearer())[0], 404)
         self.assertEqual(call(self.app, "PUT", f"/internal/v1/evaluations/{eval_id}/model-endpoint",
                               endpoint, bearer())[0], 200)
@@ -552,11 +542,10 @@ class ConsoleApiTest(unittest.TestCase):
             store = TaskStore(connection)
             row = store.claim_next_queued()
             context = store.get_execution_context(row["task_id"], row["episode_id"])
-        self.assertEqual((context["accelerator"], context["model_endpoint"], context["model_token"]),
-                         ("h800", "http://10.0.0.5:4321", "t" * 32))
+        self.assertEqual((context["model_endpoint"], context["model_token"]), ("http://10.0.0.5:4321", "t" * 32))
 
-        consumer = Consumer(self.settings, MagicMock(), self.redis, consumer_name="test", stream=self.stream,
-                            group=self.group, claim_idle_ms=0, model_service=FakeModelService())
+        consumer = Consumer(self.settings.model_copy(update={"model_backend": "http"}), MagicMock(), self.redis,
+                            consumer_name="test", stream=self.stream, group=self.group, claim_idle_ms=0)
         with patch("alvarezgui.consumer.HttpModelService") as remote, \
                 patch.object(TaskStore, "mark_waiting_model", return_value=True), \
                 patch.object(TaskStore, "heartbeat_lease", return_value=True), \
@@ -567,7 +556,7 @@ class ConsoleApiTest(unittest.TestCase):
             consumer._next_action({**context, "current_step": 0}, {"image_uri": "memory://s"}, "s", "lease")
             remote.assert_called_once_with("http://10.0.0.5:4321", self.settings.model_request_timeout_seconds,
                                            "t" * 32)
-            with self.assertRaisesRegex(Exception, "H800 model service"):
+            with self.assertRaisesRegex(Exception, "not online on H800"):
                 consumer._next_action({**context, "current_step": 0, "model_endpoint": None},
                                       {"image_uri": "memory://s"}, "s", "lease")
 
@@ -626,7 +615,7 @@ class ConsoleApiTest(unittest.TestCase):
         }
         run_id = json.loads(call(self.app, "POST", "/api/v1/training/runs", run_body,
                                  bearer(**{"Idempotency-Key": "h800-run"}))[2])["run_id"]
-        claimed = json.loads(call(self.app, "POST", "/internal/v1/training/claim?accelerator=h800", headers=bearer())[2])
+        claimed = json.loads(call(self.app, "POST", "/internal/v1/training/claim", headers=bearer())[2])
         self.assertEqual(claimed["run"]["run_id"], run_id)
         rollout = {"round": 0, "policy_version": "base-v1", "group_size": 2, "max_steps": 2, "temperature": 1.0,
                    "groups": [{"group_id": "r0-t0", "task": {"task_type": "shopping", "app_image": "android-shop-v1"}}]}
@@ -643,8 +632,8 @@ class ConsoleApiTest(unittest.TestCase):
             store = TaskStore(connection)
             row = store.claim_next_queued()
             context = store.get_execution_context(row["task_id"], row["episode_id"])
-        self.assertEqual((context["accelerator"], context["model_endpoint"], context["model_token"]),
-                         ("h800", "http://10.0.0.6:4321", "t" * 32))
+        self.assertEqual((context["model_endpoint"], context["model_token"]),
+                         ("http://10.0.0.6:4321", "t" * 32))
         self.assertEqual(call(self.app, "PUT", f"/internal/v1/training/runs/{run_id}/model-endpoint",
                               {"endpoint": None, "token": None}, bearer())[0], 200)
         with connect(self.settings) as connection:
@@ -652,8 +641,7 @@ class ConsoleApiTest(unittest.TestCase):
 
     def test_h800_online_deployment_serves_evaluations_and_rollouts_of_its_version(self) -> None:
         """上线到 H800 keeps a resident service: the version's trials claim and use it without any evaluation pod."""
-        online = lambda version, query="?accelerator=h800": call(
-            self.app, "POST", f"/api/v1/model-versions/{version}/online{query}", headers=bearer())
+        online = lambda version: call(self.app, "POST", f"/api/v1/model-versions/{version}/online", headers=bearer())
         self.assertEqual(online("base-v1")[0], 200)
         self.assertEqual(online("missing")[0], 404)
         listed = json.loads(call(self.app, "GET", "/internal/v1/deployments/h800", headers=bearer())[2])
@@ -683,21 +671,19 @@ class ConsoleApiTest(unittest.TestCase):
             store = TaskStore(connection)
             row = store.claim_next_queued()
             context = store.get_execution_context(row["task_id"], row["episode_id"])
-        self.assertEqual((context["accelerator"], context["model_endpoint"], context["model_token"]),
-                         ("h800", "http://10.0.0.7:4321", "d" * 32))
+        self.assertEqual((context["model_endpoint"], context["model_token"]),
+                         ("http://10.0.0.7:4321", "d" * 32))
 
         # 下线 H800: the version's remaining trials wait again, and the console row says it is not on H800.
-        self.assertEqual(call(self.app, "POST", "/api/v1/model-versions/base-v1/offline?accelerator=h800",
+        self.assertEqual(call(self.app, "POST", "/api/v1/model-versions/base-v1/offline",
                               headers=bearer())[0], 200)
-        self.assertEqual(call(self.app, "POST", "/api/v1/model-versions/base-v1/offline?accelerator=h800",
+        self.assertEqual(call(self.app, "POST", "/api/v1/model-versions/base-v1/offline",
                               headers=bearer())[0], 404)
         self.assertEqual(json.loads(call(self.app, "GET", "/internal/v1/deployments/h800", headers=bearer())[2]), [])
         with connect(self.settings) as connection:
             self.assertIsNone(TaskStore(connection).claim_next_queued())  # The remaining trials wait again.
         detail = json.loads(call(self.app, "GET", f"/api/v1/evaluations/{eval_id}", headers=bearer())[2])
         self.assertEqual((detail["model_ready"], detail["ready_models"]), (False, []))
-        # The 4090 service is a separate switch: 上线 there still needs the model service.
-        self.assertEqual(call(self.app, "POST", "/api/v1/model-versions/base-v1/online", headers=bearer())[0], 409)
 
     def test_training_agent_protocol_rollouts_metrics_cancel(self) -> None:
         run_body = {
@@ -1102,98 +1088,6 @@ class ConsoleApiTest(unittest.TestCase):
             self.app, "POST", "/api/v1/evaluations", evaluation,
             bearer(**{"Idempotency-Key": "retired-evaluation"}),
         )[0], 404)
-    def test_delete_model_fails_closed_for_http_service_and_loaded_versions(self) -> None:
-        settings = self.settings.model_copy(update={"model_backend": "http", "model_service_url": "http://model"})
-        app = create_app(settings)
-        with patch("alvarezgui.app.urlopen", side_effect=OSError("offline")):
-            status, _, payload = call(app, "DELETE", "/api/v1/model-versions/base-v1", headers=bearer())
-        self.assertEqual(status, 503)
-        self.assertEqual(json.loads(payload)["detail"]["code"], "MODEL_SERVICE_UNAVAILABLE")
-
-        response = MagicMock()
-        response.__enter__.return_value = response
-        response.read.return_value = b'{"loaded_versions":["base-v1"]}'
-        with patch("alvarezgui.app.urlopen", return_value=response):
-            status, _, payload = call(app, "DELETE", "/api/v1/model-versions/base-v1", headers=bearer())
-        self.assertEqual(status, 409)
-        self.assertEqual(json.loads(payload)["detail"]["code"], "MODEL_LOADED")
-
-    def test_delete_model_delegates_remote_checkpoint_cleanup(self) -> None:
-        with connect(self.settings) as connection:
-            RegistryStore(connection).register_model(ModelVersionRequest(
-                version="remote-v1", base_model="MiniCPM-V",
-                checkpoint_uri="file:///home/alvarez-checkpoints/remote-v1", status="READY"
-            ))
-        settings = self.settings.model_copy(update={
-            "model_backend": "http", "model_service_url": "http://model",
-        })
-        app = create_app(settings)
-        response = MagicMock()
-        response.__enter__.return_value = response
-        response.read.side_effect = [
-            b'{"loaded_versions":[]}',
-            b'{"deleted":"remote-v1","checkpoint_deleted":true,"loaded_versions":[]}',
-        ]
-        with patch("alvarezgui.app.urlopen", return_value=response) as request:
-            status, _, payload = call(app, "DELETE", "/api/v1/model-versions/remote-v1", headers=bearer())
-        self.assertEqual((status, json.loads(payload)), (200, {
-            "version": "remote-v1", "deleted": True, "checkpoint_deleted": True,
-        }))
-        self.assertEqual(request.call_count, 2)
-        self.assertEqual(request.call_args.args[0].full_url, "http://model/internal/v1/model/delete")
-        self.assertEqual(json.loads(request.call_args.args[0].data)["checkpoint_path"],
-                         "/home/alvarez-checkpoints/remote-v1")
-
-    def test_remote_checkpoint_cleanup_failure_keeps_retired_model(self) -> None:
-        with connect(self.settings) as connection:
-            RegistryStore(connection).register_model(ModelVersionRequest(
-                version="remote-fail-v1", base_model="MiniCPM-V",
-                checkpoint_uri="file:///home/alvarez-checkpoints/remote-fail-v1", status="READY"
-            ))
-        settings = self.settings.model_copy(update={
-            "model_backend": "http", "model_service_url": "http://model",
-        })
-        app = create_app(settings)
-        response = MagicMock()
-        response.__enter__.return_value = response
-        response.read.return_value = b'{"loaded_versions":[]}'
-        with patch("alvarezgui.app.urlopen", side_effect=[response, OSError("remote cleanup failed")]):
-            status, _, payload = call(app, "DELETE", "/api/v1/model-versions/remote-fail-v1", headers=bearer())
-        self.assertEqual(status, 503)
-        self.assertEqual(json.loads(payload)["detail"]["code"], "CHECKPOINT_CLEANUP_FAILED")
-        with connect(self.settings) as connection:
-            self.assertEqual(connection.execute(
-                "SELECT status FROM model_versions WHERE version = 'remote-fail-v1'"
-            ).fetchone()["status"], "RETIRED")
-
-    def test_online_and_offline_model_version_controls_http_service(self) -> None:
-        settings = self.settings.model_copy(update={"model_backend": "http", "model_service_url": "http://model"})
-        app = create_app(settings)
-        response = MagicMock()
-        response.__enter__.return_value = response
-        response.read.return_value = b'{"loaded_versions":["base-v1"]}'
-        with patch("alvarezgui.app.urlopen", return_value=response) as request:
-            status, _, payload = call(
-                app, "POST", "/api/v1/model-versions/base-v1/online", headers=bearer()
-            )
-            self.assertEqual((status, json.loads(payload)), (200, {
-                "version": "base-v1", "online": True, "loaded_versions": ["base-v1"]
-            }))
-            self.assertEqual(request.call_args.args[0].full_url, "http://model/internal/v1/model/load")
-            response.read.return_value = b'{"loaded_versions":[]}'
-            status, _, payload = call(
-                app, "POST", "/api/v1/model-versions/base-v1/offline", headers=bearer()
-            )
-            self.assertEqual((status, json.loads(payload)), (200, {
-                "version": "base-v1", "online": False, "loaded_versions": []
-            }))
-
-        status, _, payload = call(
-            self.app, "POST", "/api/v1/model-versions/base-v1/online", headers=bearer()
-        )
-        self.assertEqual(status, 409)
-        self.assertEqual(json.loads(payload)["detail"]["code"], "MODEL_SERVICE_DISABLED")
-
     def test_delete_model_cleanup_failure_leaves_retryable_retired_row(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1281,6 +1175,7 @@ class ConsoleApiTest(unittest.TestCase):
             ConsoleStore(connection).create_evaluation(
                 EvaluationRequest(model_versions=["base-v1"], tasks=[{"task_type": "shopping", "app_image": "android-shop-v1"}],
                                   trials_per_task=2), "cap")
+            connection.execute("UPDATE evaluations SET model_endpoint = 'http://fake:1', model_token = 't'")
         scheduler = Scheduler(self.settings, self.redis, stream=self.stream, group=self.group, max_active=1)
         self.assertIsNotNone(scheduler.run_once())
         self.assertIsNone(scheduler.run_once())
@@ -1307,18 +1202,6 @@ class ConsoleApiTest(unittest.TestCase):
                                 {**beat, "capacity": {"sandboxes": 2, "max_sandboxes": 3}}, bearer())[2])
         self.assertEqual(reply["capacity"]["sandboxes"], 3)
 
-    def test_model_service_health_cannot_override_the_platforms_backend_field(self) -> None:
-        """The console shows 上线/下线 and 合并完整权重 only when backend == "http"; a model service that
-        reports its own name in /health used to overwrite the platform's value and hide those buttons."""
-        app = create_app(test_settings(console_password=SecretStr(PASSWORD), model_backend="http"))
-        with patch("alvarezgui.app.urlopen") as opened:
-            opened.return_value.__enter__.return_value.read.return_value = json.dumps(
-                {"loaded_versions": ["v1"], "backend": "sglang", "healthy": False}).encode()
-            overview = json.loads(call(app, "GET", "/api/v1/overview", headers=bearer())[2])
-        self.assertEqual(overview["model_service"]["backend"], "http")
-        # The service's own labels are still visible, just not under the platform's key.
-        self.assertEqual(overview["model_service"]["loaded_versions"], ["v1"])
-
     def test_node_heartbeat_and_overview(self) -> None:
         beat = {"role": "gpu", "capacity": {"gpus": 1}, "resources": {"gpus": []}, "heartbeat_interval_seconds": 10}
         self.assertEqual(call(self.app, "POST", "/internal/v1/nodes/gpu-1/heartbeat", beat, bearer())[0], 200)
@@ -1338,85 +1221,24 @@ class ConsolePureTest(unittest.TestCase):
         self.assertEqual(len(seeds), 250)
         self.assertIsNone(_step_seed(None, 3))
 
-    def test_policy_algorithms_use_online_policy_path(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory) / "base"
-            base.mkdir()
-            agent = TrainingAgent(
-                MagicMock(),
-                node_id="gpu-test",
-                checkpoint_root=Path(directory) / "checkpoints",
-                work_root=Path(directory) / "work",
-                model_service_url=None,
-            )
-            for algorithm in ("grpo", "dapo", "dr_grpo", "gigpo"):
-                output = Path(directory) / f"{algorithm}-round"
-                with self.subTest(algorithm=algorithm), patch.object(
-                    agent,
-                    "online_grpo",
-                    return_value=(f"run-{algorithm}-r0", output,
-                                  {"algorithm": algorithm, "implementation": f"{algorithm}-clipped-policy"}),
-                ) as online:
-                    result = agent.execute({
-                        "run_id": f"run-{algorithm}",
-                        "algorithm": algorithm,
-                        "base_model": "base-v1",
-                        "base_model_checkpoint_uri": base.as_uri(),
-                        "config": {"rounds": 1, "tasks": []},
-                    })
-                    online.assert_called_once()
-                    self.assertEqual(online.call_args.args[0]["algorithm"], algorithm)
-                    self.assertEqual(online.call_args.args[1:], (str(base), Path(directory) / "checkpoints" / f"run-{algorithm}"))
-                    self.assertEqual(result["metrics"]["implementation"], f"{algorithm}-clipped-policy")
-
-    def test_sft_automatic_evaluation_preserves_runtime_backend(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            dataset = root / "data.jsonl"
-            dataset.write_text("{}\n")
-            for backend in ("docker", "firecracker", None):
-                with self.subTest(backend=backend):
-                    cp = MagicMock()
-                    cp.call.side_effect = lambda method, path, *args: (
-                        {"model_versions": []} if path == "/api/v1/catalog" else {"eval_id": "eval-test"})
-                    agent = TrainingAgent(cp, node_id="gpu-test", checkpoint_root=root,
-                                          work_root=root, model_service_url=None)
-                    run = {
-                        "run_id": "run-sft", "algorithm": "sft", "base_model": "base-v1",
-                        "base_model_checkpoint_uri": root.as_uri(), "dataset_source": dataset.as_uri(),
-                        "config": {"eval_trials": 2, "max_steps": 10, "eval_tasks": [
-                            {"task_type": "sokoban", "app_image": "android-sokoban-v1:validation-007"},
-                        ]},
-                    }
-                    if backend is not None:
-                        run["runtime_backend"] = backend
-                    with patch("alvarezgui.minicpm_training.load_dataset", return_value=[]), patch.object(
-                        agent, "train", return_value={"update_count": 84, "step_count": 333}
-                    ), patch.object(agent, "register", return_value="sft-final"), patch.object(
-                        agent, "unload_serving"
-                    ), patch.object(agent, "release_training_memory"):
-                        agent.execute(run)
-                    evaluation = next(call for call in cp.call.call_args_list if call.args[1] == "/api/v1/evaluations")
-                    self.assertEqual(evaluation.args[2]["runtime_backend"], backend or "firecracker")
-                    self.assertEqual(evaluation.args[2]["model_versions"], ["base-v1", "sft-final"])
-                    self.assertEqual(evaluation.args[2]["tasks"], run["config"]["eval_tasks"])
-
-    def test_online_training_offsets_callbacks_by_sample_steps(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            agent = TrainingAgent(MagicMock(), node_id="gpu-test", checkpoint_root=root,
-                                  work_root=root, model_service_url=None)
-            run = {"run_id": "run-grpo", "algorithm": "grpo", "base_model": "base-v1",
-                   "config": {"rounds": 3}}
-            with patch.object(agent, "collect", return_value=[]), patch.object(
-                agent, "rows", return_value=[{"id": "row"}]
-            ), patch.object(agent, "unload_serving"), patch.object(agent, "release_training_memory"), patch.object(
-                agent, "register", side_effect=["r0", "r1", "r2"]
-            ), patch.object(agent, "train", return_value={"update_count": 4, "step_count": 10}) as train:
-                version, _, metrics = agent.online_grpo(run, str(root), root)
-            self.assertEqual([call.args[-1] for call in train.call_args_list], [0, 10, 20])
-            self.assertEqual(version, "r2")
-            self.assertEqual((metrics["update_count"], metrics["step_count"]), (4, 10))
+    def test_automatic_evaluation_preserves_runtime_backend(self) -> None:
+        for backend in ("docker", "firecracker", None):
+            with self.subTest(backend=backend):
+                cp = MagicMock()
+                cp.call.side_effect = lambda method, path, *args: (
+                    {"model_versions": []} if path == "/api/v1/catalog" else {"eval_id": "eval-test"})
+                agent = TrainingAgent(cp, work_root=Path("/tmp"))
+                run = {"run_id": "run-sft", "algorithm": "sft", "base_model": "base-v1",
+                       "config": {"eval_trials": 2, "max_steps": 10, "eval_tasks": [
+                           {"task_type": "sokoban", "app_image": "android-sokoban-v1:validation-007"}]}}
+                if backend is not None:
+                    run["runtime_backend"] = backend
+                agent.publish(run, "sft-final")
+                evaluation = next(call for call in cp.call.call_args_list if call.args[1] == "/api/v1/evaluations")
+                self.assertEqual(evaluation.args[2]["runtime_backend"], backend or "firecracker")
+                self.assertEqual(evaluation.args[2]["model_versions"], ["sft-final"])  # base not re-evaluated
+                self.assertEqual(evaluation.args[2]["tasks"], run["config"]["eval_tasks"])
+                self.assertEqual(evaluation.args[2]["accelerator"], "h800")
 
     def test_publish_promotes_prunes_outside_retention_and_evaluates(self) -> None:
         uri = lambda name: f"file:///home/alvarez-checkpoints/run_x/{name}"
@@ -1430,32 +1252,26 @@ class ConsolePureTest(unittest.TestCase):
         versions = [{"version": f"g-r{n}", "run_id": "run_x", "status": "REGISTERED", "checkpoint_uri": uri(f"round-{n}")}
                     for n in range(6)]
         versions.append({"version": "other-r0", "run_id": "run_y", "status": "REGISTERED", "checkpoint_uri": uri("round-0")})
-        deleted, loaded = [], {"g-r2"}
+        deleted = []
 
         def call(method, path, body=None, headers=None):
             if path == "/api/v1/catalog":
                 return {"model_versions": versions}
             if not path.startswith("/api/v1/model-versions/"):
                 return {"eval_id": "e"}
-            version = path.split("/")[4]
             if method == "DELETE":
-                if version in loaded:
-                    raise HTTPError(path, 409, "loaded", {}, io.BytesIO(b'{"detail":{"code":"MODEL_LOADED"}}'))
-                deleted.append(version)
-            elif path.endswith("/offline"):
-                loaded.discard(version)
+                deleted.append(path.split("/")[4])
             return {}
 
         cp = MagicMock()
         cp.call.side_effect = call
-        agent = TrainingAgent(cp, node_id="t", checkpoint_root=Path("/tmp"), work_root=Path("/tmp"), model_service_url=None)
+        agent = TrainingAgent(cp, work_root=Path("/tmp"))
         agent.publish({"run_id": "run_x", "base_model": "b", "config": {
             "checkpoint_every": 2, "eval_trials": 1, "max_steps": 1,
             "eval_tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}]}}, "g-r5")
         self.assertEqual(cp.call.call_args_list[0].args[:2], ("POST", "/api/v1/model-versions/g-r5/promote"))
-        # Every 2nd round stays (r1, r3), the model r5 stays, and the loaded r2 is unloaded first.
+        # Every 2nd round stays (r1, r3) and the model r5 stays.
         self.assertEqual(deleted, ["g-r0", "g-r2", "g-r4"])
-        self.assertIn(("POST", "/api/v1/model-versions/g-r2/offline"), [c.args[:2] for c in cp.call.call_args_list])
         paths = [c.args[1] for c in cp.call.call_args_list]
         self.assertGreater(paths.index("/api/v1/evaluations"), paths.index("/api/v1/model-versions/g-r4"))
 
@@ -1469,7 +1285,7 @@ class ConsolePureTest(unittest.TestCase):
             (root / ".epoch-6.incomplete").mkdir()
             (root / "final").mkdir()
             cp = MagicMock()
-            agent = TrainingAgent(cp, node_id="t", checkpoint_root=root, work_root=root, model_service_url=None)
+            agent = TrainingAgent(cp, work_root=root)
             agent.register_epochs({"run_id": "run_x", "base_model": "b", "config": {"model_name": "m"}}, root)
             bodies = [c.args[2] for c in cp.call.call_args_list if c.args[1] == "/internal/v1/model-versions"]
             self.assertEqual([b["version"] for b in bodies], ["m-e2", "m-e4", "m-e10"])
@@ -1483,7 +1299,7 @@ class ConsolePureTest(unittest.TestCase):
         cp.call.side_effect = lambda method, path, body=None: (
             {"status": "RUNNING", "tasks": done} if method == "GET"
             else {"tasks": next(retries)} if path.endswith("/retry") else {})
-        agent = TrainingAgent(cp, node_id="t", checkpoint_root=Path("/tmp"), work_root=Path("/tmp"), model_service_url=None)
+        agent = TrainingAgent(cp, work_root=Path("/tmp"))
         run = {"run_id": "run_x"}
         self.assertIsNone(agent.finished_rollouts(run, 2))  # Retry queued: keep waiting.
         retry_call = next(c for c in cp.call.call_args_list if c.args[0] == "POST" and c.args[1].endswith("/retry"))
@@ -1507,7 +1323,7 @@ class ConsolePureTest(unittest.TestCase):
         ]
         cp = MagicMock()
         cp.call.return_value = {"status": "RUNNING", "tasks": tasks}
-        agent = TrainingAgent(cp, node_id="t", checkpoint_root=Path("/tmp"), work_root=Path("/tmp"), model_service_url=None)
+        agent = TrainingAgent(cp, work_root=Path("/tmp"))
         rollouts = agent.finished_rollouts({"run_id": "run_x"}, 0)
         self.assertEqual([r["reward_total"] for r in rollouts], [1.0, INVALID_OUTPUT_REWARD])
         rows = agent.rows({"run_id": "run_x", "algorithm": "dr_grpo", "config": {"max_steps": 20}}, 0, rollouts)
@@ -1564,12 +1380,12 @@ class ConsolePureTest(unittest.TestCase):
                 TrainingConfig(**bad)
         cp = MagicMock()
         cp.call.return_value = {"eval_id": "eval-test"}
-        agent = TrainingAgent(cp, node_id="t", checkpoint_root=Path("/tmp"), work_root=Path("/tmp"),
-                              model_service_url=None)
+        agent = TrainingAgent(cp, work_root=Path("/tmp"))
         agent.queue_evaluation({"run_id": "r", "base_model": "b", "config": config.model_dump(mode="json")}, "v")
         evaluation = next(call for call in cp.call.call_args_list if call.args[1] == "/api/v1/evaluations")
         self.assertEqual(evaluation.args[2]["tasks"], config.model_dump(mode="json")["eval_tasks"])
         self.assertEqual(evaluation.args[2]["accelerator"], "h800")
+        self.assertEqual(evaluation.args[2]["model_versions"], ["v"])
         # Without an evaluation set the run is not evaluated on its training pool.
         cp.reset_mock()
         pool_only = TrainingConfig(train_set="sokoban-train", tasks_per_round=4)
@@ -1581,13 +1397,7 @@ class ConsolePureTest(unittest.TestCase):
             output = Path(directory)
             (output / "config.json").write_text("{}", encoding="utf-8")
             control_plane = MagicMock()
-            agent = TrainingAgent(
-                control_plane,
-                node_id="gpu-test",
-                checkpoint_root=output / "checkpoints",
-                work_root=output / "work",
-                model_service_url=None,
-            )
+            agent = TrainingAgent(control_plane, work_root=output / "work")
             version = agent.register(
                 {"run_id": "run_random", "base_model": "base-v1", "config": {"model_name": "sokoban-grpo"}},
                 output,
@@ -1655,20 +1465,17 @@ class ConsolePureTest(unittest.TestCase):
             TrainingRunRequest(**{**request, "config": config.model_copy(update={"finetuning_method": "full"})})
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            agent = TrainingAgent(MagicMock(), node_id="test", checkpoint_root=root,
-                                  work_root=root, model_service_url=None)
-            with patch("alvarezgui.minicpm_training.train", return_value={}) as train:
-                agent.train({"run_id": "r", "algorithm": "sft", "config": config.model_dump()},
-                            str(root), [], root, 0)
-            self.assertEqual(train.call_args.kwargs["finetuning_method"], "lora")
-            self.assertEqual(train.call_args.kwargs["output_format"], "action-v1")
-            self.assertEqual(train.call_args.kwargs["seed"], 42)
-            self.assertTrue(train.call_args.kwargs["train_merger_mlp"])
-            self.assertTrue(train.call_args.kwargs["multiview"])
-            self.assertEqual(train.call_args.kwargs["batch_size"], 4)
-            self.assertTrue(train.call_args.kwargs["cache_preprocessed"])
-            self.assertFalse(train.call_args.kwargs["gradient_checkpointing"])
-            self.assertTrue(train.call_args.kwargs["shuffle"])
+            agent = TrainingAgent(MagicMock(), work_root=root)
+            options = train_options(config.model_dump(), "sft")  # What run_pod hands minicpm_training.train.
+            self.assertEqual(options["finetuning_method"], "lora")
+            self.assertEqual(options["output_format"], "action-v1")
+            self.assertEqual(options["seed"], 42)
+            self.assertTrue(options["train_merger_mlp"])
+            self.assertTrue(options["multiview"])
+            self.assertEqual(options["batch_size"], 4)
+            self.assertTrue(options["cache_preprocessed"])
+            self.assertFalse(options["gradient_checkpointing"])
+            self.assertTrue(options["shuffle"])
             (root / "adapter_config.json").write_text("{}")
             self.assertEqual(agent.register({"run_id": "r", "base_model": "base"}, root, {}, "final"), "r-final")
 
@@ -1836,13 +1643,6 @@ class ConsolePureTest(unittest.TestCase):
             infer("missing")
         self.assertEqual(service.health()["requests"], 5)
         self.assertEqual(service.unload_all(), ["c", "b"])
-        service.load("a")
-        self.assertTrue(service.unload("a"))
-        with self.assertRaises(ModelVersionNotFoundError):
-            infer("a")
-        service.load("a")
-        self.assertTrue(service.unload("a"))
-        self.assertFalse(service.unload("a"))
 
 
 if __name__ == "__main__":

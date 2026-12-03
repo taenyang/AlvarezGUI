@@ -101,8 +101,8 @@ class Settings(BaseSettings):
     # the official AndroidWorld device (Pixel 6, 1080x2400, 420 dpi). Fixture tasks (Sokoban,
     # shop) keep the image's calibrated 720x1280@320 regardless.
     android_world_screen: str = Field(default="1080x2400@420", pattern=r"^\d{3,4}x\d{3,4}@\d{2,3}$")
+    # http: every task infers on its H800 endpoint (evaluation pod, rollout service or online deployment).
     model_backend: str = Field(default="fake_policy", pattern="^(fake_policy|http)$")
-    model_service_url: str = "http://127.0.0.1:18081"
     model_request_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
     lifecycle_timeout_seconds: int = Field(default=60, ge=1, le=300)
     lifecycle_command_ttl_seconds: int = Field(default=300, ge=1, le=3600)

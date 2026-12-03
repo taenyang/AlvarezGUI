@@ -2,10 +2,9 @@
 
 ``serve`` claims ``accelerator=h800`` runs, stages the base model and dataset on CFS, starts one
 Kubernetes Deployment per run (copied from a template), relays CFS metrics/logs to the control plane,
-then copies the checkpoint to the 4090 serving host, registers it and deletes the Deployment.
-Online GRPO repeats this per round on H800 only: a serving Deployment answers that round's rollouts
-with the current policy, then a fresh Deployment trains the next policy. Checkpoints are still copied
-to the 4090 serving host so evaluations there can load them.
+then registers the checkpoint at its CFS path and deletes the Deployment.
+Online GRPO repeats this per round: a serving Deployment answers that round's rollouts with the
+current policy, then the run's training worker trains the next policy.
 ``pod`` is the in-pod entry point. CFS holds all run state, so a restarted launcher resumes its runs.
 H800 evaluations (``accelerator=h800``) get one Deployment that preloads their models and serves them
 on a free port of the pod's host network behind a per-evaluation token; the launcher publishes that
@@ -25,7 +24,6 @@ import re
 import secrets
 import shutil
 import subprocess
-import threading
 import time
 import traceback
 from pathlib import Path
@@ -34,18 +32,20 @@ from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlparse
 from urllib.request import Request, urlopen
 
-from alvarezgui.training_agent import ControlPlane, TrainingAgent, checkpoint_retained, rollout_metrics, train_options
+from alvarezgui.training_agent import ControlPlane, TrainingAgent, rollout_metrics, train_options
 
 log = logging.getLogger("alvarezgui.h800_launcher")
 CFS_ROOT = Path("/ainf-cfs/yangtianze")
-SERVING_HOST = "root@10.157.155.124"
-# Same content on the 4090 serving host and on CFS.
+# Versions and datasets registered before CFS-only serving name the retired 4090 host's /home paths;
+# their content is at the same relative path on CFS. New registrations use CFS paths directly.
 PATH_MAP = (("/home/alvarez-models", "alvarez-models"), ("/home/alvarez-datasets", "alvarez-data"),
             ("/home/alvarez-checkpoints", "alvarez-checkpoints"))
+# A merged version's name, which is also its directory under alvarez-checkpoints/merged and alvarez-merges.
+MERGE_TARGET = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
 # Every H800 pod (training, rollout, evaluation) runs this image's Python: torch 2.14, transformers 5.19,
 # peft and accelerate preinstalled, so only the source snapshot goes on PYTHONPATH.
 H800_IMAGE = "iregistry.baidu-int.com/sglang-public/sglang_v0.5.23:base"
-# Overridable so the same adapter can run outside the image (e.g. a venv on the 4090 host).
+# Overridable so the same adapter can run outside the image.
 H800_PYTHON = os.environ.get("ALVAREZ_SGLANG_PYTHON", "/opt/sglang/bin/python3")
 # Some H800 nodes still run driver 535 (CUDA 12.2); the image's CUDA 13 forward-compat libraries let its
 # cu130 torch run there. Only below 580: the compat package must not shadow a newer driver.
@@ -279,7 +279,7 @@ def to_cfs(path: str, root: Path = CFS_ROOT) -> Path:
 
 
 def serving_file(path: str, root: Path = CFS_ROOT) -> bytes:
-    """A serving-host file: read here, else its CFS copy, else over ssh from the serving host."""
+    """A registered file: read here, else its CFS copy."""
     candidates = [Path(path)]
     try:
         candidates.append(to_cfs(path, root))
@@ -288,27 +288,25 @@ def serving_file(path: str, root: Path = CFS_ROOT) -> bytes:
     for candidate in candidates:
         if candidate.is_file():
             return candidate.read_bytes()
-    return subprocess.run(["ssh", "-o", "BatchMode=yes", SERVING_HOST, f"cat {_quote(path)}"],
-                          capture_output=True, timeout=60, check=True).stdout
-
-
-def from_cfs(path: str, root: Path = CFS_ROOT) -> str:
-    for serving, cfs in PATH_MAP:
-        if Path(path).is_relative_to(root / cfs):
-            return str(Path(serving) / Path(path).relative_to(root / cfs))
-    return path
+    raise FileNotFoundError(f"{path} is neither here nor on CFS")
 
 
 def cfs_checkpoint(uri: str | None, root: Path = CFS_ROOT) -> Path | None:
-    """CFS original of a launcher-published ``/home/alvarez-checkpoints/<run_id>/{final,round-N,epoch-N}``."""
-    path = Path(unquote(urlparse(uri).path)) if uri else None
-    if path is None or path.parent.parent != Path("/home/alvarez-checkpoints") or not (
-            path.name == "final" or re.fullmatch(r"(round|epoch)-[0-9]+", path.name)):
+    """CFS original of a launcher checkpoint: ``alvarez-checkpoints/<run_id>/{final,round-N,epoch-N}`` or
+    ``alvarez-checkpoints/merged/<version>``, named by its CFS path or a legacy ``/home`` URI."""
+    try:
+        original = to_cfs(unquote(urlparse(uri).path), root) if uri else None
+    except ValueError:
         return None
-    run_id = path.parent.name
-    if not (root / "alvarez-runs" / run_id / "run.json").is_file():
+    if original is None or original.parent.parent != root / "alvarez-checkpoints":
         return None
-    original = root / "alvarez-checkpoints" / run_id / path.name
+    owner, name = original.parent.name, original.name
+    if owner == "merged":
+        if not re.fullmatch(MERGE_TARGET, name):
+            return None
+    elif not ((name == "final" or re.fullmatch(r"(round|epoch)-[0-9]+", name))
+              and (root / "alvarez-runs" / owner / "run.json").is_file()):
+        return None
     return None if original.is_symlink() or original.parent.is_symlink() else original
 
 
@@ -361,7 +359,7 @@ def deployment_manifest(template: dict[str, Any], name: str, run_id: str, script
 
 class H800Launcher:
     def __init__(self, agent: TrainingAgent, *, kubectl: list[str], template: str, max_runs: int = 4,
-                 root: Path = CFS_ROOT, serving_host: str = SERVING_HOST, node_id: str = "h800-k8s",
+                 root: Path = CFS_ROOT, node_id: str = "h800-k8s",
                  source_dir: Path = Path(__file__).resolve().parent, poll_seconds: float = 15.0,
                  max_serving: int = 2) -> None:
         self.agent, self.cp = agent, agent.cp
@@ -375,10 +373,9 @@ class H800Launcher:
         self.resident_versions: set[str] = set()
         # max_* are the ceilings; the console picks values within them, applied from each heartbeat reply.
         self.run_limit, self.serving_limit = max_runs, max_serving
-        self.serving_host, self.node_id, self.source_dir = serving_host, node_id, source_dir
+        self.node_id, self.source_dir = node_id, source_dir
         self.poll_seconds = poll_seconds
         self._template: dict[str, Any] | None = None
-        self.copy_threads: dict[str, CopyThread] = {}
 
     # --- commands ---------------------------------------------------------------
 
@@ -390,9 +387,6 @@ class H800Launcher:
 
     def kube(self, *args: str, stdin: str | None = None) -> str:
         return self.command([*self.kubectl, *args], stdin)
-
-    def remote(self, script: str, stdin: str | None = None) -> str:
-        return self.command(["ssh", "-o", "BatchMode=yes", self.serving_host, script], stdin)
 
     def template(self) -> dict[str, Any]:
         if self._template is None:
@@ -455,7 +449,7 @@ class H800Launcher:
                 log.exception("run %s: advance failed; retrying next tick", run_dir.name)
         active = len(self.active_dirs())
         while active < self.run_limit:
-            run = self.cp.call("POST", "/internal/v1/training/claim?accelerator=h800")["run"]
+            run = self.cp.call("POST", "/internal/v1/training/claim")["run"]
             if run is None:
                 break
             self.start(run)
@@ -464,6 +458,10 @@ class H800Launcher:
             self.tick_evaluations()
         except Exception:
             log.exception("evaluation serving tick failed")
+        try:
+            self.tick_merges()
+        except Exception:
+            log.exception("merge tick failed")
         active_ids = [path.name for path in self.active_dirs()]
         reply = self.cp.call("POST", f"/internal/v1/nodes/{self.node_id}/heartbeat", {
             "role": "gpu", "address": f"k8s:{self.template_name}",
@@ -501,7 +499,7 @@ class H800Launcher:
     def stage(self, run: dict[str, Any], run_dir: Path) -> None:
         base = self.stage_model(_uri_path(run.get("base_model_checkpoint_uri"), "base model"))
         source = _uri_path(run.get("dataset_source"), "dataset")
-        rows = [json.loads(line) for line in self.remote(f"cat {_quote(source)}").splitlines() if line.strip()]
+        rows = [json.loads(line) for line in serving_file(source, self.root).decode().splitlines() if line.strip()]
         missing = [row["image"] for row in rows if not to_cfs(row["image"], self.root).is_file()]
         self.sync_files(missing)
         for row in rows:
@@ -536,12 +534,10 @@ class H800Launcher:
                                       f"sampling and training on H800; base {base}")
 
     def stage_model(self, path: str) -> Path:
+        """CFS directory of a registered model; a legacy /home path must already have its CFS copy."""
         target = to_cfs(path, self.root)
-        marker = target / ".alvarez-synced"
-        if not marker.exists():
-            target.mkdir(parents=True, exist_ok=True)
-            self.command(["rsync", "-a", "--exclude", ".alvarez-synced", f"{self.serving_host}:{path}/", f"{target}/"])
-            marker.write_text(path)
+        if not target.is_dir():
+            raise RuntimeError(f"{path} has no CFS copy at {target}; copy it there first")
         adapter = target / "adapter_config.json"
         if adapter.is_file():
             config = json.loads(adapter.read_text())
@@ -551,11 +547,12 @@ class H800Launcher:
         return target
 
     def sync_files(self, paths: list[str]) -> None:
-        for serving, cfs in PATH_MAP:
-            relative = [str(Path(path).relative_to(serving)) for path in paths if Path(path).is_relative_to(serving)]
+        """Copy dataset images missing on CFS from this host's /home copy of the dataset."""
+        for local, cfs in PATH_MAP:
+            relative = [str(Path(path).relative_to(local)) for path in paths if Path(path).is_relative_to(local)]
             if relative:
-                self.command(["rsync", "-a", "--files-from=-", f"{self.serving_host}:{serving}/",
-                              f"{self.root / cfs}/"], "\n".join(relative) + "\n")
+                self.command(["rsync", "-a", "--files-from=-", f"{local}/", f"{self.root / cfs}/"],
+                             "\n".join(relative) + "\n")
 
     # --- progress ---------------------------------------------------------------
 
@@ -575,10 +572,9 @@ class H800Launcher:
         elif self.trained(run_id, run_dir, run_dir):
             output = Path(json.loads((run_dir / "spec.json").read_text())["output_dir"])
             metrics = json.loads((output / "metrics.json").read_text())
-            self.agent.register_epochs(run, output.parent, lambda path: self.copy_to_serving(run_id, path))
-            uri = self.copy_to_serving(run_id, output)
-            version = self.agent.register(run, output, metrics, "final", checkpoint_uri=uri)
-            self.succeed(run, run_dir, version, metrics, output, uri)
+            self.agent.register_epochs(run, output.parent)
+            version = self.agent.register(run, output, metrics, "final")
+            self.succeed(run, run_dir, version, metrics, output, output.as_uri())
 
     def trained(self, run_id: str, run_dir: Path, work: Path) -> bool:
         """Relay one pod workload; True once it completed and its Deployment is deleted."""
@@ -592,43 +588,6 @@ class H800Launcher:
             # Lost (deleted externally or the launcher died mid-apply): recreate; training resumes from CFS.
             self.agent.log(run_id, f"recreated missing deployment {self.apply_deployment(run_id, work)}")
         return False
-
-    # --- background checkpoint copies (resident runs) ----------------------------------
-
-    @staticmethod
-    def pending_copies(run_dir: Path) -> list[dict[str, Any]]:
-        path = run_dir / "copies.json"
-        return json.loads(path.read_text()) if path.exists() else []
-
-    def queue_copy(self, run_dir: Path, entry: dict[str, Any]) -> None:
-        pending = self.pending_copies(run_dir)
-        if all(item["round"] != entry["round"] for item in pending):
-            (run_dir / "copies.json").write_text(json.dumps(pending + [entry], indent=2))
-
-    def publish_copies(self, run: dict[str, Any], run_dir: Path) -> bool:
-        """Copy finished rounds to the 4090 in a background thread, then register them in order.
-
-        False only when the run failed: a copy whose SHA-256 check fails fails the run, as it did inline.
-        """
-        run_id = run["run_id"]
-        thread = self.copy_threads.get(run_id)
-        if thread is not None and thread.is_alive():
-            return True
-        if thread is not None:
-            del self.copy_threads[run_id]
-            if thread.error is not None:
-                self.fail(run_id, run_dir, f"H800 checkpoint copy failed: {thread.error}")
-                return False
-            entry = self.pending_copies(run_dir)[0]
-            self.agent.register(run, Path(entry["output"]), entry["metrics"], f"r{entry['round']}",
-                                checkpoint_uri=thread.uri)
-            (run_dir / "copies.json").write_text(json.dumps(self.pending_copies(run_dir)[1:], indent=2))
-        pending = self.pending_copies(run_dir)
-        if pending:
-            thread = CopyThread(self, run_id, Path(pending[0]["output"]))
-            self.copy_threads[run_id] = thread
-            thread.start()
-        return True
 
     def worker_name(self, run_id: str) -> str:
         return self.deployment_name(run_id) + "-w"
@@ -688,11 +647,6 @@ class H800Launcher:
         state_path = run_dir / "online.json"
         state = json.loads(state_path.read_text())
         number = state["round"]
-        if state.get("resident"):
-            if not self.publish_copies(run, run_dir):
-                return False
-            if number >= config["rounds"] and self.pending_copies(run_dir):
-                return False  # The run succeeds only once every round is on the 4090 and registered.
         if number >= config["rounds"]:
             if state["policy_version"] == run["base_model"]:
                 self.fail(run_id, run_dir, "no round produced a policy update (all groups had zero reward variance)")
@@ -746,23 +700,8 @@ class H800Launcher:
         output = Path(json.loads((work / "spec.json").read_text())["output_dir"])
         metrics = {**json.loads((work / "rollout-summary.json").read_text()),
                    **json.loads((output / "metrics.json").read_text())}
-        if state.get("resident"):
-            # The 4090 copy is only for serving and evaluation there; the next round samples from CFS.
-            uri = Path(from_cfs(str(output), self.root)).as_uri()
-            version = f"{run['config'].get('model_name') or run_id}-r{number}"
-            if number + 1 == config["rounds"] or checkpoint_retained(uri, config.get("checkpoint_every")):
-                # Registration waits for the verified copy (see publish_copies), so the version name is known now.
-                self.queue_copy(run_dir, {"round": number, "output": str(output), "metrics": metrics})
-                self.publish_copies(run, run_dir)  # Start it now rather than on the next tick.
-            else:
-                # prune_checkpoints deletes this round once the next one registers, so skip the 3 GB copy.
-                # Rollout tasks still need a registered version. Keep the usual 4090 URI: deleting the version
-                # then removes the CFS original (cfs_checkpoint), and the 4090 delete finds nothing to remove.
-                # Until then the 4090 cannot load this version (an evaluation of it would fail).
-                version = self.agent.register(run, output, metrics, f"r{number}", checkpoint_uri=uri)
-        else:
-            uri = self.copy_to_serving(run_id, output)
-            version = self.agent.register(run, output, metrics, f"r{number}", checkpoint_uri=uri)
+        uri = output.as_uri()
+        version = self.agent.register(run, output, metrics, f"r{number}")
         state.update(round=number + 1, policy_version=version, policy_path=str(output), checkpoint_uri=uri,
                      step_offset=state["step_offset"] + metrics["step_count"], metrics=metrics)
         state_path.write_text(json.dumps(state, indent=2))
@@ -969,25 +908,6 @@ class H800Launcher:
             offsets["log"] = offset
         offsets_path.write_text(json.dumps(offsets))
 
-    def copy_to_serving(self, run_id: str, output: Path) -> str:
-        """Copy a CFS checkpoint to the same path under /home on the serving host; returns its file URI."""
-        target = from_cfs(str(output), self.root)
-        hashes = {name: digest for name, digest in sha256_tree(output).items() if name != "adapter_config.json"}
-        self.remote(f"mkdir -p {_quote(target)}")
-        self.command(["rsync", "-a", "--delete", f"{output}/", f"{self.serving_host}:{target}/"])
-        remote_hashes = dict(line.split("  ", 1)[::-1] for line in self.remote(
-            f"cd {_quote(target)} && find . -type f ! -name adapter_config.json -printf '%P\\0' | xargs -0 -r sha256sum"
-        ).splitlines())
-        if remote_hashes != hashes:
-            raise RuntimeError("checkpoint copy on the serving host does not match CFS")
-        adapter = output / "adapter_config.json"
-        if adapter.is_file():
-            config = json.loads(adapter.read_text())
-            config["base_model_name_or_path"] = from_cfs(config["base_model_name_or_path"], self.root)
-            self.remote(f"cat > {_quote(target)}/adapter_config.json", json.dumps(config, indent=2))
-        self.agent.log(run_id, f"copied checkpoint to {self.serving_host}:{target}; {len(hashes)} files SHA-256 match")
-        return Path(target).as_uri()
-
     def succeed(self, run: dict[str, Any], run_dir: Path, version: str, metrics: dict[str, Any],
                 output: Path, uri: str) -> None:
         run_id = run["run_id"]
@@ -1120,6 +1040,54 @@ class H800Launcher:
                 if work.is_dir():
                     (work / "requested.json").write_text(json.dumps(row["requested_epoch"]))
 
+    # --- LoRA merges ------------------------------------------------------------------
+    # The console's 合并完整权重 writes alvarez-merges/<target>/request.json. One pod merges the adapter
+    # into alvarez-checkpoints/merged/<target>; the launcher then registers it and deletes the pod.
+
+    def tick_merges(self) -> None:
+        root = self.root / "alvarez-merges"
+        for request in sorted(root.glob("*/request.json")) if root.is_dir() else []:
+            if not (request.parent / "DONE").exists():
+                try:
+                    self.advance_merge(request.parent)
+                except Exception:
+                    log.exception("merge %s: step failed; retrying next tick", request.parent.name)
+
+    def advance_merge(self, work: Path) -> None:
+        request = json.loads((work / "request.json").read_text())
+        name = "alvarez-merge-" + hashlib.sha256(work.name.encode()).hexdigest()[:12]
+        if (work / "COMPLETE").exists() or (work / "FAILED").exists():
+            self.kube("delete", "deployment", name, "--ignore-not-found", "--wait=false")
+            if (work / "FAILED").exists():
+                (work / "DONE").write_text("failed\n")
+                log.warning("merge %s failed: %s", work.name, (work / "FAILED").read_text()[-500:])
+                return
+            output = Path(json.loads((work / "spec.json").read_text())["merge"]["output"])
+            try:
+                self.cp.call("POST", "/internal/v1/model-versions", {
+                    "version": request["target"], "base_model": request["version"],
+                    "checkpoint_uri": output.as_uri(), "metrics": request["metrics"]})
+            except HTTPError as exc:
+                if exc.code != 409:  # 409: registered by an earlier tick that died before DONE.
+                    raise
+            (work / "DONE").write_text("registered\n")
+            log.info("merge %s: registered %s", work.name, output)
+            return
+        if not (work / "spec.json").exists():
+            try:
+                source = self.serving_model(request["version"])
+            except Exception as exc:
+                (work / "FAILED").write_text(f"staging {request['version']} failed: {exc}\n")
+                return
+            self.snapshot_source(work)
+            self.write_pod(work, work, {"merge": {
+                "source": str(source), "output": str(self.root / "alvarez-checkpoints" / "merged" / work.name)}})
+        if not self.kube("get", "deployment", name, "--ignore-not-found", "-o", "name").strip():
+            # ponytail: the template pod holds a GPU the CPU merge does not use; add a CPU-only template if cards run short.
+            self.kube("apply", "-f", "-", stdin=json.dumps(
+                deployment_manifest(self.template(), name, name, work / "pod.sh")))
+            log.info("merge %s: created deployment %s", work.name, name)
+
     # --- H800 evaluation serving ------------------------------------------------------
     # Deployments are labelled alvarez-run=<eval_id>, so delete_deployment() serves both kinds.
 
@@ -1236,16 +1204,12 @@ class H800Launcher:
         log.info("evaluation %s: created %d model pods for %s", eval_id, len(versions), versions)
 
     def serving_model(self, version: str) -> Path:
-        """CFS path of a registered model: the launcher's own original, else a copy from the 4090."""
+        """CFS path of a registered model."""
         uri = self.cp.call("GET", f"/internal/v1/model-versions/{quote(version, safe='')}")["checkpoint_uri"]
         original = cfs_checkpoint(uri, self.root)
         if original is not None and original.is_dir():
             return original
-        path = _uri_path(uri, version)
-        target = to_cfs(path, self.root)
-        if target.is_dir() and any(target.iterdir()) and not (target / ".alvarez-synced").exists():
-            raise ValueError(f"{target} holds other data; refusing to stage {version} over it")
-        return self.stage_model(path)
+        return self.stage_model(_uri_path(uri, version))
 
     def advance_serving(self, evaluation: dict[str, Any], work: Path) -> None:
         if not self.per_model(work):
@@ -1356,23 +1320,6 @@ class H800Launcher:
                 raise
 
 
-class CopyThread(threading.Thread):
-    """One ``copy_to_serving`` off the launcher's tick; the tick reads ``uri`` / ``error`` once it ends."""
-
-    def __init__(self, launcher: "H800Launcher", run_id: str, output: Path) -> None:
-        super().__init__(daemon=True, name=f"copy-{run_id}")
-        self.launcher, self.run_id, self.output = launcher, run_id, output
-        self.uri: str | None = None
-        self.error: str | None = None
-
-    def run(self) -> None:
-        try:
-            self.uri = self.launcher.copy_to_serving(self.run_id, self.output)
-        except Exception as exc:
-            log.exception("run %s: copying %s to the serving host failed", self.run_id, self.output)
-            self.error = str(exc)[:500]
-
-
 def run_dir_src(work: Path) -> Path:
     """The run's source snapshot, for a pod started from one of its round directories."""
     return work.parent / "src"
@@ -1395,10 +1342,6 @@ def _uri_path(uri: str | None, what: str) -> str:
     return unquote(parsed.path) if parsed.scheme else uri
 
 
-def _quote(path: str) -> str:
-    return "'" + path.replace("'", "'\\''") + "'"
-
-
 # --- inside the H800 pod ----------------------------------------------------------
 
 
@@ -1406,6 +1349,20 @@ def run_pod(run_dir: Path) -> None:
     from alvarezgui.minicpm_training import load_dataset, train
 
     spec = json.loads((run_dir / "spec.json").read_text())
+    if "merge" in spec:
+        from alvarezgui.minicpm_service import merge_adapter
+
+        output = Path(spec["merge"]["output"])
+        try:
+            if not output.is_dir():  # A restarted pod may find the rename already done.
+                output.parent.mkdir(parents=True, exist_ok=True)
+                merge_adapter(Path(spec["merge"]["source"]), output)
+        except Exception:
+            (run_dir / "FAILED").write_text(traceback.format_exc())
+            raise
+        (run_dir / "COMPLETE").write_text(json.dumps({"output": str(output)}))
+        print(f"merged {spec['merge']['source']} into {output}", flush=True)
+        return
     run = spec["run"]
     metrics_path = run_dir / "metrics.jsonl"
     offset = spec.get("step_offset", 0)
@@ -1471,7 +1428,6 @@ def main() -> None:
     serve.add_argument("--kubeconfig", required=True)
     serve.add_argument("--template-deployment", required=True)
     serve.add_argument("--max-runs", type=int, default=4, help="ceiling for concurrent H800 training pods (console adjusts within)")
-    serve.add_argument("--serving-host", default=SERVING_HOST)
     serve.add_argument("--max-serving", type=int, default=2, help="ceiling for concurrent H800 evaluations, each one pod per model (console adjusts within)")
     pod = commands.add_parser("pod")
     pod.add_argument("run_dir", type=Path)
@@ -1494,10 +1450,9 @@ def main() -> None:
     if not password:
         raise SystemExit("CONSOLE_PASSWORD must be set")
     cp = ControlPlane(args.control_plane_url, password)
-    agent = TrainingAgent(cp, node_id="h800-k8s", checkpoint_root=CFS_ROOT / "alvarez-checkpoints",
-                          work_root=CFS_ROOT / "alvarez-runs", model_service_url=None)
+    agent = TrainingAgent(cp, work_root=CFS_ROOT / "alvarez-runs")
     H800Launcher(agent, kubectl=["kubectl", "--kubeconfig", args.kubeconfig], template=args.template_deployment,
-                 max_runs=args.max_runs, serving_host=args.serving_host, max_serving=args.max_serving).serve_forever()
+                 max_runs=args.max_runs, max_serving=args.max_serving).serve_forever()
 
 
 if __name__ == "__main__":

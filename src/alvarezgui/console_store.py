@@ -69,8 +69,8 @@ class EvaluationRequest(BaseModel):
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     seed: int = 0
     runtime_backend: Literal["firecracker", "docker"] = "firecracker"
-    # 4090: the resident model service; h800: the H800 launcher deploys the models for this evaluation.
-    accelerator: Literal["4090", "h800"] = "4090"
+    # The H800 launcher deploys the models for this evaluation; older evaluations may record "4090".
+    accelerator: Literal["h800"] = "h800"
     # None: each model serves the format it was trained on (a base model defaults to action-v1).
     # Set it to collect trajectories in thought-action-v1, which a base model learns from the prompt;
     # a fine-tuned checkpoint rejects a format other than its own.
@@ -368,28 +368,20 @@ class ConsoleStore:
     def create_evaluation(self, request: EvaluationRequest, idempotency_key: str) -> tuple[dict[str, Any], bool]:
         values = request.model_dump(mode="json")
         fingerprint_values = dict(values)
-        if request.accelerator == "4090":  # Keep fingerprints of requests made before the field existed.
-            del fingerprint_values["accelerator"]
         if request.output_format is None:
             del fingerprint_values["output_format"]
-        fingerprint = hashlib.sha256(json.dumps(fingerprint_values, sort_keys=True).encode()).hexdigest()
-        accepted_fingerprints = {fingerprint}
+        digest = lambda fields: hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+        fingerprint = digest(fingerprint_values)
+        # Replays of requests made before later fields existed: runtime_backend (then always firecracker),
+        # and accelerator (then defaulting to 4090, which was left out of the fingerprint).
+        variants = [fingerprint_values]
         if request.runtime_backend == "firecracker":
-            legacy_fingerprint_values = {
-                key: value for key, value in fingerprint_values.items() if key != "runtime_backend"
-            }
-            accepted_fingerprints.add(
-                hashlib.sha256(json.dumps(legacy_fingerprint_values, sort_keys=True).encode()).hexdigest()
-            )
+            legacy = {key: value for key, value in fingerprint_values.items() if key != "runtime_backend"}
+            variants.append(legacy)
             if request.name is None:
-                accepted_fingerprints.add(
-                    hashlib.sha256(
-                        json.dumps(
-                            {key: value for key, value in legacy_fingerprint_values.items() if key != "name"},
-                            sort_keys=True,
-                        ).encode()
-                    ).hexdigest()
-                )
+                variants.append({key: value for key, value in legacy.items() if key != "name"})
+        variants += [{key: value for key, value in fields.items() if key != "accelerator"} for fields in variants]
+        accepted_fingerprints = {digest(fields) for fields in variants}
         eval_id = f"eval_{uuid.uuid4().hex}"
         evaluation_name = request.name or f"评测 {eval_id}"
         seeds = [request.seed + index for index in range(request.trials_per_task)]

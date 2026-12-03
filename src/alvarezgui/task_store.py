@@ -174,10 +174,10 @@ class TaskStore:
             WHERE t.status = 'QUEUED' AND e.status = 'QUEUED'
               AND t.runtime_backend IN ('firecracker', 'docker')
               AND NOT EXISTS (
-                  -- An H800 trial waits until its model is served: its own evaluation pod, or a
+                  -- A trial waits until its model is served: its own evaluation pod, or a
                   -- resident H800 deployment the console put online for this version.
                   SELECT 1 FROM evaluations AS ev
-                  WHERE ev.eval_id = t.eval_id AND ev.accelerator = 'h800' AND ev.model_endpoint IS NULL
+                  WHERE ev.eval_id = t.eval_id AND ev.model_endpoint IS NULL
                     AND NOT EXISTS (SELECT 1 FROM evaluation_model_endpoints AS me
                                     WHERE me.eval_id = t.eval_id AND me.model_version = t.policy_version)
                     AND NOT EXISTS (SELECT 1 FROM model_deployments AS d
@@ -185,7 +185,7 @@ class TaskStore:
               )
               AND NOT EXISTS (
                   SELECT 1 FROM training_runs AS r
-                  WHERE r.run_id = t.run_id AND r.config->>'accelerator' = 'h800' AND r.model_endpoint IS NULL
+                  WHERE r.run_id = t.run_id AND r.model_endpoint IS NULL
                     AND NOT EXISTS (SELECT 1 FROM model_deployments AS d
                                     WHERE d.model_version = t.policy_version AND d.endpoint IS NOT NULL)
               )
@@ -362,9 +362,9 @@ class TaskStore:
                 """
                 SELECT t.task_id, t.task_type, t.instruction, t.app_image, t.policy_version,
                        t.max_steps, t.current_step, t.status, t.temperature, t.seed,
+                       t.eval_id, t.run_id,
                        t.runtime_backend, e.episode_id, e.status AS episode_status,
                        e.actual_runtime_backend,
-                       COALESCE(ev.accelerator, r.config->>'accelerator') AS accelerator,
                        COALESCE(me.endpoint, ev.model_endpoint, r.model_endpoint, d.endpoint) AS model_endpoint,
                        COALESCE(me.token, ev.model_token, r.model_token, d.token) AS model_token
                 FROM tasks AS t
@@ -382,28 +382,22 @@ class TaskStore:
     def recent_actions(self, episode_id: str, limit: int) -> list[dict[str, Any]]:
         """This episode's last ``limit`` executed actions, oldest first (the policy's history).
 
-        Each carries the outcome the next step observed: ``screen_changed`` false means the action did
-        nothing (a tap on empty space), and ``foreground`` is the app it left behind. Both come from
-        observations already stored, so this adds no per-step recording. The newest action has no
-        successor yet and so carries no outcome.
+        ``foreground`` is the app the next step observed. The newest action has no successor yet and so
+        carries no outcome.
         """
         with self.connection.transaction():
             rows = self.connection.execute(
-                "SELECT action, observation->>'screen_hash' AS screen_hash, "
-                "observation->>'foreground_package' AS foreground "
+                "SELECT action, observation->>'foreground_package' AS foreground "
                 "FROM steps WHERE episode_id = %s ORDER BY step_id DESC LIMIT %s",
-                (episode_id, limit + 1),  # one extra: the oldest only serves as the previous screen
+                (episode_id, limit + 1),  # one extra: the oldest only serves as the previous outcome
             ).fetchall()
         rows.reverse()
         history = []
         for index, row in enumerate(rows):
             action = dict(row["action"])
             following = rows[index + 1] if index + 1 < len(rows) else None
-            if following is not None:
-                if row["screen_hash"] and following["screen_hash"]:
-                    action["screen_changed"] = row["screen_hash"] != following["screen_hash"]
-                if following["foreground"]:
-                    action["foreground"] = following["foreground"]
+            if following is not None and following["foreground"]:
+                action["foreground"] = following["foreground"]
             history.append(action)
         return history[-limit:]
 

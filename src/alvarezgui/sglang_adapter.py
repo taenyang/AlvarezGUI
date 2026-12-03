@@ -11,8 +11,6 @@ import json
 import math
 import os
 import random
-import re
-import shutil
 import signal
 import socket
 import subprocess
@@ -30,12 +28,10 @@ from urllib.request import Request, urlopen
 
 from alvarezgui.h800_launcher import H800_PYTHON, SGLANG_MEMORY
 from alvarezgui.minicpm_service import (MiniCPMService, _parse_action, _read_image, _static_resolver,
-                                        _managed_checkpoint_path,
-                                        check_coordinate_space,
-                                        merge_adapter, serve)
+                                        check_coordinate_space, serve)
 from alvarezgui.model import InferenceRequest, InferenceResponse, InvalidActionOutputError, ModelVersionNotFoundError
 from alvarezgui.model_families import model_family
-from alvarezgui.policy_output import MAX_TOKENS, history_steps, policy_instruction, recent
+from alvarezgui.policy_output import (MAX_TOKENS, history_steps, policy_history_outcomes, policy_instruction, recent)
 
 TOP_LOGPROBS = 20  # OpenAI-compatible maximum.
 HF_MEMORY = 0.05  # Share of an 80 GB H800 a 1B HF model takes (~4 GB).
@@ -75,6 +71,7 @@ class SglangService:
         self.output_format = output_format or policy.get("output_format", "action-v1")
         self.visual_views = policy.get("visual_views", "full")
         self.history_steps = history_steps(policy)
+        self.history_outcomes = policy_history_outcomes(policy)
         self.max_tokens = policy.get("max_tokens", MAX_TOKENS[self.output_format])
         # Chat template arguments are per architecture (MiniCPM-V: downsample_mode, max_slice_nums; Qwen3-VL: none).
         self.family = model_family(SimpleNamespace(**json.loads((Path(path) / "config.json").read_text())))
@@ -88,66 +85,12 @@ class SglangService:
         self.top_k: int | None = tuned.get("top_k")
         self.requests = self.rejected = 0
         self.latencies: deque[int] = deque(maxlen=200)
-        # The console drives this service through the same /internal/v1/model/* endpoints the HF
-        # service exposes; without these four methods every one of them answers 503.
-        self.offline = False
-        self.checkpoint_root: Path | None = None
-        self.merge_lock = threading.Lock()
 
     def health(self) -> dict[str, Any]:
         latencies = sorted(self.latencies)
-        return {"loaded_versions": [] if self.offline else [self.version], "backend": "sglang",
+        return {"loaded_versions": [self.version], "backend": "sglang",
                 "requests": self.requests, "rejected_outputs": self.rejected,
-                "offline_versions": [self.version] if self.offline else [],
                 "latency_p50_ms": latencies[len(latencies) // 2] if latencies else None}
-
-    def load(self, version: str) -> None:
-        if version != self.version:
-            raise ModelVersionNotFoundError(version)
-        self.offline = False
-
-    def unload(self, version: str) -> bool:
-        if version != self.version:
-            raise ModelVersionNotFoundError(version)
-        self.offline = True
-        return True
-
-    def unload_all(self) -> list[str]:
-        self.offline = True
-        return [self.version]
-
-    def delete(self, version: str, checkpoint_path: str | None = None) -> bool:
-        """Offline the version, then remove its checkpoint — the same contract as the HF service.
-        Other versions (e.g. old fine-tunes on the 4090) are removed by the path the console names."""
-        if version != self.version and not checkpoint_path:
-            raise ModelVersionNotFoundError(version)
-        if self.checkpoint_root is None:
-            raise ValueError("checkpoint cleanup root is not configured")
-        path = _managed_checkpoint_path(self.path if version == self.version else checkpoint_path,
-                                        self.checkpoint_root)
-        if version == self.version:
-            self.offline = True
-        if not path.exists():
-            return False
-        shutil.rmtree(path) if path.is_dir() else path.unlink()
-        return True
-
-    def merge(self, version: str, target: str) -> str:
-        """Merge an adapter into full weights; sglang keeps serving the unmerged path until swapped."""
-        if self.checkpoint_root is None:
-            raise ValueError("checkpoint root is not configured")
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", target):
-            raise ValueError("invalid target_version")
-        source = Path(self.path)
-        if not (source / "adapter_config.json").is_file():
-            raise ValueError(f"{version} is not a LoRA adapter checkpoint")
-        output = self.checkpoint_root / "merged" / target
-        with self.merge_lock:
-            if output.exists():
-                raise ValueError(f"{output} already exists")
-            output.parent.mkdir(parents=True, exist_ok=True)
-            merge_adapter(source, output)
-        return str(output)
 
     def body(self, request: InferenceRequest) -> dict[str, Any]:
         image = _read_image(request.image_uri, request.timeout_ms / 1000)
@@ -159,7 +102,8 @@ class SglangService:
         content: list[dict[str, Any]] = [{"type": "image_url", "image_url": {"url": _data_uri(value)}} for value in images]
         history = recent(request.history, self.history_steps)
         content.append({"type": "text",
-                        "text": policy_instruction(request.instruction, self.output_format, history, request.hint)})
+                        "text": policy_instruction(request.instruction, self.output_format, history, request.hint,
+                                                  history_outcomes=self.history_outcomes)})
         body = {"model": "default", "messages": [{"role": "user", "content": content}],
                 "temperature": request.temperature, "max_tokens": request.max_tokens or self.max_tokens,
                 "logprobs": True, "top_logprobs": TOP_LOGPROBS,
@@ -175,9 +119,7 @@ class SglangService:
 
     def infer(self, request: InferenceRequest) -> InferenceResponse:
         started = time.monotonic()
-        if request.model_version != self.version or self.offline:
-            # Offline is the console's "offline" action: refuse like an unregistered version, the same
-            # way the HF service's disabled_versions does.
+        if request.model_version != self.version:
             raise ModelVersionNotFoundError(request.model_version)
         http = Request(f"{self.url}/v1/chat/completions", data=json.dumps(self.body(request)).encode(),
                        headers={"Content-Type": "application/json"}, method="POST")
@@ -397,78 +339,6 @@ def watch_swaps(work: Path, resident: ResidentService, poll: float = 2.0) -> Non
         time.sleep(poll)
 
 
-class Fallback:
-    """The 4090's sglang service serves one fixed base model; every other version (fine-tunes, LoRA
-    adapters) goes to the HF service on the same card, which resolves versions through the registry.
-    Without this, the 4090 path answered "model version not found" for any trained model."""
-
-    def __init__(self, primary: "SglangService", url: str) -> None:
-        self.primary = primary
-        self.url = url.rstrip("/")
-
-    def _own(self, version: str | None) -> bool:
-        return version == self.primary.version
-
-    def _post(self, path: str, body: dict[str, Any], timeout: float = 600) -> dict[str, Any]:
-        request = Request(f"{self.url}{path}", data=json.dumps(body).encode(),
-                          headers={"Content-Type": "application/json"}, method="POST")
-        try:
-            with urlopen(request, timeout=timeout) as response:
-                return json.loads(response.read())
-        except HTTPError as exc:
-            if exc.code == 404:
-                raise ModelVersionNotFoundError(body.get("model_version", "")) from exc
-            raise RuntimeError(f"fallback model service returned HTTP {exc.code}") from exc
-
-    def _remote_health(self) -> dict[str, Any]:
-        try:
-            with urlopen(f"{self.url}/health", timeout=5) as response:
-                return json.loads(response.read())
-        except (OSError, ValueError):
-            return {}
-
-    def infer(self, request: InferenceRequest) -> InferenceResponse:
-        if self._own(request.model_version):
-            return self.primary.infer(request)
-        from alvarezgui.model_http import HttpModelService
-
-        return HttpModelService(self.url, request.timeout_ms / 1000).infer(request)
-
-    def health(self) -> dict[str, Any]:
-        # The console refuses to delete a loaded version, so report what either backend holds.
-        health, remote = self.primary.health(), self._remote_health()
-        for key in ("loaded_versions", "offline_versions"):
-            health[key] = sorted(set(health.get(key, [])) | set(remote.get(key, [])))
-        return health
-
-    def load(self, version: str) -> None:
-        self.primary.load(version) if self._own(version) else self._post("/internal/v1/model/load",
-                                                                         {"model_version": version})
-
-    def unload(self, version: str) -> bool:
-        if self._own(version):
-            return self.primary.unload(version)
-        return bool(self._post("/internal/v1/model/unload", {"model_version": version}).get("unloaded"))
-
-    def unload_all(self) -> list[str]:
-        remote = self._post("/internal/v1/model/unload", {}).get("unloaded", [])
-        return self.primary.unload_all() + list(remote)
-
-    def delete(self, version: str, checkpoint_path: str | None = None) -> bool:
-        if not self._own(version):
-            try:
-                self._post("/internal/v1/model/unload", {"model_version": version})
-            except ModelVersionNotFoundError:
-                pass  # never loaded there
-        return self.primary.delete(version, checkpoint_path)
-
-    def merge(self, version: str, target: str) -> str:
-        if self._own(version):
-            return self.primary.merge(version, target)
-        return self._post("/internal/v1/model/merge", {"model_version": version, "target_version": target},
-                          timeout=3600)["checkpoint"]
-
-
 class Dispatcher:
     """One endpoint for an evaluation's models: each request goes to its ``model_version``'s service."""
 
@@ -547,11 +417,6 @@ def run(work: Path) -> None:
             url = _start(path, work / "sglang.log", current, memory=memory,
                          extra=tuple(spec.get("sglang_args", ())))  # e.g. --enable-deterministic-inference
             services[version] = SglangService(version, path, url, spec.get("output_format"))
-            # Where merge()/delete() write and what they may remove; the console's merge and delete
-            # need it, the same way the HF service gets --checkpoint-root.
-            root = spec.get("checkpoint_root")
-            if root:
-                services[version].checkpoint_root = Path(root)
             print(f"serving {version} from {path} via sglang at {url}", flush=True)
         if hf:
             service = MiniCPMService(_static_resolver(hf), max_loaded=len(hf),
@@ -572,14 +437,12 @@ def run(work: Path) -> None:
     for process in current:
         threading.Thread(target=watch, args=(process,), daemon=True).start()
     service = next(iter(services.values())) if len(services) == 1 else Dispatcher(services)
-    if spec.get("fallback_url") and isinstance(service, SglangService):
-        service = Fallback(service, spec["fallback_url"])
     if resident:
         if not isinstance(service, SglangService):
             (work / "FAILED").write_text("a resident rollout service needs exactly one sglang model\n")
             stop()
         service = ResidentService(service)
         threading.Thread(target=watch_swaps, args=(work, service), daemon=True).start()
-    # A pod takes a free port and publishes it in ready.json; a systemd-managed service needs a fixed one.
-    serve(service, spec.get("host", "0.0.0.0"), spec.get("port", 0),  # type: ignore[arg-type]
+    # A pod takes a free port and publishes it in ready.json.
+    serve(service, "0.0.0.0", 0,  # type: ignore[arg-type]
           token=(work / "token").read_text().strip(), ready_file=work / "ready.json")
