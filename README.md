@@ -1,28 +1,42 @@
 # AlvarezGUI
 
-AlvarezGUI 是一个 GUI Agent 训练与评测平台：在隔离的 Android 沙箱里运行任务，用视觉语言模型（MiniCPM-V、Qwen3-VL）看截图、出动作，记录完整轨迹，再用这些轨迹做 SFT 和在线强化学习（GRPO、DAPO、Dr. GRPO、GiGPO），训练后自动评测。
+AlvarezGUI 是一个 GUI Agent 训练与评测平台：在隔离的 Android 沙箱里跑 AndroidWorld 任务，用视觉语言模型（MiniCPM-V、Qwen3-VL、Qwen3.6）看截图、输出一个 JSON 动作，记录完整轨迹，再用这些轨迹做 SFT 和在线强化学习（GRPO、DAPO、Dr. GRPO、GiGPO），训练后自动在留出的评测题上打分。
 
-下面是一次完整的推箱子轨迹，来自线上评测 `eval_38c32047…`（2026-11-23）。关卡是 `sokoban-validation` 的 validation-006，模型是候选 `sokoban-sd1-merged`，运行在 Firecracker 上，用 H800 推理，temperature 0。模型 5 步通关。
+主任务是 [AndroidWorld](https://github.com/google-research/android_world)：84 道跨 20 多个真实 App 的题（Expense、Markor、Simple Calendar、Tasks、Retro、Vlc、Audio Recorder、Sports Tracker、系统设置……），另附一个同构的 18 题简单子集用于快速看信号。每个任务自带 `is_successful` 判分，平台只读这个 oracle，不自己编标准。
 
-| 第 0 步 | 第 1 步 | 第 2 步 | 第 3 步 | 第 4 步 | 结束 |
-|---|---|---|---|---|---|
-| ![](docs/images/sokoban-v006-step0.png) | ![](docs/images/sokoban-v006-step1.png) | ![](docs/images/sokoban-v006-step2.png) | ![](docs/images/sokoban-v006-step3.png) | ![](docs/images/sokoban-v006-step4.png) | ![](docs/images/sokoban-v006-final.png) |
-| 左 ◀ | 左 ◀ | 左 ◀ | 下 ▼ | 下 ▼ | Sokoban complete |
+下面是一次完整的 AndroidWorld 轨迹，来自线上评测 `eval_80db30ea…`（2026-12-03，`android_world-eval`，temperature 0，50 步上限）。模型是 SFT 候选 `run_sft_teacher-v4-thought_20261203-020528-final`，任务是「在 Simple Calendar Pro 里删掉 2023-10-17 04:00 标题为 Call with the Team 的事件」。8 步完成；第 1 步进错了页面，模型自己返回重来。
 
-每张图都是 Android 沙箱的真实截图（720×1280），也就是模型在这一步看到的输入。模型只看截图，下表里的棋盘文字来自 fixture 的无障碍文本，只用于核对（`@` 玩家、`$` 箱子、`.` 目标、`*` 箱子在目标上、`#` 墙）。
-
-| 步 | 动作前棋盘 | 模型原始输出 | 动作 |
+| 第 0 步 | 第 1 步 | 第 2 步 | 第 3 步 |
 |---|---|---|---|
-| 0 | `#___@__#` `#$____##` `#______#` `#._____#` | `{"type":"tap","x":176,"y":980}` | 左 |
-| 1 | `#__@___#` `#$____##` `#______#` `#._____#` | `{"type":"tap","x":176,"y":980}` | 左 |
-| 2 | `#_@____#` `#$____##` `#______#` `#._____#` | `{"type":"tap","x":176,"y":980}` | 左 |
-| 3 | `#@_____#` `#$____##` `#______#` `#._____#` | `{"type":"tap","x":360,"y":980}` | 下（推箱子） |
-| 4 | `#______#` `#@____##` `#$_____#` `#._____#` | `{"type":"tap","x":360,"y":980}` | 下（推到目标） |
+| ![](docs/images/aw-delete-event-step0.png) | ![](docs/images/aw-delete-event-step1.png) | ![](docs/images/aw-delete-event-step2.png) | ![](docs/images/aw-delete-event-step3.png) |
+| 月视图，打开 10-17 | 走错，返回月视图 | 重开 10-17 | 打开 04:00 事件核对标题 |
+
+| 第 4 步 | 第 5 步 | 第 6 步 | 第 7 步 |
+|---|---|---|---|
+| ![](docs/images/aw-delete-event-step4.png) | ![](docs/images/aw-delete-event-step5.png) | ![](docs/images/aw-delete-event-step6.png) | ![](docs/images/aw-delete-event-step7.png) |
+| 进入编辑页 | 点垃圾桶 | 确认删除 | 事件已消失，输出 terminate |
+
+每张图都是 Firecracker 沙箱里 1080×2400 的真实截图（缩略显示），也就是模型这一步看到的输入。下表是模型每个 JSON 动作的原文：
+
+| 步 | 模型原始输出 | 动作 |
+|---|---|---|
+| 0 | `{"thought":"Month view. Open October 17 to see the 4h event.","type":"tap","x":355,"y":600}` | 打开 10-17 |
+| 1 | `{"thought":"October 17 is empty. Go back to the month view to find the event.","type":"back"}` | 返回 |
+| 2 | `{"thought":"Month view. Open October 17 to see the 4h event.","type":"tap","x":355,"y":576}` | 重开 10-17 |
+| 3 | `{"thought":"October 17 shows Call with the Team at 04:00. Open it to confirm the title.","type":"tap","x":500,"y":200}` | 打开事件 |
+| 4 | `{"thought":"Call with the Team at 04:00-04:15 has the correct title. Open it to delete.","type":"tap","x":500,"y":200}` | 进入编辑 |
+| 5 | `{"thought":"Edit Event for Call with the Team. Tap the trash icon to delete.","type":"tap","x":726,"y":61}` | 点垃圾桶 |
+| 6 | `{"thought":"Deletion confirmation dialog. Tap Yes.","type":"tap","x":761,"y":519}` | 确认 |
+| 7 | `{"thought":"Call with the Team is gone. The task is done.","type":"terminate","reason":"done"}` | 结束 |
+
+坐标是归一化到 0..999 的，与设备分辨率无关。模型只输出这一个 JSON，平台严格解析，不合法就整条 episode 记为 `invalid_output` 而不是替它修。
 
 - [整体架构](#整体架构)
 - [功能](#功能)
 - [快速开始](#快速开始)
 - [使用教程](#使用教程)
+- [数据从哪来](#数据从哪来)
+- [训练设计](#训练设计)
 - [策略优化算法](#策略优化算法)
 - [Firecracker 优化](#firecracker-优化)
 - [Firecracker 与 Docker 对比](#firecracker-与-docker-对比)
@@ -47,13 +61,14 @@ flowchart LR
         FCW["Consumer"] --> VM["Android microVM × N"]
     end
 
-    subgraph GPU["4090 主机（10.157.155.124）"]
-        DW["Docker worker"] --> RD["Redroid 容器 × N"]
-        Model["模型服务<br/>MiniCPM-V / Qwen3-VL"]
-        TA["训练 agent"]
+    subgraph DK["Docker worker（10.157.155.124，无 KVM）"]
+        DW["Consumer"] --> RD["Redroid 容器 × N"]
     end
 
-    H800["H800 集群<br/>在线 RL：每个 run 常驻训练 worker + sglang rollout<br/>SFT / 评测：按需 Pod"]
+    subgraph H800["H800 集群（launcher 在控制面主机，状态在 CFS）"]
+        Model["模型服务（sglang / HF）<br/>评测 Pod、常驻上线 Pod、rollout 服务"]
+        TA["训练<br/>在线 RL 常驻 worker；SFT、LoRA 合并按需 Pod"]
+    end
 
     Console --> API --> PG
     Sched -- "alvarez:tasks:firecracker" --> Redis
@@ -65,7 +80,6 @@ flowchart LR
     FCW --> MinIO
     DW --> MinIO
     TA <--> API
-    API <--> H800
 ```
 
 一个 episode 的执行过程：
@@ -79,15 +93,15 @@ sequenceDiagram
     participant DB as PostgreSQL / MinIO
     S->>W: 派发任务（Redis Stream，带 lease）
     W->>A: create（模板克隆约 1 秒）
-    W->>A: initialize_task（打开 fixture 页面）
+    W->>A: 打开任务对应的 App 和页面（seed 决定初始状态）
     loop 每一步，直到完成或到步数上限
         W->>A: 截图
-        W->>M: 截图 + 指令
+        W->>M: 截图 + 指令 + 历史动作
         M-->>W: 一个 JSON 动作（tap/swipe/text/back/wait/terminate）
         W->>A: 执行动作
         W->>DB: 记录 step，上传截图
     end
-    W->>A: 检查 oracle（前台包 / 页面完成文字）
+    W->>A: 任务自带的 is_successful 判分
     W->>DB: 写 reward，释放 lease
     W->>A: destroy
 ```
@@ -98,11 +112,11 @@ sequenceDiagram
 |---|---|
 | 任务与调度 | 幂等创建、查询、取消任务；PostgreSQL 持久化 task/episode/step/lease；Redis consumer group 按 backend 分流；lease 超期回收；每个节点的并发上限在控制台调，约 10 秒生效 |
 | Android runtime | **Firecracker**（默认）：microVM、模板快照克隆、pause/resume、snapshot/restore。**Docker**：Redroid 容器，pause/resume，无 snapshot。episode 记录实际使用的 backend，不静默切换 |
-| 任务 | Settings（检查前台包）、商城（检查 `Order complete`）、推箱子（检查 `Sokoban complete`）；推箱子题目集 `sokoban-train`（训练，48 关）、`sokoban-eval`（评测，验证 + 测试共 16 关）；AndroidWorld `android_world-train` / `android_world-eval`（各 84 题，seed 0 / 1000000）。训练只能选训练集，评测（含训练后自动评测）只能选评测集，题数不设上限 |
-| 模型服务 | MiniCPM-V-4.7-1B、Qwen3-VL-8B-Instruct；要求输出单个 JSON 动作，格式错误返回 422；load/unload；LoRA 合并成完整权重；上报每次生成的采样熵。可在 4090 常驻服务上加载，也可单独「上线到 H800」（每个版本一个常驻 Pod，该版本的评测和 rollout 直接复用它），两者互不影响 |
-| SFT | 全参数或 LoRA（rank 16、alpha 32）、视觉 merger、双视图（完整截图 + 棋盘裁剪）、micro-batch、预处理缓存、每 epoch 打乱；H800 上按 epoch 断点续训 |
-| 在线强化学习 | GRPO、DAPO、Dr. GRPO、GiGPO 共用同一套在线 rollout：每轮用上一轮策略在真实沙箱里采样，按算法计算每一步的 advantage 和 loss 权重，PPO-clip 更新；4090 或 H800 训练；H800 上每个 run 常驻一个训练 worker 和一个 sglang rollout 服务，每轮热更新权重，pod 挂了由 livenessProbe 原地重启或 launcher 重建；运行错误用同一 seed 重试最多 3 次；支持 LoRA、micro-batch 和预处理缓存。见[策略优化算法](#策略优化算法) |
-| 评测 | 选模型（可多选）、runtime、推理资源（4090 常驻，或 H800 每个模型一个按需 Pod，哪个模型先就绪就先跑；MiniCPM-V 和 Qwen3-VL 都走 sglang）、单题或题目集，逐题记录成功、步数和输出格式 |
+| 任务 | **AndroidWorld**：`android_world-train` / `android_world-eval`（各 84 题），`android_world-eval-easy`（复杂度 ≤1.2 且是操作题的 18 题子集，用于快速看信号）。另有三个 fixture 任务用于 runtime 和调度冒烟：Settings（检查前台包）、商城（检查 `Order complete`）、推箱子（检查 `Sokoban complete`，题目集 `sokoban-train` 48 关 / `sokoban-eval` 16 关）。训练只能选训练集，评测（含训练后自动评测）只能选评测集 |
+| 模型服务 | 四个基座：MiniCPM-V-4.7-1B、Qwen3-VL-8B-Instruct、Qwen3.6-35B-A3B、MiniCPM-V-4.7-35B-A3B。要求输出单个 JSON 动作，格式错误返回 422；load/unload；LoRA 合并成完整权重（H800 按需 Pod）；上报每次生成的采样熵。全部跑在 H800：评测按模型起 Pod，也可「上线到 H800」常驻（每个版本一个 Pod，该版本的评测、rollout 和设备实验室直接复用它）。按模型权重大小自动申请卡数，35B 用 2 张 |
+| SFT | 全参数或 LoRA（rank 16、alpha 32，覆盖全部语言注意力层，converter/merger 全量训练）、micro-batch、预处理缓存、每 epoch 打乱、按 epoch 断点续训、可选训练顶部 N 层。见 [docs/sft.md](docs/sft.md) |
+| 在线强化学习 | GRPO、DAPO、Dr. GRPO、GiGPO 共用同一套在线 rollout：每轮用上一轮策略在真实沙箱里采样，按算法计算每一步的 advantage 和 loss 权重，PPO-clip 更新；在 H800 训练，每个 run 常驻一个训练 worker 和一个 sglang rollout 服务，每轮热更新权重，pod 挂了由 livenessProbe 原地重启或 launcher 重建；运行错误用同一 seed 重试最多 3 次。见 [docs/rl.md](docs/rl.md) |
+| 评测 | 选模型（可多选）、runtime、H800 推理（每个模型一个按需 Pod，哪个模型先就绪就先跑）、单题或题目集，逐题记录成功、步数和输出格式 |
 | 模型与数据管理 | 模型 / LoRA / checkpoint 三类分开管理，每个实验一个正式模型；离线轨迹数据集注册；截图存 MinIO，每日按引用 GC |
 
 ## 快速开始
@@ -116,7 +130,7 @@ cp .env.example .env
 # 2. 基础服务：PostgreSQL :15432、Redis :16379、MinIO :19000
 docker compose up -d
 
-# 3. 按顺序执行 migrations/001_*.sql … 013_*.sql（已有环境只执行新的）
+# 3. 按顺序执行 migrations/001_*.sql … 019_*.sql（已有环境只执行新的）
 
 # 4. Python 环境与服务
 uv sync
@@ -132,7 +146,7 @@ uv sync
 | `ALVAREZ_SERVER_MODE` | `all`（默认，控制面 + worker）、`control_plane`、`worker` |
 | `RUNTIME_BACKEND` | 本 worker 消费的 backend：`firecracker` 或 `docker` |
 | `ALVAREZ_SCHEDULER_BACKENDS` | 控制面调度哪些 backend，如 `firecracker,docker` |
-| `MODEL_BACKEND` / `MODEL_SERVICE_URL` | `http` 指向真实模型服务；`fake_policy` 只用于测试 |
+| `MODEL_BACKEND` | `http`：每个任务用它的 H800 模型服务（评测 Pod、rollout 服务或常驻上线 Pod），没有时任务等待；`fake_policy` 只用于测试 |
 | `FIRECRACKER_TEMPLATE_ENABLED` | 默认 `true`：有模板就克隆启动，没有就冷启动 |
 | `SANDBOX_CAPACITY` | 节点默认并发，控制台可覆盖 |
 
@@ -146,7 +160,9 @@ Firecracker 首次使用前先制作模板（约 2.5 分钟，worker 运行时�
 
 ## 使用教程
 
-控制台有五个栏目：资源、数据管理、训练、评测、轨迹，另有一页内置教程。
+控制台有六个栏目：资源总览、数据管理、训练实验、模型评测、真机实测，另有一页内置教程（渲染的就是本文件）。
+
+真机实测栏目从 sandbox 启动一台可交互的 Android 手机：在网页画面上直接点击 / 拖动 / 输入文本操作，或选一个已上线的模型、填 prompt 让它自动执行并逐步回放。会话存活于本节点进程内（`/api/v1/devices/*`），不入库，平台重启即失；每节点最多 4 台，用完手动销毁。
 
 ```mermaid
 flowchart LR
@@ -159,38 +175,47 @@ flowchart LR
 
 ### 1. 准备模型与数据
 
-- **资源**页：查看各节点心跳、并发上限、运行中的 sandbox；模型分"模型""LoRA""Checkpoint"三栏。LoRA 可以一键合并成完整权重（`POST /api/v1/model-versions/{v}/merge`）。每行的"H800"列单独提供"上线到 H800"：给这个版本起一个常驻 Pod（占卡，直到手动下线），此后它的评测和 rollout 直接复用这个服务，不再为每次评测单独部署；与 4090 常驻服务上的"上线 / 下线"互不影响。
-- **数据管理**页：查看离线轨迹数据集和题目集。SFT 数据来自 BFS 求解器给出的最短路径，并在真实 Android 上逐步核对过棋盘和 reward。
+- **资源**页：查看各节点心跳、并发上限、运行中的 sandbox；模型分「模型」「LoRA」「Checkpoint」三栏。LoRA 可以一键合并成完整权重（`POST /api/v1/model-versions/{v}/merge`，launcher 起一个 H800 Pod 合并到 CFS `alvarez-checkpoints/merged/`，完成后自动注册）。每行的「上线到 H800」给这个版本起一个常驻 Pod（占卡，直到手动下线），此后它的评测、rollout 和设备实验室直接复用这个服务。
+- **数据管理**页：查看离线轨迹数据集和题目集，能逐条看截图和对应的 prompt / 目标输出。当前数据集的构成见[数据从哪来](#数据从哪来)。
 
 ### 2. 新建训练
 
-在**训练**页展开"新建训练"，或在已有实验上点"复用配置"：
+在**训练实验**页展开「新建训练实验」，或在已有实验上点「复用配置」：
 
 | 字段 | 说明 |
 |---|---|
 | 算法 | `sft`，或在线策略算法 `grpo`、`dapo`、`dr_grpo`、`gigpo`（区别见[策略优化算法](#策略优化算法)） |
 | 基础模型 | 必须与算法兼容，不兼容时创建时就会被拒绝 |
-| 训练资源 | `4090`（一次只跑一个实验）或 `h800`（每个实验一个 Pod，可并行） |
-| SFT 专用 | 数据集、merger、双视图、输出格式、打乱 |
+| SFT 专用 | 数据集、merger、输出格式、打乱 |
 | 在线算法专用 | `train_set`、`tasks_per_round`（1–16）、group 大小、轮数（1–100）、采样 temperature、`clip_epsilon`、runtime；DAPO 另有 `clip_epsilon_high`（默认 0.28） |
 | 通用 | LoRA / 全参数、学习率、epoch、梯度累积、micro-batch、预处理缓存、梯度检查点、seed |
 | `eval_set` | 训练成功后自动在这个题目集上评测 |
 | `checkpoint_every` | 每 N 轮 / N 个 epoch 保留一个 checkpoint |
 
-表单的默认值是推箱子在线 RL 目前最建议的配置，来自最近几个跑通的 H800 实验（`run_a58c3b10…`、`run_39185a4e…`、`run_658aa22c…`）和 11-24 的加速实测：
+SFT 目前在 AndroidWorld 教师数据上最稳的配方（与 `run_sft_teacher-v4-thought_20261203-020528`、`run_sft_teacher-v4-thought_20261204-005858` 一致）：
 
-| 设置 | 默认 | 依据 |
+| 设置 | 值 | 依据 |
 |---|---|---|
-| 算法 / 资源 | Dr. GRPO / H800 | 多步任务里不按轨迹长度归一；H800 每个实验常驻 2 张卡，rollout 用 sglang |
-| 题目 | `sokoban-train` 训练，`sokoban-eval` 自动评测 | 评测题训练时没见过 |
-| 轮数 × 每轮题数 × group | 20 × 8 × 8 | 每轮 64 条 rollout，48 题每题约练 3.3 次（12 × 4 时每题只练 1 次，`eval_d203e261…` 里两个 RL 模型都没超过 SFT）；group 8 比 4 更容易在组内出现成功和失败 |
-| 步数 / 采样 temperature | 20 / 1.0 | 训练题最优解 4–10 步；组内要有 reward 差异 |
-| 微调 / 学习率 | 全参数 / 1e-6 | 1e-7 时 BF16 几乎舍掉全部更新，1e-5 曾破坏输出格式 |
-| 梯度累积 / micro-batch | 16 / 1 | 每轮 4 题时约 20–30 次更新，8 题约翻倍；batch 4 只快 10%，显存接近 80 GB |
-| 预处理缓存 / 梯度检查点 | 开 / 关 | 预处理时间减半；关检查点训练快约 21%，显存 30 GB |
-| 自动评测 | 每题 1 次，temperature 0 | 贪心解码重复结果基本相同 |
+| 数据 / 输出格式 | `teacher-v4-thought` + `thought-action-v1` | 4053 行 / 281 episode，覆盖正式评测 83/84 个任务 |
+| 微调 / 学习率 | LoRA + merger / 5e-5 | 全参数在这个数据量上过拟合；1e-5 到 1e-4 都试过，5e-5 在两个 epoch 后 loss 平稳下降 |
+| epoch / 有效 batch | 2 / 32（gradient_accumulation 32） | 一个 epoch 只有 127 次更新，一个 epoch 不足以收敛；8B 约 1.5 小时，35B 双卡约 1 小时 50 分 |
+| 预处理缓存 / 梯度检查点 | 开 / 开 | 预处理省一半；35B 双卡开着检查点也能跑，8B 上开着更省显存 |
+| 自动评测 | `android_world-eval` 84 题，50 步，temperature 0，每题 1 次 | 与人工评测同一题集，条件一致即可比 |
 
-评测表单默认在 H800 上用 `sokoban-eval`、每题 1 次、20 步、temperature 0。每个输入框下的说明写了它的作用和取值依据。
+同一份 `teacher-v4-thought` 数据、同一套 LoRA + merger 配方，换基座后 `android_world-eval` 84 题的结果（每个基座附它未训练的 base 作对照）：
+
+| 基座 | base | SFT（teacher-v4-thought） | 提升 |
+|---|---|---|---|
+| Qwen3-VL-8B | 7/84 | 15/84 | +8 |
+| Qwen3.6-35B-A3B | 7/84 | **28/84** | +21 |
+
+Qwen3.6-35B-A3B 是目前 AndroidWorld 上最好的学生。两次评测不在同一个评测请求里，跨批次分数只能作参考；但 28 与 15 的差距（13 题）远大于实测的跨天抖动（同一 checkpoint 跨天 17→12），方向可信、精确值不可比。
+
+训练开销：8B 单卡约 1.5 小时；35B 双卡训练约 94 分钟（含预处理与导出共 1 小时 50 分，1.44 样本/秒，loss 0.42 对 8B 的 0.55）。
+
+在线 RL 的表单默认值仍是推箱子时代调出来的（20 轮 × 8 题 × group 8），在 AndroidWorld 上没有同等规模的实测依据，第一次跑请按[策略优化算法](#怎么选)里的判断改：AndroidWorld 的最优解步数中位数远高于推箱子，`max_steps` 建议 50，`tasks_per_round` 建议 8–16（题目集只有 84 题，抽题不重复优先）。
+
+评测表单默认在 H800 上用 `android_world-eval`、每题 1 次、50 步、temperature 0，与训练后自动评测一致。每个输入框下的说明写了它的作用和取值依据。
 
 训练配置是白名单字段，路径和命令只在服务端解析，客户端不能传任意命令。
 
@@ -200,9 +225,17 @@ flowchart LR
 
 ### 4. 评测
 
-在**评测**页展开"新建评测"，选模型（checkpoint 默认折叠，最多 6 个）、runtime、推理资源和题目（单个任务或题目集，最多 48 题）。一次评测最多 2304 个 trial（模型数 × 题数 × 每题次数）。建议主评测用 `temperature=0`，结果可复现，不同模型之间可以直接比较。选 H800 时每个模型一个按需 Pod；已经"上线到 H800"的版本不再起 Pod，直接用它的常驻服务。
+在**模型评测**页展开「新建模型评测」，选模型（checkpoint 默认折叠，最多 6 个）、runtime、推理资源和题目（单个任务或题目集）。一次评测最多 2304 个 trial（模型数 × 题数 × 每题次数）。
 
-### 5. API 示例
+建议主评测用 `temperature=0`，结果可复现，不同模型之间可以直接比较。`temperature=0` 的可复现性只在**同一环境、同一天**内成立：按「今天」生成初始状态的任务跨天后初始画面会变，50 步长轨迹会把微小差异级联放大（同一 v2 checkpoint 跨天两次只有 13/84 动作序列完全一致）。要比较两个模型，把它们放进**同一个评测请求**成对跑；跨天、跨批次的绝对分数只作参考。
+
+选 H800 时每个模型一个按需 Pod；已经「上线到 H800」的版本不再起 Pod，直接用它的常驻服务。
+
+### 5. 真机实测
+
+在**真机实测**页启动一台 sandbox 手机，网页画面上直接点击、拖动即下发 tap / swipe，也可以选一个已上线的模型按生产同款 prompt 自动操作并逐步回放。目前功能还不完整，**准备作为轨迹采集的一种方式，用来补充教师数据**；接口见 `/api/v1/devices*`。
+
+### 6. API 示例
 
 ```bash
 # 创建任务（幂等）
@@ -216,6 +249,34 @@ curl -X POST http://<主机>:8600/api/v1/evaluations -d '{...}'
 
 完整路由见 `src/alvarezgui/app.py`。
 
+## 数据从哪来
+
+AndroidWorld 没有现成的高质量中文/英文操作轨迹，所以 SFT 数据由**教师模型在真实设备上录制**，不是求解器合成、也不是学生自己的 rollout。
+
+```mermaid
+flowchart LR
+    T["教师模型<br/>看截图逐步操作真机"] --> R["teach_android_world.py<br/>每步落盘 trajectory.jsonl + PNG"]
+    P["学生卡住<br/>collect_recoveries.py"] --> R
+    R --> B["build_teacher_dataset.py<br/>拆成 SFT 行、折标点、写 history"]
+    W["build_recovery_windows.py<br/>只保留纠正步和一步后续"] --> B
+    B --> D["teacher-v4-{thought,action}<br/>4053 行 / 281 episode"]
+    D --> G["注册数据集<br/>POST /internal/v1/datasets"]
+```
+
+- **教师录制**：`scripts/teach_android_world.py` 起一台 Firecracker sandbox，教师通过 FIFO 收到截图、发回动作，平台执行并落盘。每步带一句 ≤30 词的 thought；走错时教师自己发 `mistake` 并纠正，`mistake` 步留在 history 里但**不当训练目标**（否则等于教模型犯错）。`scripts/teacher_bench.py` 用 API 模型代替人，评的就是这条真正产数据的流水线。
+- **学生恢复**：`scripts/collect_recoveries.py` 让当前学生模型在训练用的题目上自己跑，检测到连续 3 次相同动作或回到已离开的屏幕就停机，再由教师用 `--resume` 接手。学生的步骤全部标成 `mistake` 进 history，教师目标才进训练。
+- **构建**：`scripts/build_teacher_dataset.py` 丢弃不以 `terminate` 结尾的轨迹（教「中途放弃」）、拒绝超长 thought、把 typographic 标点折成 ASCII（`’` → `'`），并把 `history_steps`（默认 8）写进每一行。教师来源必须用 `--source` 显式标注，否则混进数据集后无法追溯。
+- **版本**：`teacher-v4-thought` = `teacher-v2` 的 4014 行 + 39 行短纠正窗口，共 4053 行 / 281 episode，覆盖正式评测 83/84 个任务；`teacher-v4-action` 同源，只是目标不带 thought，仅登记未训练。数据集的训练/评测 split 见 [docs/sft.md](docs/sft.md)。
+
+硬约束（训练器强制执行，绕过不了）：训练行不能使用评测专用的 seed，否则之后的评测分数全部失效；thought 超过 30 词直接拒绝；`mistake` 行不能当训练目标。
+
+## 训练设计
+
+两份设计文档：
+
+- **[docs/sft.md](docs/sft.md)** — 监督微调：数据契约、prompt 与 loss 掩码、LoRA 配方、多卡、断点续训、checkpoint 元数据、服务与评测。
+- **[docs/rl.md](docs/rl.md)** — 在线强化学习：rollout 采样、reward、advantage 与 loss 权重、常驻 Pod 状态机、失败模式，以及现在还缺什么。
+
 ## 策略优化算法
 
 平台实现了 4 种在线策略优化算法。它们共用同一套流程：每轮从题目集抽题，每题采样 group 大小那么多条 rollout，用 PPO-clip 更新，都没有 KL 项。区别只在两处：每一步（一张截图对应一个动作）的 **advantage** 怎么算，以及每一步在 loss 里的**权重**。实现在 `training_agent.step_advantages`，训练器（`minicpm_training.train`）按每步的 `advantage` 和 `loss_weight` 计算 loss。
@@ -228,7 +289,7 @@ curl -X POST http://<主机>:8600/api/v1/evaluations -d '{...}'
 
 ### 公式对比
 
-记组内第 i 条 rollout 的最终 reward 为 R_i（推箱子通关为 1，否则为 0），步数为 |o_i|，组大小为 G，每步的重要性比为 r_{i,t}。
+记组内第 i 条 rollout 的最终 reward 为 R_i（AndroidWorld 任务的 `is_successful` 为 1 或 0），步数为 |o_i|，组大小为 G，每步的重要性比为 r_{i,t}。
 
 | 算法 | 每步 advantage | 每步 loss 权重 | clip 范围 | 额外机制 |
 |---|---|---|---|---|
@@ -238,12 +299,12 @@ curl -X POST http://<主机>:8600/api/v1/evaluations -d '{...}'
 | **GiGPO** | A_E(i) + ω · A_S(i, t)，ω=1 | 1 / Σ\|o_i\| | [1−ε, 1+ε] | 步骤级优势 A_S：同一组里画面相同的步骤（anchor state）比较折扣回报 γ^(T−t)·R_i，γ=0.95 |
 
 - 训练器把一轮里所有步骤的权重缩放到平均为 1，各步之间的相对权重不变。这样不同算法在同样的学习率下，每次参数更新的幅度相近。
-- GiGPO 的 A_E 和 A_S 都不除 std（论文里的 F_norm = 1）。anchor state 按动作前页面的无障碍文本判断，推箱子里这段文本包含整个棋盘。不用截图哈希是因为状态栏时钟会变，同一个棋盘的截图哈希也会不同。只出现一次的状态没有可比的对象，A_S 为 0。
+- GiGPO 的 A_E 和 A_S 都不除 std（论文里的 F_norm = 1）。anchor state 按动作前页面的无障碍文本判断；推箱子里这段文本包含整个棋盘，AndroidWorld 里是当前页面的控件文本。不用截图哈希是因为状态栏时钟会变，同一页面的截图哈希也会不同。只出现一次的状态没有可比的对象，A_S 为 0。
 - 4 种算法都用 `clip_epsilon` 作为下界。上界默认：DAPO 为 0.28，其余同 `clip_epsilon`（对称）；任何算法都可以用 `clip_epsilon_high` 单独设置上界。
 
 ### 算法组件
 
-训练配置里的下列字段都可以单独设置，留空（`null`）就用所选算法的预设。控制台训练表单在"高级：算法组件"里，默认折叠、全部留空。
+训练配置里的下列字段都可以单独设置，留空（`null`）就用所选算法的预设。控制台训练表单在「高级：算法组件」里，默认折叠、全部留空。
 
 | 字段 | 取值 | GRPO | DAPO | Dr. GRPO | GiGPO |
 |---|---|---|---|---|---|
@@ -258,9 +319,9 @@ curl -X POST http://<主机>:8600/api/v1/evaluations -d '{...}'
 | `step_advantage_gamma`：步级折扣 γ | 0–1，默认 0.95 | – | – | – | 0.95 |
 | `invalid_output_reward`：无效输出轨迹的 reward | −1–0，默认 −0.2 | −0.2 | −0.2 | −0.2 | −0.2 |
 
-- `drop_zero_variance_groups` 和"跳过 advantage 为 0 的步骤"不同：后者所有算法都会做，不影响分母；前者先把整组去掉，再算长度归一化的分母，被去掉的组不会稀释其余组的权重。
-- `overlong` 为 `mask` 时，被屏蔽的 rollout 不训练，但仍计入组内基线；为 `penalty` 时，它的 reward 改成 `overlong_penalty`，再参与基线和训练。这里的"长度"是步数，不是 DAPO 论文里的 token 长度，所以没有实现论文的线性软惩罚。
-- 无效输出指 JSON 不合法，或推箱子里点到 4 个按钮以外。这样的 rollout 在出错那一步结束，这一步也作为训练行，拿这条 rollout 的负 advantage。`invalid_output_reward` 只影响训练，评测的成功率和 reward 不变。
+- `drop_zero_variance_groups` 和「跳过 advantage 为 0 的步骤」不同：后者所有算法都会做，不影响分母；前者先把整组去掉，再算长度归一化的分母，被去掉的组不会稀释其余组的权重。
+- `overlong` 为 `mask` 时，被屏蔽的 rollout 不训练，但仍计入组内基线；为 `penalty` 时，它的 reward 改成 `overlong_penalty`，再参与基线和训练。这里的长度是步数，不是 DAPO 论文里的 token 长度，所以没有实现论文的线性软惩罚。
+- 无效输出指 JSON 不合法（或动作 schema 不符）。这样的 rollout 在出错那一步结束，这一步也作为训练行，拿这条 rollout 的负 advantage。`invalid_output_reward` 只影响训练，评测的成功率和 reward 不变。
 - 组件只对在线算法生效，SFT 设置这些字段会被拒绝。
 - 组合示例：GRPO 加 `loss_normalization=batch_steps` 和 `clip_epsilon_high=0.28`，就是去掉截断过滤和动态采样的 DAPO；Dr. GRPO 加 `step_advantage_omega=1`，接近 GiGPO，只差长度归一化的分母。
 
@@ -274,22 +335,22 @@ flowchart LR
     G -->|"整条 rollout 共用一个 advantage<br/>分不清哪一步走对了"| I["GiGPO<br/>加上相同状态的<br/>步骤级 advantage"]
 ```
 
-- **GRPO**（DeepSeekMath）：每条 rollout 先在内部对步骤求平均，再在组内求平均。问题在于，advantage 为负时，越长的 rollout 每一步分到的惩罚越小。推箱子里，原地乱走直到 24 步上限的 rollout，每一步只受 1/24 的惩罚。
-- **DAPO**：所有步骤直接平均，长 rollout 不再被摊薄。上界放宽到 0.28，让低概率但正确的动作更容易被提高，避免熵塌缩。被步数上限截断的 rollout 可能只是"还没走完"，不当作失败惩罚。论文还有动态采样：丢掉 reward 全相同的组后继续采样，直到 batch 填满。本平台所有算法都会跳过这些组，但没有补采。
+- **GRPO**（DeepSeekMath）：每条 rollout 先在内部对步骤求平均，再在组内求平均。问题在于，advantage 为负时，越长的 rollout 每一步分到的惩罚越小。AndroidWorld 里一次 50 步的失败，每一步只受 1/50 的惩罚。
+- **DAPO**：所有步骤直接平均，长 rollout 不再被摊薄。上界放宽到 0.28，让低概率但正确的动作更容易被提高，避免熵塌缩。被步数上限截断的 rollout 可能只是「还没走完」，不当作失败惩罚。论文还有动态采样：丢掉 reward 全相同的组后继续采样，直到 batch 填满。本平台所有算法都会跳过这些组，但没有补采。
 - **Dr. GRPO**：指出 GRPO 的两个偏差。除以 std 会让 reward 方差小的组（太容易或太难的题）权重偏大。除以 |o_i| 会让错误回答倾向于变长。去掉这两项后，loss 对应带均值基线的 Monte Carlo 策略梯度。
-- **GiGPO**：多步 agent 任务里，整条 rollout 只有一个 reward，同一条里每一步拿到同样的 advantage。如果几条 rollout 经过了同一个棋盘状态，就能比较它们在这个状态下选了不同方向后的回报，单独奖励或惩罚这一步。这一步计算只用已有的 rollout，不需要额外采样。
+- **GiGPO**：多步 agent 任务里，整条 rollout 只有一个 reward，同一条里每一步拿到同样的 advantage。如果几条 rollout 经过了同一个页面状态，就能比较它们在这个状态下选了不同动作后的回报，单独奖励或惩罚这一步。这一步计算只用已有的 rollout，不需要额外采样。AndroidWorld 的重复页面很多（同一个 App 的列表页、详情页），比推箱子更适合这个假设。
 
 ### 怎么选
 
 | 场景 | 推荐 | 原因 |
 |---|---|---|
-| 推箱子这类多步任务（表单默认） | Dr. GRPO | 不按 rollout 长度归一，短的成功轨迹不会被压低权重；advantage 不除 std |
-| 和早期实验对比、作为基线 | GRPO | 实现最简单，最早的几个实验都是它 |
+| AndroidWorld 这类长步数多步任务（默认） | Dr. GRPO | 不按 rollout 长度归一，短的的成功轨迹不会被压低权重；advantage 不除 std |
+| 和早期实验对比、作为基线 | GRPO | 实现最简单 |
 | 题目太简单或太难，很多组的 reward 全相同 | GiGPO，或换题目集 | GRPO、DAPO、Dr. GRPO 会整组跳过这些组，有效样本变少。GiGPO 在都通关的组里仍能区分步数多少。根本办法是让题目难度和模型能力匹配 |
-| `max_steps` 设得偏小，很多 rollout 被截断 | DAPO | 截断过滤不把"没走完"当失败 |
+| `max_steps` 设得偏小，很多 rollout 被截断 | DAPO | 截断过滤不把「没走完」当失败 |
 | 失败 rollout 越来越长、模型学会拖步数 | DAPO 或 Dr. GRPO | 两者都不再按 rollout 长度摊薄惩罚 |
 | 题目难度差异大，不想让 std 放大少数组 | Dr. GRPO | advantage 不除 std |
-| 长 rollout、需要知道是哪一步走错 | GiGPO | 推箱子这类状态会重复出现的任务，最能发挥步骤级 advantage |
+| 长 rollout、需要知道是哪一步走错 | GiGPO | AndroidWorld 的状态会重复出现，最能发挥步骤级 advantage |
 | rollout 之间几乎不会经过相同状态 | 不要用 GiGPO | A_S 几乎全为 0，退化成不除 std 的 GRPO |
 
 **实现与论文的差异**：
@@ -298,7 +359,8 @@ flowchart LR
 - 没有实现 DAPO 的动态采样（补采到满 batch）。reward 全相同的组被跳过或舍弃后不补采，每轮的有效样本数可能少于 `tasks_per_round × group_size`。这一点 4 种算法都一样。
 - DAPO 的 soft overlong punishment 按 token 长度线性扣分，这里没有实现；可以用 `overlong=penalty` 给到 `max_steps` 的 rollout 一个固定的负 reward。
 - 每轮的样本训练 `epochs` 遍，每 `gradient_accumulation` 个样本做一次 optimizer step（默认 1，即每个样本一次）。论文是把一个 batch 切成 mini-batch 更新，两者的更新次数和每次的样本数不同。
-- 4 种算法都还没有在真实在线实验里跑过对比，上表的推荐依据是论文结论和这个任务的特点，不是本平台的实测结果。11-23 的 GiGPO（`run_39185a4e…`）和 Dr. GRPO（`run_a58c3b10…`）在 48 道训练题上都没有超过 SFT 基础模型（`eval_d203e261…`：SFT 69/192，Dr. GRPO 62/192，GiGPO 43/192），当时是 12 轮 × 每轮 4 题，每题只练了 1 次。
+- **在线 RL 到目前只在推箱子 fixture 上跑过对比，AndroidWorld 上还没有同等规模的实测**。11-23 的 GiGPO（`run_39185a4e…`）和 Dr. GRPO（`run_a58c3b10…`）在 48 道训练题上都没有超过 SFT 基础模型（`eval_d203e261…`：SFT 69/192，Dr. GRPO 62/192，GiGPO 43/192），当时是 12 轮 × 每轮 4 题，每题只练了 1 次。上表的推荐依据是论文结论和任务特点，不是 AndroidWorld 上的实测结果。
+- 还有一个硬限制：现有教师数据带 8 步 history，而策略算法目前**不支持带 history 的 checkpoint**（rollout 行不构造 history，训练器会直接拒绝）。要拿 `teacher-v4` 的基座跑在线 RL，得先补上这一段，见 [docs/rl.md](docs/rl.md)。
 
 参考：[DeepSeekMath（GRPO）](https://arxiv.org/abs/2402.03300)、[DAPO](https://arxiv.org/abs/2503.14476)、[Dr. GRPO](https://arxiv.org/abs/2503.20783)、[GiGPO](https://arxiv.org/abs/2505.10978)。
 
@@ -318,7 +380,7 @@ Firecracker 是默认 runtime。下面的优化按上线顺序排列，数字都
 | 16 个 sandbox 占内存 | 约 32 GB | 约 1.9 GB（MemAvailable 减少量） |
 | snapshot→restore 就绪 | 100–111 秒或失败 | 0.47–0.6 秒 |
 | 8 题评测，任务开始 | 4.6–12.1 秒，每秒派发一个 | 5.2–6.2 秒内全部开始 |
-| 推箱子每步 runtime 耗时 | 中位 7.0 秒 | 中位 2.59 秒 |
+| 单步 runtime 耗时（推箱子 fixture 实测） | 中位 7.0 秒 | 中位 2.59 秒 |
 | 8 题评测总耗时 | 232 秒 | 164 秒 |
 
 ```mermaid
@@ -328,6 +390,8 @@ xychart-beta
     y-axis "秒" 0 --> 130
     bar [27, 129, 0.92, 1.81]
 ```
+
+单步耗时那一行是在推箱子 fixture 上测的（动作 + 截图 + UI dump），AndroidWorld 的每步还多一次 App 内部状态查询和 `is_successful` 判分，启动、克隆、内存这些数字与任务无关。
 
 ### 1. device-mapper 快照盘：不再复制 rootfs
 
@@ -374,7 +438,7 @@ flowchart LR
 - **磁盘**：Firecracker 1.14 没有 `drive_overrides`。用 `ip netns exec` 启动时会得到私有挂载命名空间，在里面把自己的 dm 盘 bind mount 到固定占位路径 `rootfs/drive`，宿主机看不到。
 - **内存**：`memory.bin` 按 `MAP_PRIVATE` 映射，没改过的页所有克隆共享页缓存，所以 16 个克隆只多占约 1.9 GB。
 - **时钟**：克隆后 guest 时间停在模板时刻（落后 3–6 分钟），就绪后 `su 0 date @<now>` 校正，偏差 ≤ 0.5 秒。
-- **ADB**：崩溃 sandbox 的 `地址:端口` 会在 host ADB 里卡成 offline 34–80 秒。每个 sandbox 换一个新的宿主机侧端口，0.58 秒就绪。
+- **ADB**：崩溃 sandbox 所在的地址和端口会在 host ADB 里卡成 offline 34–80 秒。每个 sandbox 换一个新的宿主机侧端口，0.58 秒就绪。
 - **模板 id**：对 Firecracker 和内核的 SHA-256、rootfs 路径/大小/mtime、VM 配置取哈希。任何一项变了，旧模板自动不再使用；加载失败就冷启动一次，并在本进程内跳过这个模板。
 - **页缓存预读**：模板不在页缓存时第一个克隆要 36 秒，第一个任务还会超时。worker 启动时后台顺序读一遍模板（约 47 秒），之后第一个克隆 0.64 秒就绪。
 
@@ -418,26 +482,24 @@ flowchart TB
 | snapshot/restore | 支持，restore 0.47–0.6 秒 | 不支持 |
 | 部署位置 | 本机 `10.41.51.215` | 4090 主机（无 KVM） |
 
-### 线上评测对比
+两种 backend 都只负责出截图和把动作打进沙箱，推理统一走 H800，对比的是 runtime 本身。
 
-2026-11-25 两个 backend 在**相同并发**下跑同一配置的评测：`sokoban-validation` 8 题、`sokoban-sd1-merged`、H800 sglang 推理（每个模型一个 pod）、24 步上限、temperature 0。两边并发都设为 4，8 题都分两批跑，比较的是 runtime 本身，不是主机能开多少沙箱。
+### 线上评测对比（历史测量，2026-11-25）
+
+两个 backend 在**相同并发**下跑同一配置的评测：推箱子 8 题、同一个 checkpoint、H800 sglang 推理（每个模型一个 pod）、24 步上限、temperature 0。两边并发都设为 4，8 题都分两批跑，比较的是 runtime 本身，不是主机能开多少沙箱。
 
 | 指标 | Firecracker（本机，4 并发） | Docker（4090 主机，4 并发） |
 |---|---|---|
 | 每步 runtime 耗时（中位，执行动作 + 截图 + UI dump） | 3.18 秒 | 2.66 秒 |
 | 每步模型耗时（中位） | 0.30 秒 | 0.32 秒 |
 | 任务开始到第一步（中位，不含模型） | 3.6 秒 | 3.0 秒 |
-| 两批的开始时间 | 0、60、123–128 秒 | 0、56–60、127 秒 |
 | 第一个任务开始到最后一个结束 | 214 秒 | 200 秒 |
 | 运行错误 | 0/8 | 0/8 |
 | 通关 | 2/8 | 2/8 |
 
-几点说明：
-
 - 同样 4 并发时，Docker 每步略快（2.66 对 3.18 秒），整次评测快 7%（200 对 214 秒）。两边在不同主机上，这部分差异也包含 CPU 和磁盘的不同；Firecracker 的 guest 是 2 vCPU 的 microVM，Docker 是限制 2 核的容器。
-- Firecracker 的优势不在单步速度，而在启动、隔离和并发：模板快照克隆约 1 秒就绪（Docker Redroid 冷启动约 18 秒，见上方能力对比表）；支持 snapshot/restore；本机可以开到 63 个（受 /24 网络池限制），Docker 主机按 14 核 ÷ 每容器 2 核最多 7 个。上表的开始时间里看不出启动差异，因为两边都先等 H800 模型 pod 就绪，沙箱在这段时间里早已准备好。
-- 推理现在不是瓶颈：H800 sglang 每步约 0.3 秒，只占每步耗时的十分之一。2026-11-21 的旧对比用 4090 上串行的 HF 推理，Firecracker 8 并发、Docker 4 并发，混入了并发和推理排队的差异，已经不再使用。
-- 两边截图有像素差异，成功率不能直接比较；这次两边都是 2/8。
+- Firecracker 的优势不在单步速度，而在启动、隔离和并发：模板快照克隆约 1 秒就绪（Docker Redroid 冷启动约 18 秒）；支持 snapshot/restore；本机可以开到 63 个（受 /24 网络池限制），Docker 主机按 14 核 ÷ 每容器 2 核最多 7 个。
+- AndroidWorld 每个 episode 要 20–50 步，沙箱启动时间被步数摊薄，所以 AndroidWorld 的性能瓶颈在步数和推理吞吐，不在启动。这也是训练默认用 Firecracker 的原因：隔离和并发上限，而不是那 0.5 秒。
 
 ### 怎么选
 
@@ -459,23 +521,38 @@ Firecracker 的快照在虚拟机层面保存整台 guest 的内存和设备状�
 | 优化 | 效果 |
 |---|---|
 | 调度批量派发：`Scheduler.run_until_idle()` 每个 tick 派发到队列空或容量满 | 评测、rollout 组的任务同一秒开始，不再每秒一个 |
-| UI dump 复用：`observe` 直接用上一次 `execute` 结尾的 dump | 推箱子每步 `execute + observe` 中位 7.0 → 2.59 秒，整次评测少 29% |
+| UI dump 复用：`observe` 直接用上一次 `execute` 结尾的 dump | 推箱子 fixture 每步 execute + observe 中位 7.0 → 2.59 秒，整次评测少 29% |
 | 刚启动后第一个任务的重试：等 fixture 时 dump 失败继续轮询；Docker `adb root` 被拒重试 30 秒 | Firecracker 冷启动 16 并发 48 个首任务全部成功，Docker 评测 8/8 |
-| H800 SFT：真实 micro-batch、CPU 预处理缓存、关闭梯度检查点 | 吞吐是基线的 4.2 倍（3.0 样本/秒） |
-| Qwen3-VL 改用 sglang（之前走 HF） | 单请求约 0.3 秒、连续批处理；确定性推理下重跑结果一致（HF 换个进程只有 91%）。torch 2.9 时代的 Conv3d 矩阵乘法补丁（19.8 秒 → 5 毫秒）在 torch 2.14+ 下已不需要（Conv3d 0.7–1.8 毫秒），已删除 |
+| H800 SFT：真实 micro-batch、CPU 预处理缓存、关闭梯度检查点 | 吞吐是基线的 4.2 倍（3.0 样本/秒）；当前 8B 配方仍开检查点（长截图下更稳） |
+| Qwen3-VL 改用 sglang（之前走 HF） | 单请求约 0.3 秒、连续批处理；确定性推理下重跑结果一致（HF 换个进程只有 91%）。torch 2.9 时代的 Conv3d 矩阵乘法补丁（19.8 秒 → 5 毫秒）在 torch 2.14+ 下已不需要，已删除 |
 | H800 rollout 改用 sglang（连续批处理） | 每轮 rollout（32 条轨迹）789–1355 秒 → 91–114 秒 |
-| H800 在线 RL 按 run 常驻 pod：训练 worker 常驻、sglang 每轮热更新权重、4090 拷贝改后台 | 每轮固定开销约 11.8 → 1–2 分钟（热更新约 0.5 分钟，训练进程内加载和保存约 0.7 分钟）；第 9 轮规模（约 440 行）一轮约 23 → 约 11 分钟（`run_658aa22c…`，含下面几项训练加速） |
+| H800 在线 RL 按 run 常驻 pod：训练 worker 常驻、sglang 每轮热更新权重 | 每轮固定开销约 11.8 → 1–2 分钟（热更新约 0.5 分钟，训练进程内加载和保存约 0.7 分钟）；第 9 轮规模（约 440 行）一轮约 23 → 约 11 分钟 |
 | H800 训练装 flash-linear-attention + causal-conv1d（线性注意力层的 kernel） | dr_grpo 训练快 35%（Triton 缓存热时 47 → 31 秒 / 32 行） |
 | 在线 RL 关闭梯度检查点、预处理缓存 | 训练快 21%（显存 20 → 30 GB）；old_logprob 与训练共用预处理，预处理时间减半 |
 | 策略 logprob 只对 completion 位置做 fp32 log_softmax | 每行少约 1.3 GB 显存（24.8 万词表 × 约 1300 个 prompt token） |
 | GRPO logprob 按采样 temperature 计算 | T=0.7 时训推 logprob 最大差从 1.57 降到 0.20 |
 | 截图直传 MinIO + 每日按引用 GC | 本地不堆积 PNG，只删 30 天以上且无引用的对象 |
+| 训练 Pod 按模型大小申请卡数：`tensor_parallel_size()` 按权重算 | 1B / 8B 一卡，两个 35B 两卡；SFT、评测、rollout 用同一函数，不会给 35B 只申请一卡然后 OOM |
+| Qwen3.6-35B-A3B 双卡 SFT 冒烟 | 权重加载 6.5 分钟、训练 0.98 样本/秒，loss 0.69 → 0.14；device 0 偶发 allocator 重试 |
 
 ## 已知限制
 
 - worker 的 sandbox 句柄在进程内，worker 重启后不能接管丢失的 sandbox；不承诺 exactly-once。
 - 克隆再做 Full 快照仍会写出全部 2 GB 内存（约 16 秒，慢在机械盘）。
-- 崩溃 sandbox 留下的 ADB offline 条目会在共享 ADB 容器里累积，要重启 `alvarez-adb-host-runtime` 才清掉。
+- 崩溃 sandbox 留下的 ADB offline 条目会在共享 ADB 容器里累积，要重启 adb host runtime 服务才清掉。
 - 模板 6.3 GB，rootfs、内核、Firecracker 或 VM 配置变了要重做；旧模板手动删除，有 sandbox 在用时不能改或删。
 - Docker backend 的 privileged 模式不适合多租户；Docker Desktop 只有配置说明，未在目标平台实测。
-- H800 在线 RL 每个 run 常驻 2 张 H800（训练 worker 一张、sglang rollout 一张），包括空闲阶段，run 结束才释放。H800 是 best-effort 资源，集群会把常驻 pod 挪到别的节点；挪到没有镜像的节点要重新拉镜像（约 5.5 分钟），worker 和 rollout 服务会从当前轮继续。人为卡死触发 livenessProbe 重启、单轮重启超过 5 次让 run 失败，只有单测覆盖，没在集群上实测。所有 H800 Pod 用 `sglang_v0.5.23:base` 镜像，其 sglang 补丁依赖内部实现，换镜像前要重新探测。
+- 推理与训练全部在 H800，没有 GPU 回落路径：H800 排队或被抢占时，评测和训练就等。35B 基座每个 Deployment 至少 2 张卡，一模型一 Pod。
+- 35B 的 SFT 用 `device_map="auto"` 按层均分到两张卡，没有设 `max_memory`；视觉塔和激活集中在 device 0，序列特别长时可能触发 allocator OOM（重试成功，但会变慢）。
+- H800 在线 RL 每个 run 常驻多张 H800（训练 worker + sglang rollout 服务），包括空闲阶段，run 结束才释放。H800 是 best-effort 资源，集群会把常驻 pod 挪到别的节点；挪到没有镜像的节点要重新拉镜像（约 5.5 分钟），worker 和 rollout 服务会从当前轮继续。人为卡死触发 livenessProbe 重启、单轮重启超过 5 次让 run 失败，只有单测覆盖，没在集群上实测。所有 H800 Pod 用 `sglang_v0.5.23:base` 镜像，其 sglang 补丁依赖内部实现，换镜像前要重新探测。
+- AndroidWorld 的分数跨天不可复现，比较模型必须放进同一个评测请求；跨天的绝对分数只作参考。
+- 在线 RL 还没在 AndroidWorld 上验证过，且策略算法目前不支持带 history 的 checkpoint。
+
+## 相关文档
+
+- [docs/sft.md](docs/sft.md) — 监督微调设计：数据契约、loss 掩码、LoRA、多卡、续训、服务与评测。
+- [docs/rl.md](docs/rl.md) — 在线强化学习设计：rollout、reward、advantage、常驻 Pod、失败模式。
+- [docs/firecracker-template-clone.md](docs/firecracker-template-clone.md) — 模板快照克隆的制作与排障记录。
+- [docs/adr/0001-local-environment.md](docs/adr/0001-local-environment.md) — 本机与 H800 的环境约定。
+- [WORKLOG.md](WORKLOG.md) — 按日期的实验记录、测量数字和失败结论。
+- [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) — 交付状态、部署与维护契约。
