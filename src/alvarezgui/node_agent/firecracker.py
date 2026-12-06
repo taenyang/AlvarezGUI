@@ -495,14 +495,20 @@ class FirecrackerAndroidRuntime(AndroidRuntime):
     ) -> bytes:
         # GET (screenshot, health) is idempotent: a 1080x2400 screencap in a 2-vCPU guest among ~30 VMs
         # occasionally passes the timeout, which used to end the trial as a runtime error. POST /input is
-        # never repeated, since a second tap would act twice.
-        attempts = 3 if method == "GET" else 1
+        # never repeated, since a second tap would act twice. A 503 is the bridge saying Android is momentarily
+        # unavailable (seen mid-episode in the Broccoli recipe app); it is retried after a pause too.
+        attempts = 4 if method == "GET" else 1
         for attempt in range(attempts):
             try:
                 return self._screen_bridge_once(method, path, body, sandbox_id=sandbox_id)
             except RuntimeOperationError as exc:
-                if attempt + 1 == attempts or not isinstance(exc.__cause__, (OSError, http.client.HTTPException)):
+                unavailable = str(exc).endswith("returned 503")
+                if attempt + 1 == attempts or not (
+                    unavailable or isinstance(exc.__cause__, (OSError, http.client.HTTPException))
+                ):
                     raise
+                if unavailable:
+                    time.sleep(2 * (attempt + 1))
         raise AssertionError("unreachable")
 
     def _screen_bridge_once(
@@ -557,7 +563,8 @@ class FirecrackerAndroidRuntime(AndroidRuntime):
 
     def _screen_bridge_is_ready(self, sandbox_id: str) -> bool:
         try:
-            return b'"ready":true' in self._screen_bridge_request("GET", "/health", sandbox_id=sandbox_id)
+            # Single shot: _wait_for_guest_ready already polls, so no retry-with-sleep here.
+            return b'"ready":true' in self._screen_bridge_once("GET", "/health", None, sandbox_id=sandbox_id)
         except RuntimeOperationError:
             return False
 

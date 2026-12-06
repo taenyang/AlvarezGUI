@@ -1,6 +1,8 @@
 import asyncio
 import hashlib
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 import uuid
@@ -242,6 +244,32 @@ class ConsoleApiTest(unittest.TestCase):
         for summary in evaluation["summary"]:
             self.assertEqual((summary["scored"], summary["successes"], summary["success_rate"]), (3, 3, 1.0))
             self.assertEqual(summary["format_rate"], 1.0)
+            self.assertEqual((summary["tasks_scored"], summary["tasks_passed"], summary["pass_at_k"]), (1, 1, 1.0))
+
+        # An infrastructure error is rerun with the same seed and counts once, by its last attempt.
+        retry = lambda: json.loads(call(self.app, "POST", f"/api/v1/evaluations/{eval_id}/retry", headers=bearer())[2])
+        self.assertEqual(retry()["retried_trials"], 0)
+        with connect(self.settings) as connection:
+            failed = connection.execute(
+                "SELECT task_id FROM tasks WHERE eval_id = %s AND policy_version = 'base-v1' AND seed = 8", (eval_id,)
+            ).fetchone()["task_id"]
+            connection.execute("UPDATE tasks SET status = 'FAILED', updated_at = CURRENT_TIMESTAMP WHERE task_id = %s",
+                               (failed,))
+            connection.execute("UPDATE episodes SET result = %s WHERE task_id = %s",
+                               (json.dumps({"error": "H800 model service was unavailable for 1800s"}), failed))
+            self.assertEqual(len(ConsoleStore(connection).retry_errored_trials()), 1)  # The scheduler's sweep.
+        self.assertEqual(retry()["retried_trials"], 0)  # The rerun is still queued.
+        rerun = json.loads(call(self.app, "GET", f"/api/v1/evaluations/{eval_id}", headers=bearer())[2])
+        self.assertEqual(rerun["status"], "RUNNING")
+        self.assertEqual(rerun["summary"][0]["trials"], 3)
+        self.assertEqual([(t["seed"], t["attempts"]) for t in rerun["trials"] if t["policy_version"] == "base-v1"],
+                         [(7, 1), (8, 2), (9, 1)])
+        self.drain()
+        rerun = json.loads(call(self.app, "GET", f"/api/v1/evaluations/{eval_id}", headers=bearer())[2])
+        self.assertEqual((rerun["status"], rerun["summary"][0]["successes"], rerun["summary"][0]["scored"]),
+                         ("FINISHED", 3, 3))
+        listed = json.loads(call(self.app, "GET", "/api/v1/evaluations", headers=bearer())[2])
+        self.assertEqual(next(e for e in listed if e["eval_id"] == eval_id)["trials"], 6)
         episode_id = evaluation["trials"][0]["episode_id"]
         _, _, payload = call(self.app, "GET", f"/api/v1/episodes/{episode_id}", headers=bearer())
         episode = json.loads(payload)
@@ -519,7 +547,7 @@ class ConsoleApiTest(unittest.TestCase):
         listed = json.loads(call(self.app, "GET", "/internal/v1/evaluations/h800", headers=bearer())[2])
         # output_format None: each model serves the format it was trained on (a collection run sets it).
         self.assertEqual(listed, [{"eval_id": eval_id, "model_versions": ["base-v1"], "model_endpoint": None,
-                                   "output_format": None, "model_endpoints": {}}])
+                                   "output_format": None, "model_endpoints": {}, "active_versions": ["base-v1"]}])
         detail = json.loads(call(self.app, "GET", f"/api/v1/evaluations/{eval_id}", headers=bearer())[2])
         self.assertEqual((detail["accelerator"], detail["model_ready"]), ("h800", False))
         self.assertNotIn("model_token", detail)
@@ -821,6 +849,22 @@ class ConsoleApiTest(unittest.TestCase):
                 ).fetchone())
             catalog = json.loads(call(app, "GET", "/api/v1/catalog", headers=bearer())[2])
             self.assertNotIn("model-v1", {model["version"] for model in catalog["model_versions"]})
+
+    def test_delete_model_cleans_cfs_checkpoint_without_managed_root(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory, "alvarez-checkpoints/run_cfs/final")
+            checkpoint.mkdir(parents=True)
+            with connect(self.settings) as connection:
+                RegistryStore(connection).register_model(ModelVersionRequest(
+                    version="cfs-v1", base_model="MiniCPM-V", checkpoint_uri=checkpoint.as_uri(), status="READY"
+                ))
+            app = create_app(self.settings.model_copy(update={"checkpoint_cleanup_root": None}))
+            with patch("alvarezgui.app.cfs_checkpoint", return_value=checkpoint):
+                status, _, payload = call(app, "DELETE", "/api/v1/model-versions/cfs-v1", headers=bearer())
+            self.assertEqual((status, json.loads(payload)), (200, {
+                "version": "cfs-v1", "deleted": True, "checkpoint_deleted": True
+            }))
+            self.assertFalse(checkpoint.exists())
 
     def test_delete_model_rejects_references_and_unmanaged_checkpoint(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1479,6 +1523,27 @@ class ConsolePureTest(unittest.TestCase):
             (root / "adapter_config.json").write_text("{}")
             self.assertEqual(agent.register({"run_id": "r", "base_model": "base"}, root, {}, "final"), "r-final")
 
+    @unittest.skipUnless(shutil.which("node"), "Node is required to check the console form wiring")
+    def test_training_form_optimizer_and_protocol_knob_wiring(self) -> None:
+        source = Path(__file__, "../../src/alvarezgui/console/app.js").resolve().read_text()
+        start = source.index("const SHARED_KNOBS")
+        end = source.index("// Shown next", start)
+        javascript = source[start:end] + """
+const assert = require('node:assert/strict');
+for (const [algorithm, keys] of Object.entries(ALGORITHM_KNOBS))
+  assert.equal(keys.filter((key) => key === 'max_grad_norm').length, 1, algorithm);
+assert(ALGORITHM_KNOBS.sft.includes('output_format'));
+assert(ALGORITHM_KNOBS.sft.includes('shuffle'));
+for (const algorithm of ['grpo', 'dapo', 'dr_grpo', 'gigpo']) {
+  assert(!ALGORITHM_KNOBS[algorithm].includes('output_format'));  // Inherited from the rollout checkpoint.
+  assert(!ALGORITHM_KNOBS[algorithm].includes('shuffle'));       // Rollout order is intentional.
+}
+"""
+        subprocess.run([shutil.which("node"), "-e", javascript], check=True, capture_output=True, text=True)
+        self.assertIn('knob("max_grad_norm"', source)
+        self.assertIn('knob("output_format"', source)
+        self.assertIn('knob("shuffle"', source)
+
     def test_training_config_whitelist(self) -> None:
         with self.assertRaises(ValidationError):
             TrainingConfig.model_validate({"base_model_path": "/root"})
@@ -1643,6 +1708,59 @@ class ConsolePureTest(unittest.TestCase):
             infer("missing")
         self.assertEqual(service.health()["requests"], 5)
         self.assertEqual(service.unload_all(), ["c", "b"])
+
+    def _history_rollout(self, episode_id: str, reward: float, outcome: str, steps: int) -> dict:
+        records = []
+        for index in range(steps):
+            records.append({
+                "step_id": index, "done": index == steps - 1,
+                "action": {"type": "tap", "x": index, "y": index + 1, "thought": f"think {index}"},
+                "observation": {"foreground_package": f"com.app.{index}"},
+                "model_output": {"raw_output": json.dumps({"thought": f"think {index}", "type": "tap",
+                                                            "x": index, "y": index + 1})},
+            })
+        return {"episode_id": episode_id, "group_id": "g", "instruction": "Do it.", "reward_total": reward,
+                "outcome": outcome, "step_records": records}
+
+    def test_rollout_rows_reproduce_history_prompt_for_history_checkpoints(self) -> None:
+        from alvarezgui.minicpm_training import _validate_protocol
+        from alvarezgui.policy_output import policy_instruction
+
+        for outcomes in (False, True):
+            with self.subTest(history_outcomes=outcomes), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory)
+                (base / "policy_config.json").write_text(json.dumps({
+                    "output_format": "thought-action-v1", "history_steps": 2, "history_outcomes": outcomes}))
+                cp = MagicMock()
+                agent = TrainingAgent(cp, work_root=base)
+                run = {"run_id": "run_x", "algorithm": "grpo", "base_model": str(base),
+                       "config": {"max_steps": 50, "output_format": "thought-action-v1", "group_size": 2}}
+                rollouts = [self._history_rollout("e1", 1.0, "success", 3),
+                            self._history_rollout("e2", 0.0, "unsuccessful", 1)]
+                rows = agent.rows(run, 0, rollouts)
+                by_step = {row["step_id"]: row for row in rows if row["episode_id"] == "e1"}
+                self.assertEqual(set(by_step), {0, 1, 2})
+                for row in rows:
+                    self.assertEqual(row["history_steps"], 2)
+                    self.assertEqual(row["output_format"], "thought-action-v1")
+                    _validate_protocol(row, "thought-action-v1", history_outcomes=outcomes)
+                # First step has no history; later steps carry the window of prior actions with their thoughts.
+                self.assertEqual(by_step[0]["history"], [])
+                self.assertNotIn("Previous actions", by_step[0]["conversations"][0]["content"])
+                self.assertEqual([a["thought"] for a in by_step[2]["history"]], ["think 0", "think 1"])
+                self.assertIn("Previous actions", by_step[2]["conversations"][0]["content"])
+                self.assertEqual(by_step[2]["conversations"][0]["content"], policy_instruction(
+                    "Do it.", "thought-action-v1", by_step[2]["history"], history_outcomes=outcomes))
+                # Outcome annotations appear only for history_outcomes checkpoints, and never on the
+                # newest action in a step's history (its outcome was not observed when serving asked).
+                last_history = by_step[2]["history"][-1]
+                if outcomes:
+                    self.assertEqual(by_step[2]["history"][0]["foreground"], "com.app.1")
+                    self.assertNotIn("foreground", last_history)
+                    self.assertIn("-> com.app.1", by_step[2]["conversations"][0]["content"])
+                else:
+                    self.assertTrue(all("foreground" not in a for a in by_step[2]["history"]))
+                    self.assertNotIn("com.app", by_step[2]["conversations"][0]["content"])
 
 
 if __name__ == "__main__":

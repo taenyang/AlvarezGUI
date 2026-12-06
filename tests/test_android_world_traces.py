@@ -60,6 +60,36 @@ def test_mistakes_are_history_not_targets_and_half_trajectories_are_dropped() ->
         build({"e": [step(0, done, thought="word " * 31)]}, steps=8, allow_unfinished=False)
 
 
+def test_teacher_terminate_contract_is_checked_before_a_row_is_built() -> None:
+    """Free-text reasons and unanswered questions are rejected with a correction the teacher can send."""
+    import sys
+    from pathlib import Path
+
+    import pytest
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from build_teacher_dataset import build
+    from alvarezgui.node_agent.android_world_tasks import validate_teacher_action
+
+    def episode(instruction, action):
+        row = {"id": "T:1:0", "episode_id": "T:1", "group_id": "T", "step_id": 0,
+               "image": "x.png", "thought": "Verified", "conversations": [
+                   {"role": "user", "content": instruction},
+                   {"role": "assistant", "content": json.dumps(action)}]}
+        return {"T:1": [row]}
+
+    with pytest.raises(ValueError, match='reason="done".*answer'):
+        build(episode("Save the note.", {"type": "terminate", "reason": "Note saved"}), 8, False)
+    with pytest.raises(ValueError, match="non-empty answer"):
+        build(episode("What tasks are due? Answer with titles.",
+                      {"type": "terminate", "reason": "done"}), 8, False)
+    action = validate_teacher_action(
+        {"type": "terminate", "reason": "done", "answer": "Prepare agenda"},
+        "What tasks are due? Answer with titles.")
+    assert action["answer"] == "Prepare agenda"
+    assert build(episode("Save the note.", {"type": "terminate", "reason": "done"}), 8, False)[2]["episodes"] == 1
+
+
 def test_publish_copies_images_and_tags_source_and_screen(tmp_path) -> None:
     """Published rows point at the dataset's own image dir and carry source + real PNG size."""
     import struct

@@ -62,7 +62,7 @@ def harness_hints_enabled(context: dict[str, Any]) -> bool:
     return bool(context.get("eval_id")) and not context.get("run_id")
 
 # ponytail: fixed budget; a replacement H800 serving pod took ~3 minutes on 2026-11-23.
-H800_MODEL_WAIT_SECONDS = 900
+H800_MODEL_WAIT_SECONDS = 1800  # a preempted 35B pod took 17 min to come back (eval_6ef68b45, 12-05)
 H800_MODEL_POLL_SECONDS = 10
 
 

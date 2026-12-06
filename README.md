@@ -4,32 +4,32 @@ AlvarezGUI 是一个 GUI Agent 训练与评测平台：在隔离的 Android 沙�
 
 主任务是 [AndroidWorld](https://github.com/google-research/android_world)：84 道跨 20 多个真实 App 的题（Expense、Markor、Simple Calendar、Tasks、Retro、Vlc、Audio Recorder、Sports Tracker、系统设置……），另附一个同构的 18 题简单子集用于快速看信号。每个任务自带 `is_successful` 判分，平台只读这个 oracle，不自己编标准。
 
-下面是一次完整的 AndroidWorld 轨迹，来自线上评测 `eval_80db30ea…`（2026-12-03，`android_world-eval`，temperature 0，50 步上限）。模型是 SFT 候选 `run_sft_teacher-v4-thought_20261203-020528-final`，任务是「在 Simple Calendar Pro 里删掉 2023-10-17 04:00 标题为 Call with the Team 的事件」。8 步完成；第 1 步进错了页面，模型自己返回重来。
+下面是当前 v8 模型的一次真实成功评测：`eval_988088465f064509a5ba762914d6ec1b`，模型 `run_sft_teacher-v8-thought_20261206-221018-final`，任务是「删掉 Simple Calendar Pro 里 2023-10-17 的全部事件」。完整轨迹 19 步，最终 `reward=1.0`；中途误进了 New Event，模型自己返回并恢复，最后删光 3 个事件。这里截取关键画面，最后一张是终止后的最终截图。
 
-| 第 0 步 | 第 1 步 | 第 2 步 | 第 3 步 |
+| 第 0 步 | 第 2 步 | 第 3 步 | 第 5 步 |
 |---|---|---|---|
-| ![](docs/images/aw-delete-event-step0.png) | ![](docs/images/aw-delete-event-step1.png) | ![](docs/images/aw-delete-event-step2.png) | ![](docs/images/aw-delete-event-step3.png) |
-| 月视图，打开 10-17 | 走错，返回月视图 | 重开 10-17 | 打开 04:00 事件核对标题 |
+| ![](docs/images/aw-v8-delete-events-step00.png) | ![](docs/images/aw-v8-delete-events-step02.png) | ![](docs/images/aw-v8-delete-events-step03.png) | ![](docs/images/aw-v8-delete-events-step05.png) |
+| 月视图，打开 10-17 | 日视图有 3 个事件，尝试找删除入口 | 误进 New Event，返回 | 回到月视图，重新打开事件 |
 
-| 第 4 步 | 第 5 步 | 第 6 步 | 第 7 步 |
+| 第 9 步 | 第 10 步 | 第 11 步 | 最终画面 |
 |---|---|---|---|
-| ![](docs/images/aw-delete-event-step4.png) | ![](docs/images/aw-delete-event-step5.png) | ![](docs/images/aw-delete-event-step6.png) | ![](docs/images/aw-delete-event-step7.png) |
-| 进入编辑页 | 点垃圾桶 | 确认删除 | 事件已消失，输出 terminate |
+| ![](docs/images/aw-v8-delete-events-step09.png) | ![](docs/images/aw-v8-delete-events-step10.png) | ![](docs/images/aw-v8-delete-events-step11.png) | ![](docs/images/aw-v8-delete-events-final.png) |
+| 长按第一个事件 | 出现垃圾桶，点击删除 | 确认删除 | 10-17 已空，输出 terminate |
 
-每张图都是 Firecracker 沙箱里 1080×2400 的真实截图（缩略显示），也就是模型这一步看到的输入。下表是模型每个 JSON 动作的原文：
+这些 1080×2400 的 Firecracker 真实截图就是模型每一步看到的输入。对应的模型原始输出如下：
 
-| 步 | 模型原始输出 | 动作 |
+| 步 | 模型原始输出 | 结果 |
 |---|---|---|
-| 0 | `{"thought":"Month view. Open October 17 to see the 4h event.","type":"tap","x":355,"y":600}` | 打开 10-17 |
-| 1 | `{"thought":"October 17 is empty. Go back to the month view to find the event.","type":"back"}` | 返回 |
-| 2 | `{"thought":"Month view. Open October 17 to see the 4h event.","type":"tap","x":355,"y":576}` | 重开 10-17 |
-| 3 | `{"thought":"October 17 shows Call with the Team at 04:00. Open it to confirm the title.","type":"tap","x":500,"y":200}` | 打开事件 |
-| 4 | `{"thought":"Call with the Team at 04:00-04:15 has the correct title. Open it to delete.","type":"tap","x":500,"y":200}` | 进入编辑 |
-| 5 | `{"thought":"Edit Event for Call with the Team. Tap the trash icon to delete.","type":"tap","x":726,"y":61}` | 点垃圾桶 |
-| 6 | `{"thought":"Deletion confirmation dialog. Tap Yes.","type":"tap","x":761,"y":519}` | 确认 |
-| 7 | `{"thought":"Call with the Team is gone. The task is done.","type":"terminate","reason":"done"}` | 结束 |
+| 0 | `{"thought":"Need to delete all events on Oct 17. Open that day to see them.","type":"tap","x":356,"y":577}` | 打开 10-17 |
+| 2 | `{"thought":"Tap the overflow menu to find Delete.","type":"tap","x":899,"y":61}` | 找删除入口，但点错了 |
+| 3 | `{"thought":"That opened New Event, not the overflow. Tap the back arrow to return.","type":"tap","x":67,"y":61}` | 发现错误并返回 |
+| 5 | `{"thought":"Back on the month view. Tap the first event chip on Oct 17.","type":"tap","x":356,"y":593}` | 重新进入正确事件 |
+| 9 | `{"thought":"Back on day view. Long press the first event to open its context menu.","type":"long_press","x":500,"y":200,"duration_ms":1000}` | 长按事件 |
+| 10 | `{"thought":"Long press opened the detail view, not a context menu. Tap the trash icon at top right.","type":"tap","x":941,"y":61}` | 点击垃圾桶 |
+| 11 | `{"thought":"Deletion confirmation dialog. Tap Yes.","type":"tap","x":779,"y":522}` | 确认删除 |
+| 18 | `{"thought":"Appointment for Annual Report deleted. October 17 is empty, all three events removed. Done.","type":"terminate","reason":"done"}` | 三个事件全部删除，成功结束 |
 
-坐标是归一化到 0..999 的，与设备分辨率无关。模型只输出这一个 JSON，平台严格解析，不合法就整条 episode 记为 `invalid_output` 而不是替它修。
+坐标归一化到 0..999，与设备分辨率无关。模型只输出一个 JSON 动作，平台严格解析，不合法就结束 episode 并记为 `invalid_output`，不会替模型猜测或修复动作。
 
 - [整体架构](#整体架构)
 - [功能](#功能)
@@ -188,30 +188,29 @@ flowchart LR
 | 基础模型 | 必须与算法兼容，不兼容时创建时就会被拒绝 |
 | SFT 专用 | 数据集、merger、输出格式、打乱 |
 | 在线算法专用 | `train_set`、`tasks_per_round`（1–16）、group 大小、轮数（1–100）、采样 temperature、`clip_epsilon`、runtime；DAPO 另有 `clip_epsilon_high`（默认 0.28） |
-| 通用 | LoRA / 全参数、学习率、epoch、梯度累积、micro-batch、预处理缓存、梯度检查点、seed |
+| 通用 | LoRA / 全参数、学习率、epoch、梯度累积、梯度裁剪（`max_grad_norm`）、micro-batch、预处理缓存、梯度检查点、seed |
 | `eval_set` | 训练成功后自动在这个题目集上评测 |
 | `checkpoint_every` | 每 N 轮 / N 个 epoch 保留一个 checkpoint |
 
-SFT 目前在 AndroidWorld 教师数据上最稳的配方（与 `run_sft_teacher-v4-thought_20261203-020528`、`run_sft_teacher-v4-thought_20261204-005858` 一致）：
+SFT 当前最稳的 AndroidWorld 配方是 `run_sft_teacher-v8-thought_20261206-221018`：
 
 | 设置 | 值 | 依据 |
 |---|---|---|
-| 数据 / 输出格式 | `teacher-v4-thought` + `thought-action-v1` | 4053 行 / 281 episode，覆盖正式评测 83/84 个任务 |
-| 微调 / 学习率 | LoRA + merger / 5e-5 | 全参数在这个数据量上过拟合；1e-5 到 1e-4 都试过，5e-5 在两个 epoch 后 loss 平稳下降 |
-| epoch / 有效 batch | 2 / 32（gradient_accumulation 32） | 一个 epoch 只有 127 次更新，一个 epoch 不足以收敛；8B 约 1.5 小时，35B 双卡约 1 小时 50 分 |
-| 预处理缓存 / 梯度检查点 | 开 / 开 | 预处理省一半；35B 双卡开着检查点也能跑，8B 上开着更省显存 |
-| 自动评测 | `android_world-eval` 84 题，50 步，temperature 0，每题 1 次 | 与人工评测同一题集，条件一致即可比 |
+| 数据 / 输出格式 | `teacher-v8-thought` + `thought-action-v1` | 8498 行 / 504 episode；多轮教师录制与 recovery，压缩 Recipe、提高短任务权重 |
+| 微调 / 学习率 | LoRA + merger / 5e-5 | 语言注意力 LoRA，视觉-语言 merger 全量训练 |
+| epoch / 有效 batch | 2 / 32（gradient_accumulation 32） | 16996 个 sample step、532 次更新 |
+| 梯度裁剪 | `max_grad_norm=1.0` | 未裁剪的同数据训练在约 14k 步发生梯度爆炸，最终仅 1/84；裁剪后 raw grad norm 最大 4.55，后段 loss 继续下降 |
+| checkpoint | `checkpoint_every=1` | 保留 epoch-1 和 final，避免只留训坏的最终模型 |
+| 预处理缓存 / 梯度检查点 | 开 / 开 | 本次训练 11597 秒，含预处理与导出 13297 秒，2 张 H800 |
+| 评测 | `android_world-eval` 84 题，50 步，temperature 0 | 对比模型必须放进同一个评测请求 |
 
-同一份 `teacher-v4-thought` 数据、同一套 LoRA + merger 配方，换基座后 `android_world-eval` 84 题的结果（每个基座附它未训练的 base 作对照）：
+最新 v8 评测 `eval_988088465f064509a5ba762914d6ec1b` 覆盖 84 题 × seed 0–2，共 252 trial，基础设施错误 0：
 
-| 基座 | base | SFT（teacher-v4-thought） | 提升 |
-|---|---|---|---|
-| Qwen3-VL-8B | 7/84 | 15/84 | +8 |
-| Qwen3.6-35B-A3B | 7/84 | **28/84** | +21 |
+| 模型 | pass@1 | pass@3 | 非法输出 |
+|---|---:|---:|---:|
+| **`run_sft_teacher-v8-thought_20261206-221018-final`** | **106/252（42.1%）** | **47/84（56.0%）** | 2 |
 
-Qwen3.6-35B-A3B 是目前 AndroidWorld 上最好的学生。两次评测不在同一个评测请求里，跨批次分数只能作参考；但 28 与 15 的差距（13 题）远大于实测的跨天抖动（同一 checkpoint 跨天 17→12），方向可信、精确值不可比。
-
-训练开销：8B 单卡约 1.5 小时；35B 双卡训练约 94 分钟（含预处理与导出共 1 小时 50 分，1.44 样本/秒，loss 0.42 对 8B 的 0.55）。
+未训练的 **Qwen3.6-35B-A3B base 基线为 7/84**（`eval_458328d6…`）。base 与 v8 不在同一个评测请求中，只保留作基座能力参照，不直接计算提升幅度。v8 在 System 上为 12/12、SportsTracker 为 9/18；SimpleCalendar 为 25/51、SaveCopy 为 0/3，后续应针对弱家族补数据，而不是只增加总行数。
 
 在线 RL 的表单默认值仍是推箱子时代调出来的（20 轮 × 8 题 × group 8），在 AndroidWorld 上没有同等规模的实测依据，第一次跑请按[策略优化算法](#怎么选)里的判断改：AndroidWorld 的最优解步数中位数远高于推箱子，`max_steps` 建议 50，`tasks_per_round` 建议 8–16（题目集只有 84 题，抽题不重复优先）。
 
@@ -259,14 +258,15 @@ flowchart LR
     P["学生卡住<br/>collect_recoveries.py"] --> R
     R --> B["build_teacher_dataset.py<br/>拆成 SFT 行、折标点、写 history"]
     W["build_recovery_windows.py<br/>只保留纠正步和一步后续"] --> B
-    B --> D["teacher-v4-{thought,action}<br/>4053 行 / 281 episode"]
-    D --> G["注册数据集<br/>POST /internal/v1/datasets"]
+    B --> R["多轮教师录制与 recovery<br/>Recipe 去重 + 短任务配比"]
+    R --> V8["teacher-v8-thought<br/>8498 行 / 504 episode"]
+    V8 --> G["注册数据集<br/>POST /internal/v1/datasets"]
 ```
 
 - **教师录制**：`scripts/teach_android_world.py` 起一台 Firecracker sandbox，教师通过 FIFO 收到截图、发回动作，平台执行并落盘。每步带一句 ≤30 词的 thought；走错时教师自己发 `mistake` 并纠正，`mistake` 步留在 history 里但**不当训练目标**（否则等于教模型犯错）。`scripts/teacher_bench.py` 用 API 模型代替人，评的就是这条真正产数据的流水线。
 - **学生恢复**：`scripts/collect_recoveries.py` 让当前学生模型在训练用的题目上自己跑，检测到连续 3 次相同动作或回到已离开的屏幕就停机，再由教师用 `--resume` 接手。学生的步骤全部标成 `mistake` 进 history，教师目标才进训练。
 - **构建**：`scripts/build_teacher_dataset.py` 丢弃不以 `terminate` 结尾的轨迹（教「中途放弃」）、拒绝超长 thought、把 typographic 标点折成 ASCII（`’` → `'`），并把 `history_steps`（默认 8）写进每一行。教师来源必须用 `--source` 显式标注，否则混进数据集后无法追溯。
-- **版本**：`teacher-v4-thought` = `teacher-v2` 的 4014 行 + 39 行短纠正窗口，共 4053 行 / 281 episode，覆盖正式评测 83/84 个任务；`teacher-v4-action` 同源，只是目标不带 thought，仅登记未训练。数据集的训练/评测 split 见 [docs/sft.md](docs/sft.md)。
+- **版本**：Console 只保留当前 `teacher-v8-thought`。它由多轮教师正例与 recovery 构成，包含 51 条 r4 Kimi 教师成功 episode；Recipe 每题最多保留 3 条差异性正例，Tasks、SportsTracker、Notes、System、AudioRecorder、SaveCopy 的行 ×2，最终 8498 行 / 504 episode。共享图片仍保留在早期 `teacher-v2/images`，旧数据注册、模型 checkpoint 和冗余 JSON 已清理。数据集的训练/评测 split 见 [docs/sft.md](docs/sft.md)。
 
 硬约束（训练器强制执行，绕过不了）：训练行不能使用评测专用的 seed，否则之后的评测分数全部失效；thought 超过 30 词直接拒绝；`mistake` 行不能当训练目标。
 
@@ -360,7 +360,7 @@ flowchart LR
 - DAPO 的 soft overlong punishment 按 token 长度线性扣分，这里没有实现；可以用 `overlong=penalty` 给到 `max_steps` 的 rollout 一个固定的负 reward。
 - 每轮的样本训练 `epochs` 遍，每 `gradient_accumulation` 个样本做一次 optimizer step（默认 1，即每个样本一次）。论文是把一个 batch 切成 mini-batch 更新，两者的更新次数和每次的样本数不同。
 - **在线 RL 到目前只在推箱子 fixture 上跑过对比，AndroidWorld 上还没有同等规模的实测**。11-23 的 GiGPO（`run_39185a4e…`）和 Dr. GRPO（`run_a58c3b10…`）在 48 道训练题上都没有超过 SFT 基础模型（`eval_d203e261…`：SFT 69/192，Dr. GRPO 62/192，GiGPO 43/192），当时是 12 轮 × 每轮 4 题，每题只练了 1 次。上表的推荐依据是论文结论和任务特点，不是 AndroidWorld 上的实测结果。
-- 还有一个硬限制：现有教师数据带 8 步 history，而策略算法目前**不支持带 history 的 checkpoint**（rollout 行不构造 history，训练器会直接拒绝）。要拿 `teacher-v4` 的基座跑在线 RL，得先补上这一段，见 [docs/rl.md](docs/rl.md)。
+- 带 history 的 checkpoint 已可用于在线 RL：rollout 训练行按采样 checkpoint 的 `output_format`、`history_steps` 和 `history_outcomes` 重建 prompt，训练时再从实际 rollout 行继承输出格式，保证 train/serve 协议一致。实现与限制见 [docs/rl.md](docs/rl.md)。
 
 参考：[DeepSeekMath（GRPO）](https://arxiv.org/abs/2402.03300)、[DAPO](https://arxiv.org/abs/2503.14476)、[Dr. GRPO](https://arxiv.org/abs/2503.20783)、[GiGPO](https://arxiv.org/abs/2505.10978)。
 
@@ -546,7 +546,7 @@ Firecracker 的快照在虚拟机层面保存整台 guest 的内存和设备状�
 - 35B 的 SFT 用 `device_map="auto"` 按层均分到两张卡，没有设 `max_memory`；视觉塔和激活集中在 device 0，序列特别长时可能触发 allocator OOM（重试成功，但会变慢）。
 - H800 在线 RL 每个 run 常驻多张 H800（训练 worker + sglang rollout 服务），包括空闲阶段，run 结束才释放。H800 是 best-effort 资源，集群会把常驻 pod 挪到别的节点；挪到没有镜像的节点要重新拉镜像（约 5.5 分钟），worker 和 rollout 服务会从当前轮继续。人为卡死触发 livenessProbe 重启、单轮重启超过 5 次让 run 失败，只有单测覆盖，没在集群上实测。所有 H800 Pod 用 `sglang_v0.5.23:base` 镜像，其 sglang 补丁依赖内部实现，换镜像前要重新探测。
 - AndroidWorld 的分数跨天不可复现，比较模型必须放进同一个评测请求；跨天的绝对分数只作参考。
-- 在线 RL 还没在 AndroidWorld 上验证过，且策略算法目前不支持带 history 的 checkpoint。
+- 在线 RL 还没在 AndroidWorld 上验证过；带 history 的 checkpoint 协议已打通，但算法收益仍未实测。
 
 ## 相关文档
 

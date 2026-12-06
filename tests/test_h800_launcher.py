@@ -237,7 +237,7 @@ class H800LauncherTest(unittest.TestCase):
             agent.finished_rollouts.side_effect = lambda run, number: [
                 {"outcome": "success" if variance[number] else "max_steps", "group_id": "g", "reward_total": 1.0,
                  "steps": 1, "episode_id": "e"}]
-            agent.rows.side_effect = lambda run, number, rollouts: [{"id": number}] if variance[number] else []
+            agent.rows.side_effect = lambda run, number, rollouts, **_: [{"id": number}] if variance[number] else []
             run_dir = root / "alvarez-runs/run_abc"
 
             def finish_pod(number: int) -> None:
@@ -330,7 +330,7 @@ class H800LauncherTest(unittest.TestCase):
             agent.register.side_effect = lambda run, output, metrics, suffix: f"run_abc-{suffix}"
             agent.finished_rollouts.side_effect = lambda run, number: [
                 {"outcome": "success", "group_id": "g", "reward_total": 1.0, "steps": 1, "episode_id": "e"}]
-            agent.rows.side_effect = lambda run, number, rollouts: [{"id": number}]
+            agent.rows.side_effect = lambda run, number, rollouts, **_: [{"id": number}]
             run_dir = root / "alvarez-runs/run_abc"
             serve = run_dir / "serve"
             endpoints = lambda: [body for method, path, body in calls
@@ -513,6 +513,17 @@ class H800LauncherTest(unittest.TestCase):
             self.assertEqual(launcher.deployments, {})
             self.assertTrue((work / "DONE").exists())
             self.assertFalse((trained / "token").exists() or (cand / "token").exists())
+            launcher.tick()
+            self.assertEqual(launcher.deployments, {})
+            # Retried trials reactivate the finished evaluation: its old directory is archived, pods start again.
+            active.append({"eval_id": "eval_1", "model_versions": ["trained", "cand"], "model_endpoint": None,
+                           "active_versions": ["cand"]})
+            launcher.tick()
+            self.assertEqual(sorted(launcher.deployments), ["alvarez-eval-1-m0"])  # Only the model with trials left.
+            self.assertEqual(json.loads((work / "models/0/spec.json").read_text())["model_version"], "cand")
+            self.assertFalse((work / "DONE").exists())
+            self.assertEqual(len(list(work.parent.glob("eval_1.done-*"))), 1)
+            active.clear()
             launcher.tick()
             self.assertEqual(launcher.deployments, {})
 
@@ -773,6 +784,26 @@ class H800LauncherTest(unittest.TestCase):
             self.assertEqual(spec["sglang_args"][-2:], ["--tp-size", "2"])
             container = launcher.deployments["alvarez-eval-a-m0"]["spec"]["template"]["spec"]["containers"][0]
             self.assertEqual(container["resources"]["limits"]["baidu.com/gpu_count_best_effort"], "2")
+
+    def test_rl_training_uses_rollout_output_format(self) -> None:
+        from unittest.mock import patch
+
+        from alvarezgui.h800_launcher import run_pod
+
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory, "round-0")
+            work.mkdir()
+            config = {"learning_rate": 1e-6, "epochs": 1, "gradient_accumulation": 1,
+                      "clip_epsilon": 0.2, "group_size": 2, "output_format": "action-v1"}
+            (work / "spec.json").write_text(json.dumps({
+                "run": {"run_id": "run_x", "algorithm": "grpo", "config": config},
+                "base_model": "/model", "dataset": str(work / "train.jsonl"),
+                "output_dir": str(work / "output")}))
+            with patch("alvarezgui.minicpm_training.load_dataset",
+                       return_value=[{"output_format": "thought-action-v1"}]), \
+                    patch("alvarezgui.minicpm_training.train", return_value={}) as train:
+                run_pod(work)
+            self.assertEqual(train.call_args.kwargs["output_format"], "thought-action-v1")
 
 
 if __name__ == "__main__":

@@ -1,10 +1,16 @@
-"""Find training-seed states where a student loops, for a teacher to resume later.
+"""Find training-seed states where a student is failing, for a teacher to resume later.
 
-The student drives scripts/teach_android_world.py through its FIFO. A repeated action or a revisit to a
-screen it had left stops the episode; all recorded student steps are then marked ``mistake`` so the
-builder keeps them as history but not as targets. No teacher runs here. For each ``status == "stuck"``
-entry in manifest.jsonl, run teach_android_world.py with the same task/seed/out and ``--resume``.
-The immutable student-steps.jsonl snapshot restores a clean handoff if a teacher attempt needs a retry.
+The student drives scripts/teach_android_world.py through its FIFO. Three endings become recovery
+candidates, marked in probe.json: a repeated action or a revisit to a screen it had left
+(``stuck``), a terminate whose grade says the task is not done (``fake_done`` — the student claimed
+completion; the teacher must resume from the screen behind that claim and fix the state), and
+running out of steps (``max_steps``). All recorded student steps are then marked ``mistake`` so the
+builder keeps them as history but not as targets. No teacher runs here. For each candidate entry in
+manifest.jsonl, run teach_android_world.py with the same task/seed/out and ``--resume``. For
+``fake_done`` the trailing terminate row is dropped from steps.jsonl first: replaying it would end
+the resumed episode before the teacher can act, and the screenshot that row was taken with is
+already the state the teacher inherits. The immutable student-steps.jsonl snapshot restores a clean
+handoff if a teacher attempt needs a retry.
 
     .venv/bin/python scripts/collect_recoveries.py \
         --model-version run_sft_teacher-v2-thought_20261202-115825-final \
@@ -87,6 +93,20 @@ def deployment(env_file: Path, control_plane: str, version: str) -> tuple[str, s
     if not row.get("endpoint"):
         raise RuntimeError(f"{version} is not online yet")
     return row["endpoint"], row.get("token")
+
+
+def drop_trailing_terminate(path: Path) -> tuple[list[dict], bool]:
+    """Remove a student's final terminate row so --resume hands the screen to the teacher.
+
+    Returns (remaining rows, whether a terminate was dropped). The screenshot the terminate row
+    was taken with is the state the teacher inherits; the row itself would end the replay.
+    """
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    dropped = bool(rows) and json.loads(rows[-1]["conversations"][1]["content"]).get("type") == "terminate"
+    if dropped:
+        rows.pop()
+        path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+    return rows, dropped
 
 
 def probe(args: argparse.Namespace, service: HttpModelService, task: str, seed: int) -> dict:
@@ -178,7 +198,18 @@ def probe(args: argparse.Namespace, service: HttpModelService, task: str, seed: 
                     final = event()
                     while final.get("event") not in ("finished", "exited"):
                         final = event()
-                    result["status"] = "student_solved" if final.get("solved") else "student_terminated"
+                    if final.get("solved"):
+                        result["status"] = "student_solved"
+                    else:
+                        # The student claimed completion on a screen that grades as failure. Hand the
+                        # teacher that exact screen: drop the trailing terminate row so --resume does
+                        # not replay the ending; its screenshot stays as the state inherited.
+                        kept, _ = drop_trailing_terminate(work / "steps.jsonl")
+                        result["status"] = "fake_done"
+                        result["steps"] = len(kept)
+                        if not kept:
+                            # A first-step terminate leaves the teacher nothing to resume from.
+                            result["status"] = "instant_giveup"
                     break
                 time.sleep(2)
             else:
@@ -186,7 +217,7 @@ def probe(args: argparse.Namespace, service: HttpModelService, task: str, seed: 
         except Exception as exc:
             result.update(status="error", error=f"{type(exc).__name__}: {exc}"[:1000])
         finally:
-            if result["status"] not in ("student_solved", "student_terminated") and proc.poll() is None:
+            if result["status"] != "student_solved" and proc.poll() is None:
                 try:
                     writer.write("quit\n")
                     writer.flush()
@@ -201,7 +232,7 @@ def probe(args: argparse.Namespace, service: HttpModelService, task: str, seed: 
 
     # Only teacher-recovered trajectories belong in this directory's future dataset.
     (work / "trajectory.jsonl").unlink(missing_ok=True)
-    if result["status"] == "stuck":
+    if result["status"] in ("stuck", "fake_done", "max_steps"):
         result["steps"] = mark_mistakes(work / "steps.jsonl")
         # --resume appends teacher actions to steps.jsonl; keep the original handoff for a clean retry.
         shutil.copyfile(work / "steps.jsonl", work / "student-steps.jsonl")

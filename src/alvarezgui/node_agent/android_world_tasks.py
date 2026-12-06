@@ -131,6 +131,23 @@ def format_instruction(goal: str) -> str:
     )
 
 
+def validate_teacher_action(action: dict[str, Any], instruction: str) -> dict[str, Any]:
+    """Reject teacher terminations that would supervise an invalid output contract."""
+    from alvarezgui.action import validate_action
+
+    action = validate_action(action)
+    if action["type"] != "terminate":
+        return action
+    if action["reason"] != "done":
+        raise ValueError('terminate requires reason="done"; put completion details in thought '
+                         'and any textual answer in "answer"')
+    goal = instruction.split("\n", 1)[0]
+    if re.search(r"\b(answer|respond)\b", goal, re.IGNORECASE) and not (action.get("answer") or "").strip():
+        raise ValueError('this question requires a non-empty answer; use '
+                         '{"type":"terminate","reason":"done","answer":"..."}')
+    return action
+
+
 def _tasks(names, seeds) -> list[dict[str, str]]:
     return [{"task_type": "android_world", "app_image": f"android_world:{name}:{seed}"}
             for seed in seeds for name in names]

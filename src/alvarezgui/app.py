@@ -758,14 +758,22 @@ def create_app(
                 "code": "MODEL_DEPLOYED", "message": "model version is online on H800; take it offline first",
             })
         model = RegistryStore(connection).get_model_version(version)
+        original = cfs_checkpoint(model["checkpoint_uri"]) if model else None
         try:
+            # CFS has its own validated cleanup path; do not require the local managed root for it.
+            def cleanup_cfs(_version: str) -> bool:
+                if original is not None and original.is_dir():
+                    shutil.rmtree(original)
+                    return True
+                return False
+
             result = RegistryStore(connection).delete_model_version(
                 version,
                 current_settings.checkpoint_cleanup_root,
                 cascade_training_runs=cascade_training_runs,
+                checkpoint_cleanup=cleanup_cfs if original is not None else None,
             )
             # Launcher checkpoints and merges live on CFS, outside the managed checkpoint root.
-            original = cfs_checkpoint(model["checkpoint_uri"]) if model else None
             if original is not None and original.is_dir():
                 shutil.rmtree(original)
             # A copy staged for H800 evaluations must not outlive the model: a later model at the
@@ -984,6 +992,13 @@ def create_app(
         if not task_ids:
             raise HTTPException(status_code=409, detail="evaluation already finished")
         return {"eval_id": eval_id, "canceled_trials": cancel_tasks(connection, task_ids, "evaluation_canceled")}
+
+    @app.post("/api/v1/evaluations/{eval_id}/retry")
+    def retry_evaluation(eval_id: str, connection: psycopg.Connection = Depends(database)) -> dict:
+        store = ConsoleStore(connection)
+        if store.evaluation_task_ids(eval_id) is None:
+            raise HTTPException(status_code=404, detail="evaluation not found")
+        return {"eval_id": eval_id, "retried_trials": len(store.retry_errored_trials(eval_id))}
 
     # H800 launcher: deploy the models of accelerator=h800 evaluations, then publish the endpoint.
     @app.get("/internal/v1/evaluations/h800")

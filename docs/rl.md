@@ -152,14 +152,13 @@ stateDiagram-v2
 
 这几条是**已知的、会挡住 AndroidWorld 在线 RL 的**缺口，不是可选项：
 
-1. **策略算法不支持带 history 的 checkpoint。** 现有教师数据（`teacher-v4`）训练出来的模型都带 8 步 history，而 `training_agent.rows` 构造 rollout 训练行时**不写 history**，训练器会直接拒绝（报错 `policy algorithms cannot train a history checkpoint yet`）。要跑通，得先在 `rows()` 里按服务的同一规则回放历史，并让 `_validate_grpo_rows` 接受带 history 的行。这是第一步，不补就起不来。
-2. **AndroidWorld 上没有实测。** 现有的算法对比（`run_a58c3b10…`、`run_39185a4e…`）都在推箱子 fixture 上，结论不能直接迁移：AndroidWorld 的步数长 2.5 倍、状态空间大得多、二值 reward 更稀疏。
-3. **没有部分分。** `is_successful` 只有 0/1，84 题里模型做对 7–15 题，能提供梯度的组很少。上游 AndroidWorld 有 progress 概念，但平台目前只读 success。
-4. **没有动态采样（DAPO 原文的补采）。** 零方差组跳过或丢弃后不补采，每轮有效样本数少于 `tasks_per_round × group_size`。
-5. **没有 KL 项。** 四种算法都没有 β。对长步数任务，策略漂移只能靠 clip 和早停控制。
-6. **常驻 Pod 的抢占恢复只在单测里验证过。** 集群上被挪节点、重新拉镜像（约 5.5 分钟）的路径有 `check_restarts` 和 `ensure_worker` 兜底，但没有真实故障演练。
+1. **AndroidWorld 上没有实测。** 现有的算法对比（`run_a58c3b10…`、`run_39185a4e…`）都在推箱子 fixture 上，结论不能直接迁移：AndroidWorld 的步数长 2.5 倍、状态空间大得多、二值 reward 更稀疏。
+2. **没有部分分。** `is_successful` 只有 0/1，84 题里模型做对 7–15 题，能提供梯度的组很少。上游 AndroidWorld 有 progress 概念，但平台目前只读 success。
+3. **没有动态采样（DAPO 原文的补采）。** 零方差组跳过或丢弃后不补采，每轮有效样本数少于 `tasks_per_round × group_size`。
+4. **没有 KL 项。** 四种算法都没有 β。对长步数任务，策略漂移只能靠 clip 和早停控制。
+5. **常驻 Pod 的抢占恢复只在单测里验证过。** 集群上被挪节点、重新拉镜像（约 5.5 分钟）的路径有 `check_restarts` 和 `ensure_worker` 兜底，但没有真实故障演练。
 
-第一条是硬阻塞。补上之后的建议顺序：先用 `qwen3-vl-8b` + SFT 后的 v4 checkpoint、`dr_grpo`、8 题 × group 8 × `max_steps 50` 跑 2 轮，确认能产生非零更新、ratio 稳定在 1 附近；再谈算法对比。
+建议先用 `qwen3.6-35b-a3b` + SFT 后的 v8 checkpoint、`dr_grpo`、8 题 × group 8 × `max_steps 50` 跑 2 轮，确认能产生非零更新、ratio 稳定在 1 附近；再谈算法对比。
 
 ## 7. 设计取舍
 

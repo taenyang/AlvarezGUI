@@ -1111,9 +1111,6 @@ def train(
     window = history_steps({"history_steps": windows.pop()})
     if any(len(row.get("history", [])) > window for row in rows):
         raise DatasetValidationError("a row carries more previous actions than its history_steps")
-    if algorithm in POLICY_ALGORITHMS and history_steps(base_policy):
-        # ponytail: rollout rows are built without history; add it in training_agent.rows before allowing this.
-        raise ValueError("policy algorithms cannot train a history checkpoint yet")
     if algorithm in POLICY_ALGORITHMS:
         if group_size < 2:
             raise ValueError(f"{algorithm.upper()} requires group_size >= 2")

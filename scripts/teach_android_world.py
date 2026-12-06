@@ -36,6 +36,7 @@ from urllib.parse import unquote, urlsplit
 
 from alvarezgui.config import Settings
 from alvarezgui.node_agent.android_tasks import default_instruction
+from alvarezgui.node_agent.android_world_tasks import validate_teacher_action
 from alvarezgui.node_agent.factory import runtime_from_settings
 from alvarezgui.node_agent.firecracker import FirecrackerAndroidRuntime
 from alvarezgui.node_agent.runtime import RuntimeOperationError
@@ -140,11 +141,12 @@ def main(args) -> int:
             if isinstance(action, dict) and "action" in action:
                 thought, action = action.get("thought", ""), action["action"]
             try:
+                action = validate_teacher_action(action, instruction)
                 result = runtime.execute(sandbox, action)
             except (RuntimeOperationError, ValueError) as exc:
                 # A transient adb failure, or an action the schema rejects (a coordinate outside 0..999),
                 # used to end the session and lose the episode; the step simply did not happen, so report
-                # it and let the teacher look and retry.
+                # it and let the teacher look and retry. The error names the exact terminate correction.
                 emit(event="action_failed", step=len(rows), error=str(exc)[:300], frame=str(frame))
                 continue
             reward = result["reward"]

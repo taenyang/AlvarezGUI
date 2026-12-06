@@ -35,6 +35,26 @@ class RunCanceled(Exception):
     pass
 
 
+def _recent_actions(steps: list[dict[str, Any]], outcomes: bool) -> list[dict[str, Any]]:
+    """Reproduce TaskStore.recent_actions for a step prefix, oldest first, for the RL trainer.
+
+    Serving annotated each recorded action with the NEXT step's foreground package (the outcome), and the
+    newest action had no successor yet so carried none. The trainer sees the whole episode, so it must
+    rebuild the history as of a step, not as of the end: ``steps`` is the prefix before that step. The
+    annotation is attached only for history_outcomes checkpoints: the training validator rejects a
+    foreground field the dataset does not declare, and the others were trained without it.
+    """
+    history = []
+    for index, step in enumerate(steps):
+        action = dict(step.get("action") or {})
+        following = steps[index + 1] if index + 1 < len(steps) else None
+        foreground = ((following or {}).get("observation") or {}).get("foreground_package")
+        if outcomes and foreground:
+            action["foreground"] = foreground
+        history.append(action)
+    return history
+
+
 class ControlPlane:
     def __init__(self, base_url: str, password: str, timeout: float = 30.0) -> None:
         self.base_url = base_url.rstrip("/")
@@ -341,15 +361,23 @@ class TrainingAgent:
                                     f"{MAX_ROLLOUT_ATTEMPTS} attempts; excluded from training")
         return rollouts
 
-    def rows(self, run: dict[str, Any], round_number: int, rollouts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        from alvarezgui.minicpm_service import service_instruction
+    def rows(self, run: dict[str, Any], round_number: int, rollouts: list[dict[str, Any]],
+             policy_path: str | None = None) -> list[dict[str, Any]]:
+        from alvarezgui.policy_output import history_steps, policy_history_outcomes, policy_instruction, recent
 
+        # Render each step's prompt from the checkpoint that sampled it, so the row matches what serving
+        # sent the model: the checkpoint's output_format and its last history_steps previous actions.
+        policy_file = Path(policy_path or run.get("base_model", "")) / "policy_config.json"
+        policy = json.loads(policy_file.read_text(encoding="utf-8")) if policy_file.is_file() else {}
+        output_format = policy.get("output_format", run["config"].get("output_format", "action-v1"))
+        window, outcomes = history_steps(policy), policy_history_outcomes(policy)
         algorithm = run["algorithm"]
         advantages = step_advantages(rollouts, algorithm, run["config"]["max_steps"], run["config"])
         image_dir = self.work_root / run["run_id"] / f"round-{round_number}"
         rows, downloads = [], []
         for rollout in rollouts:
-            for step in rollout.get("step_records", []):
+            steps = rollout.get("step_records", [])
+            for index, step in enumerate(steps):
                 advantage, loss_weight = advantages.get((rollout["episode_id"], step["step_id"]), (0.0, 0.0))
                 if advantage == 0.0:  # No gradient; skip the screenshot download and forward pass.
                     continue
@@ -359,14 +387,21 @@ class TrainingAgent:
                 image = image_dir / f"{rollout['episode_id']}-{step['step_id']}.png"
                 downloads.append((f"/api/v1/episodes/{rollout['episode_id']}/steps/{step['step_id']}/screenshot",
                                   image))
+                history = recent(_recent_actions(steps[:index], outcomes), window)
                 rows.append({
                     "id": f"{rollout['episode_id']}-step-{step['step_id']}",
                     "episode_id": rollout["episode_id"],
                     "group_id": rollout["group_id"],
                     "step_id": step["step_id"],
                     "image": str(image),
+                    "instruction": rollout["instruction"],
+                    "history": history,
+                    "history_steps": window,
+                    "history_outcomes": outcomes,
+                    "output_format": output_format,
                     "conversations": [
-                        {"role": "user", "content": service_instruction(rollout["instruction"])},
+                        {"role": "user", "content": policy_instruction(
+                            rollout["instruction"], output_format, history, history_outcomes=outcomes)},
                         {"role": "assistant", "content": output["raw_output"]},
                     ],
                     "reward": {"total": rollout["reward_total"]},

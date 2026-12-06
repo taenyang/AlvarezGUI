@@ -29,6 +29,7 @@ import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
+from alvarezgui.node_agent.android_world_tasks import validate_teacher_action
 from alvarezgui.policy_output import MAX_HISTORY, THOUGHT_MAX_WORDS, parse_policy_output, policy_instruction
 
 
@@ -86,6 +87,10 @@ def build(episodes: dict[str, list[dict]], steps: int, allow_unfinished: bool) -
             if row.get("corrects_step") is not None:
                 report["correction_rows"] += 1
             instruction = row.get("instruction", row["conversations"][-2]["content"])
+            try:
+                validate_teacher_action(actions[index], instruction)
+            except ValueError as exc:
+                raise ValueError(f"{row['id']}: {exc}") from exc
             window = range(max(0, index - steps), index)
             plain = [actions[i] for i in window]
             rich = [{**actions[i], **({"thought": fold(members[i]["thought"].strip())}

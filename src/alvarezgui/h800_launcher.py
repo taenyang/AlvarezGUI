@@ -671,7 +671,7 @@ class H800Launcher:
             self.stop_rollout_service(run_id, work)
             summary = rollout_metrics(rollouts)
             self.agent.metrics(run_id, number, summary)
-            rows = self.agent.rows(run, number, rollouts)  # Screenshots land in this round's CFS directory.
+            rows = self.agent.rows(run, number, rollouts, policy_path=state["policy_path"])  # Screenshots land in this round's CFS directory.
             if not rows:
                 self.agent.log(run_id, f"round {number}: no group had reward variance; policy unchanged")
                 skipped = state["metrics"].get("skipped_rounds", 0) + 1
@@ -1099,6 +1099,8 @@ class H800Launcher:
 
     def tick_evaluations(self) -> None:
         active = {row["eval_id"]: row for row in self.cp.call("GET", "/internal/v1/evaluations/h800")}
+        # Stopped before this tick: `active` was read before a stop below, so a just-failed one still shows.
+        finished = {eval_id for eval_id in active if (self.serving_root / eval_id / "DONE").exists()}
         for work in self.serving_dirs():
             try:
                 if work.name in active:
@@ -1111,6 +1113,9 @@ class H800Launcher:
             work = self.serving_root / eval_id
             if work.is_dir() and not (work / "spec.json").exists() and not (work / "DONE").exists():
                 shutil.rmtree(work)  # The launcher stopped while staging; start over.
+            if eval_id in finished:
+                # Finished, then given new trials (retried infrastructure errors): keep the old logs, serve again.
+                work.rename(work.with_name(f"{eval_id}.done-{int(time.time())}"))
             # One pod (one H800) per model. The cluster has no fixed card quota: pods that do not fit stay Pending
             # until the scheduler places them, and each model's trials start once its own pod is up. The console
             # limit (in evaluations) only holds back new evaluations; lowering it never stops running pods.
@@ -1160,7 +1165,10 @@ class H800Launcher:
         work = self.serving_root / eval_id
         work.mkdir(parents=True)
         # A version already online on H800 serves these trials from its own pod; it gets no second one.
-        versions = [version for version in evaluation["model_versions"] if version not in self.resident_versions]
+        # Only models with unfinished trials: a rerun of one model's errored trials starts no pod for the others.
+        wanted = set(evaluation.get("active_versions") or evaluation["model_versions"])
+        versions = [version for version in evaluation["model_versions"]
+                    if version in wanted and version not in self.resident_versions]
         try:
             self.snapshot_source(work)
             for index, version in enumerate(versions):
@@ -1376,6 +1384,9 @@ def run_pod(run_dir: Path) -> None:
 
     try:
         rows = load_dataset(spec["dataset"])
+        if run["algorithm"] != "sft" and rows and rows[0].get("output_format"):
+            # RL must train on the same protocol that generated its rollouts, not the run form's default.
+            run = {**run, "config": {**run["config"], "output_format": rows[0]["output_format"]}}
         print(f"training {run['run_id']}: {len(rows)} rows from {spec['dataset']}", flush=True)
         metrics = train(run["algorithm"], spec["base_model"], rows, spec["output_dir"],
                         **train_options(run["config"], run["algorithm"]), checkpoint_dir=spec.get("checkpoint_dir"),

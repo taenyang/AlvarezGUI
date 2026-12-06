@@ -95,12 +95,17 @@ function modelLabel(m) {
   return m.adapter ? `${m.version}（LoRA adapter）` : m.version;
 }
 
-function table(columns, rows, onClick) {
+// `expand(row)`, if given, returns content shown in a full-width row right under that row (or null).
+function table(columns, rows, onClick, expand) {
   return h("table", {},
     h("thead", {}, h("tr", {}, columns.map((c) => h("th", { class: c.num ? "num" : "" }, c.label)))),
     h("tbody", {}, rows.length
-      ? rows.map((row) => h("tr", { class: onClick ? "clickable" : "", onclick: onClick ? () => onClick(row) : null },
-        columns.map((c) => h("td", { class: c.num ? "num" : "" }, c.render ? c.render(row) : row[c.key] ?? "–"))))
+      ? rows.map((row) => {
+        const detail = expand ? expand(row) : null;
+        return [h("tr", { class: onClick ? "clickable" : "", onclick: onClick ? () => onClick(row) : null },
+          columns.map((c) => h("td", { class: c.num ? "num" : "" }, c.render ? c.render(row) : row[c.key] ?? "–"))),
+        detail ? h("tr", { class: "expanded" }, h("td", { colSpan: columns.length }, detail)) : null];
+      })
       : h("tr", {}, h("td", { colSpan: columns.length, class: "muted" }, "暂无数据"))));
 }
 
@@ -266,21 +271,6 @@ function lineChart(title, points, { format = (v) => fmt.num(v, 4), xLabel = "ste
   svg.append(hit);
   wrap.append(svg, tip);
   return wrap;
-}
-
-// Horizontal bars, one per model; one color because bars differ by category, not by series.
-function rateBars(rows) {
-  const width = 520, rowH = 30, labelW = 210, height = rows.length * rowH + 6;
-  const svg = h("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": "各模型任务成功率", style: `height:${height}px` });
-  rows.forEach((row, i) => {
-    const y = i * rowH + 4;
-    const barW = Math.max(0, (row.value ?? 0) * (width - labelW - 60));
-    svg.append(h("text", { x: 0, y: y + 16, class: "tick", style: "fill:var(--text-secondary);font-size:12px" }, fmt.short(row.label)));
-    svg.append(h("rect", { x: labelW, y: y + 4, width: width - labelW - 60, height: 16, rx: 4, fill: "var(--grid)" }));
-    if (barW > 0) svg.append(h("rect", { x: labelW, y: y + 4, width: barW, height: 16, rx: 4, fill: "var(--series-1)" }));
-    svg.append(h("text", { x: labelW + barW + 6, y: y + 16, class: "tick", style: "fill:var(--text-primary);font-size:12px" }, row.text));
-  });
-  return h("div", { class: "chart" }, svg);
 }
 
 function actionOverlay(action) {
@@ -649,12 +639,13 @@ function algorithmLabel(algorithm) {
 }
 
 // Config knobs each algorithm consumes; the form shows and submits only these.
-const SHARED_KNOBS = ["learning_rate", "epochs", "gradient_accumulation", "batch_size", "cache_preprocessed", "gradient_checkpointing", "max_steps", "checkpoint_every", "eval_trials", "seed"];
+const SHARED_KNOBS = ["learning_rate", "epochs", "gradient_accumulation", "max_grad_norm", "batch_size", "cache_preprocessed", "gradient_checkpointing", "max_steps", "checkpoint_every", "eval_trials", "seed"];
 // Policy-algorithm components (training_agent.ALGORITHM_PRESETS); blank keeps the algorithm's preset.
-const COMPONENT_KNOBS = ["advantage_std", "drop_zero_variance_groups", "clip_epsilon_high", "max_grad_norm", "overlong", "overlong_penalty",
+const COMPONENT_KNOBS = ["advantage_std", "drop_zero_variance_groups", "clip_epsilon_high", "overlong", "overlong_penalty",
   "loss_normalization", "loss_normalization_constant", "step_advantage_omega", "step_advantage_gamma", "invalid_output_reward"];
 const ALGORITHM_KNOBS = {
-  sft: ["finetuning_method", "train_merger_mlp", "multiview", ...SHARED_KNOBS],
+  // RL inherits output_format from the sampling checkpoint and keeps rollout order; neither is a free RL knob.
+  sft: ["finetuning_method", "output_format", "shuffle", "train_merger_mlp", "multiview", ...SHARED_KNOBS],
   grpo: ["finetuning_method", "rounds", "tasks_per_round", "group_size", "temperature", "clip_epsilon", ...SHARED_KNOBS, ...COMPONENT_KNOBS],
 };
 ALGORITHM_KNOBS.dapo = ALGORITHM_KNOBS.dr_grpo = ALGORITHM_KNOBS.gigpo = ALGORITHM_KNOBS.grpo;
@@ -750,6 +741,10 @@ function runForm(catalog) {
       h("option", { value: "gigpo" }, "GiGPO（episode + 相同状态步骤级优势）"),
       h("option", { value: "sft" }, "SFT（离线数据集）")),
     finetuning_method: h("select", {}, h("option", { value: "full" }, "全参数"), h("option", { value: "lora" }, "LoRA（FP32 adapter）")),
+    output_format: h("select", {},
+      h("option", { value: "action-v1" }, "action-v1（只输出动作）"),
+      h("option", { value: "thought-action-v1" }, "thought-action-v1（短 thought + 动作）")),
+    shuffle: yesNo(true),
     train_merger_mlp: yesNo(true),
     multiview: yesNo(false),
     runtime_backend: h("select", {}, runtimeBackends.map((backend) => h(
@@ -802,7 +797,6 @@ function runForm(catalog) {
       component("advantage_std", "优势除以组内 std", "GRPO 的 (r − mean) / std；不除就是 Dr. GRPO 的 r − mean，避免 reward 方差小的组被放大"),
       component("drop_zero_variance_groups", "舍弃优势全为 0 的组", "组内 reward 全相同时没有梯度。舍弃后它不再占用长度归一化的分母（DAPO 的动态采样，但不补采）"),
       component("clip_epsilon_high", "clip ε 上界", "比值上界为 1 + 这个值，下界仍是 1 − clip ε。留空：DAPO 0.28，其余同 clip ε（对称）"),
-      component("max_grad_norm", "梯度范数裁剪阈值", "每次 optimizer 更新前把梯度 L2 范数裁到这个值；“梯度范数”图仍显示裁剪前的值。留空不裁剪。建议约 3 × 常规梯度范数，只削尖峰：累积 64 时 Dr. GRPO 8、GiGPO 12；累积 16 时 15 / 20"),
       component("overlong", "超长轨迹（到最大步数）", "当作失败：reward 0；屏蔽：不训练，但计入组内基线（DAPO overlong filtering）；惩罚：reward 改为下面的值"),
       component("overlong_penalty", "超长惩罚 reward", "仅在“超长轨迹 = 惩罚”时生效，−1 到 0；无效输出默认 −0.2，未解出 0"),
       component("loss_normalization", "长度归一化", "每步 loss 的权重分母。每条轨迹步数：每条轨迹权重相同；整批总步数：每步权重相同；常数：Dr. GRPO 的 1 / (常数 × 轨迹数)"),
@@ -847,6 +841,8 @@ function runForm(catalog) {
   field("模型产物名称", inputs.model_name, "可选，默认用实验 ID。只允许字母、数字、点、下划线和短横线；每轮自动加后缀，如 -r0、-r11"),
   field("数据集", inputs.data, "在线算法选题目集：每轮从中抽题，在真实 Android 上采样。选轨迹数据集则离线训练。SFT 只能选轨迹数据集"),
   knob("finetuning_method", "微调方式", "全参数：最近几个在线实验都用它。LoRA：rank 16 / alpha 32，只训语言侧注意力层，FP32 adapter，lr 1e-5 时 clip 比例约 45%，需要更小的学习率；在线算法每轮把 adapter 合并成完整权重再用 sglang 采样"),
+  knob("output_format", "输出格式", "必须与数据集的 output_format 一致。thought-action-v1 在动作前输出不超过 30 词的观察与意图；在线 RL 自动继承采样 checkpoint 的格式"),
+  knob("shuffle", "打乱训练样本", "SFT 每个 epoch 按 seed 重新打乱；在线 RL 保持 rollout 顺序，不提供此开关"),
   knob("train_merger_mlp", "全量训练视觉 merger", "仅 LoRA；额外全量训练视觉-语言投影层（MiniCPM-V：model.merger.mlp.0，约 2,597 万参数；Qwen3-VL：model.visual.merger）"),
   knob("multiview", "双视图输入", "仅推箱子数据：完整截图 + 屏幕中部棋盘区域的固定裁剪两张图，视觉 token 约翻倍；推理时按 checkpoint 的配置自动使用"),
   field("评测题目集", inputs.eval_set, "训练结束后自动评测用，只能选评测题目集；选好训练题目集后默认换成同一类的评测集"),
@@ -858,6 +854,7 @@ function runForm(catalog) {
   knob("learning_rate", "学习率", "全参数默认 1e-6：1e-7 时 BF16 几乎舍掉全部更新（12 轮后与基础模型逐关结果相同），1e-5 曾破坏输出格式"),
   knob("epochs", "epochs", "每轮样本训练几遍。在线算法建议 1：多遍会偏离采样时的策略，clip 比例上升"),
   knob("gradient_accumulation", "梯度累积", "每多少个样本做一次 optimizer 更新（有效 batch = micro-batch × 梯度累积）。默认 16：一轮约 300–500 行，约 20–30 次更新；设成 1 相当于每个样本更新一次"),
+  knob("max_grad_norm", "梯度范数裁剪阈值", "每次 optimizer 更新前裁剪梯度 L2 范数，留空不裁剪；图里仍显示裁剪前的值。SFT 可先用 1.0；在线 RL 参考常规梯度的约 3 倍，只削尖峰"),
   knob("clip_epsilon", "clip ε", "PPO-clip 范围：新旧策略概率比超出 1 ± ε 的样本不再贡献梯度"),
 
   knob("batch_size", "micro-batch", "一次前向放几个样本。在线算法建议 1：H800 上 batch 4 只快 10%，峰值显存已到 78.7 GB（80 GB 卡），长样本会爆显存。SFT 在 H800 常用 4"),
@@ -1179,24 +1176,55 @@ function inferenceLabel(ev) {
   return ready ? `H800（${ready} / ${ev.model_versions.length} 个模型就绪）` : "H800（部署中）";
 }
 
-function evalSummary(ev) {
+// `open` (detail page only): which models and tasks are expanded, kept across polls; `rerender` redraws.
+function evalSummary(ev, open, rerender) {
   const rows = ev.summary;
   const smallSample = rows.some((r) => r.scored < 20);
+  const toggle = open && ((r) => {
+    open.models.has(r.model_version) ? open.models.delete(r.model_version) : open.models.add(r.model_version);
+    rerender();
+  });
+  const expand = open && ((r) => open.models.has(r.model_version) ? modelTrials(ev, r, open) : null);
   return h("div", {},
-    rows.some((r) => r.success_rate !== null)
-      ? rateBars(rows.map((r) => ({ label: r.model_version, value: r.success_rate, text: `${fmt.pct(r.success_rate)}（${r.successes}/${r.scored}）` })))
-      : null,
     table([
-      { label: "模型", key: "model_version" },
+      { label: "模型", render: (r) => open ? `${open.models.has(r.model_version) ? "▾" : "▸"} ${r.model_version}` : r.model_version },
       { label: "成功率", num: true, render: (r) => `${fmt.pct(r.success_rate)}（${r.successes}/${r.scored}）` },
+      ...(ev.trials_per_task > 1 ? [{ label: `pass@${ev.trials_per_task}`, num: true, render: (r) => `${fmt.pct(r.pass_at_k)}（${r.tasks_passed}/${r.tasks_scored}）` }] : []),
       { label: "平均 reward", num: true, render: (r) => fmt.num(r.mean_reward) },
       { label: "平均步数", num: true, render: (r) => fmt.num(r.mean_steps, 1) },
       { label: "动作格式合法率", num: true, render: (r) => fmt.pct(r.format_rate) },
       { label: "非法输出", num: true, key: "invalid_outputs" },
       { label: "推理 p50 / p95", num: true, render: (r) => `${fmt.ms(r.latency_p50_ms)} / ${fmt.ms(r.latency_p95_ms)}` },
       { label: "进度", num: true, render: (r) => `${r.finished} / ${r.trials}` },
-    ], rows),
+    ], rows, toggle, expand),
+    open ? h("p", { class: "hint" }, "点击模型行展开每道题，再展开题目查看每次 trial。") : null,
     smallSample ? h("p", { class: "hint" }, "提示：每个模型的有效 trial 少于 20 次，成功率差异可能只是采样波动。") : null);
+}
+
+function taskLabel(spec) {
+  return spec.app_image.startsWith("android_world:") ? spec.app_image.split(":")[1] : `${spec.task_type} · ${spec.app_image}`;
+}
+
+// One model's tasks, each a <details> listing its trials in seed order ("第 n 次" = n-th seed of the evaluation).
+function modelTrials(ev, row, open) {
+  const trials = ev.trials.filter((t) => t.policy_version === row.model_version);
+  return h("div", { class: "task-trials" }, row.tasks.map((spec) => {
+    const key = `${row.model_version}|${spec.task_type}|${spec.app_image}`;
+    const own = trials.filter((t) => t.task_type === spec.task_type && t.app_image === spec.app_image)
+      .sort((a, b) => ev.seeds.indexOf(a.seed) - ev.seeds.indexOf(b.seed));
+    const passed = own.some((t) => t.outcome === "success");
+    return h("details", { open: open.tasks.has(key), ontoggle: (e) => { e.target.open ? open.tasks.add(key) : open.tasks.delete(key); } },
+      h("summary", {}, h("span", { class: passed ? "good-text" : "muted" }, passed ? "✓ " : "✗ "), taskLabel(spec),
+        h("span", { class: "muted" }, `  ${spec.successes}/${spec.scored} 成功${spec.finished < spec.trials ? ` · 进度 ${spec.finished}/${spec.trials}` : ""}`)),
+      table([
+        { label: "trial", render: (t) => `第 ${ev.seeds.indexOf(t.seed) + 1} 次${t.attempts > 1 ? `（重跑 ${t.attempts - 1} 次）` : ""}` },
+        { label: "seed", num: true, key: "seed" },
+        { label: "结果", render: (t) => badge(t.outcome) },
+        { label: "reward", num: true, render: (t) => fmt.num(t.reward_total) },
+        { label: "步数", num: true, key: "steps" },
+        { label: "说明", render: (t) => t.error || "–" },
+      ], own, (t) => { location.hash = `#/episodes/${t.episode_id}`; }));
+  }));
 }
 
 async function evaluationDetailPage(evalId) {
@@ -1205,25 +1233,25 @@ async function evaluationDetailPage(evalId) {
   view.replaceChildren(h("div", { class: "row" }, h("a", { href: "#/evaluations" }, "← 模型评测")), root, live);
   let liveEpisode = null;
   const taskSets = (await api("/api/v1/catalog")).task_sets;
-  await poll(async () => {
-    const ev = await api(`/api/v1/evaluations/${evalId}`);
-    root.replaceChildren(
+  const open = { models: new Set(), tasks: new Set() };
+  let ev;
+  const render = () => root.replaceChildren(
       h("div", { class: "row" }, h("h2", {}, ev.name || `评测 ${fmt.short(ev.eval_id)}`), badge(ev.status), h("div", { class: "spacer" }),
+        ev.status !== "RUNNING" && ev.summary.some((r) => r.outcomes.error)
+          ? actionButton("重跑出错的 trial", "用相同 seed 重跑基础设施出错（error）的 trial？结果按最后一次计。",
+            () => api(`/api/v1/evaluations/${encodeURIComponent(ev.eval_id)}/retry`, { method: "POST" }), null, "")
+          : null,
         evalActions(ev, "#/evaluations")),
       h("div", { class: "card" },
         h("div", { class: "secondary" }, `Runtime ${ev.runtime_backend || "unknown"} · 推理 ${inferenceLabel(ev)} · 任务 `,
           taskSummary(ev.task_set, taskSets), ` · 每模型 ${ev.trials_per_task} 次 · 最多 ${ev.max_steps} 步 · temperature ${ev.temperature} · seeds ${ev.seeds.length > 4 ? `${ev.seeds.slice(0, 4).join(", ")} … 共 ${ev.seeds.length} 个` : ev.seeds.join(", ")}`),
-        evalSummary(ev)),
-      h("h3", {}, "每次 trial"),
-      h("div", { class: "card" }, table([
-        { label: "模型", key: "policy_version" },
-        { label: "seed", num: true, key: "seed" },
-        { label: "结果", render: (t) => badge(t.outcome) },
-        { label: "reward", num: true, render: (t) => fmt.num(t.reward_total) },
-        { label: "步数", num: true, key: "steps" },
-        { label: "说明", render: (t) => t.error || "–" },
-      ], ev.trials, (t) => { location.hash = `#/episodes/${t.episode_id}`; })),
+        evalSummary(ev, open, render)),
     );
+  await poll(async () => {
+    const first = !ev;
+    ev = await api(`/api/v1/evaluations/${evalId}`);
+    if (first && ev.summary.length === 1) open.models.add(ev.summary[0].model_version);  // Nothing to choose.
+    render();
     // A single trial is the "try the model" flow: watch the episode inline.
     if (ev.trials.length === 1 && liveEpisode !== ev.trials[0].episode_id) {
       liveEpisode = ev.trials[0].episode_id;

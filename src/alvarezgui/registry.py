@@ -52,7 +52,7 @@ class IncompatibleBaseModelError(Exception):
 
 # Official base weights every experiment trains from; never deletable through the API.
 PROTECTED_MODEL_VERSIONS = ("minicpm-v-4.7-1b", "qwen3-vl-8b-instruct",
-                            "qwen3.6-35b-a3b", "minicpm-v-4.7-35b-a3b")
+                            "qwen3.6-35b-a3b", "minicpm-v-4.7-35b-a3b", "qwen4-35b-a3b")
 
 # The trainer records finetuning_method in every model it registers; LoRA output is a PEFT adapter.
 # ponytail: models registered without trainer metrics read as full weights; the claim-time

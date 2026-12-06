@@ -791,6 +791,12 @@ class FirecrackerTest(unittest.TestCase):
             runtime._screen_bridge_once = flaky(iter([RuntimeOperationError("returned 500"), b"png"]))
             with self.assertRaisesRegex(RuntimeOperationError, "500"):
                 runtime._screen_bridge_request("GET", "/screen", sandbox_id="s")
+            # 503 means the bridge is momentarily unavailable: GET waits and retries.
+            unavailable = RuntimeOperationError("screen bridge GET /screen returned 503")
+            runtime._screen_bridge_once = flaky(iter([unavailable, unavailable, b"png"]))
+            with patch("alvarezgui.node_agent.firecracker.time.sleep") as sleep:
+                self.assertEqual(runtime._screen_bridge_request("GET", "/screen", sandbox_id="s"), b"png")
+            self.assertEqual(sleep.call_count, 2)
 
     def test_ui_text_is_dumped_once_per_action_and_reused_by_observe(self):
         with tempfile.TemporaryDirectory() as directory:

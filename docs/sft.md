@@ -134,8 +134,8 @@ LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0, bias="none",
 | `cache_preprocessed` | 关 | 开 |
 | `gradient_checkpointing` | 开 | 开（8B）；35B 视显存 |
 | `shuffle` | 关 | 开（按 seed + epoch 生成置换，续训可复现） |
-| `max_grad_norm` | 不裁剪 | 一般不设 |
-| `save_every` | 不存 | 需要中间模型时按 epoch |
+| `max_grad_norm` | 不裁剪 | **1.0**（当前 v8 主线；每次更新前裁剪梯度 L2 范数，指标图保留裁剪前的值） |
+| `save_every` | 不存 | 1（保留 epoch-1；Console 对应 `checkpoint_every`） |
 
 ## 5. 多卡与显存
 
@@ -151,7 +151,7 @@ LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0, bias="none",
 `cards > 1` 时训练器用 `device_map="auto"` 在**单进程内**按层切分，Accelerate 看到 device map 就不再搬运。代价和限制：
 
 - 不能用多进程（`accelerator.num_processes != 1` 直接报错），所以没有数据并行；两张卡的利用率不是 2 倍。
-- **没有设 `max_memory`**。按层均分不会给 device 0 的视觉塔和激活留余量，长序列时会偶发 allocator OOM（释放缓存后重试成功，但会拖慢）。35B 冒烟和 8B 的 v4 训练都出现过一次。
+- **没有设 `max_memory`**。按层均分不会给 device 0 的视觉塔和激活留余量，长序列时会偶发 allocator OOM（释放缓存后重试成功，但会拖慢）。35B 冒烟和 8B 早期训练都出现过一次。
 - 如果正式训练反复 OOM，下一步是给 `from_pretrained` 传 `max_memory={0: "...", 1: "..."}` 手动压 device 0，而不是减 batch（减 batch 会改变有效 batch）。
 
 ## 6. 断点续训
@@ -209,24 +209,22 @@ AndroidWorld 的分数跨天不可复现：初始状态按「今天」生成，5
 
 ### AndroidWorld 上的已验证结果
 
-同一份 `teacher-v4-thought` 数据、同一套 LoRA + merger 配方，只换基座：
+当前模型是 Qwen3.6-35B-A3B + `teacher-v8-thought`，训练 run 为 `run_sft_teacher-v8-thought_20261206-221018`。最新评测 `eval_988088465f064509a5ba762914d6ec1b` 覆盖 84 题 × seed 0–2，temperature 0，共 252 trial，基础设施错误 0：
 
-| 模型 | 基座 | 成功 | 备注 |
-|---|---|---|---|
-| base | Qwen3-VL-8B | 7/84 | `eval_2d035e1b…`，未训练 |
-| `teacher-v2-thought` | Qwen3-VL-8B | 12/84 | 与 v4 同日同 serving 快照 |
-| `teacher-v4-thought` | Qwen3-VL-8B | 15/84 | 与 v2 同日同 serving 快照 |
-| `teacher-v3-thought` | Qwen3-VL-8B | 15/84 | 另一天，仅作参考 |
-| base | Qwen3.6-35B-A3B | 7/84 | `eval_458328d6…`，未训练，另一批次 |
-| **`teacher-v4-thought`** | **Qwen3.6-35B-A3B** | **28/84** | `run_sft_teacher-v4-thought_20261204-005858`，另一批次 |
+| 模型 | pass@1 | pass@3 | 非法输出 |
+|---|---:|---:|---:|
+| **`run_sft_teacher-v8-thought_20261206-221018-final`** | **106/252（42.1%）** | **47/84（56.0%）** | 2 |
 
-Qwen3.6-35B 是目前 AndroidWorld 上最好的学生，接近 8B 的两倍。但这一轮不在与 8B 相同的评测请求里，严格按「成对跑」的规矩只能算参考；28 与 15 的差距（13 题）远大于实测的跨天抖动（同一 checkpoint 跨天 17→12，13/84 动作序列不变），所以方向可信、精确值不可比。
+未训练的 **Qwen3.6-35B-A3B base 基线为 7/84**（`eval_458328d6…`）。base 与 v8 不在同一个评测请求中，只保留作基座参照，不直接计算提升幅度。v8 在 System 上为 12/12、SportsTracker 为 9/18；SimpleCalendar 为 25/51、SaveCopy 为 0/3，Recipe 为 7/36、Tasks 为 12/18。
 
-训练指标：2 epoch / 8106 步 / 254 次更新，loss 0.42（8B 同配方 0.55），1.44 样本/秒；训练 5647 秒，含预处理与导出共 6629 秒，2 张 H800。
+这次成功不能脱离梯度裁剪单独归因于新数据。同一份 v8 数据、同一学习率和 epoch 数，未裁剪的 `run_sft_teacher-v8-thought_20261206-040357` 在约 14k sample step 起发生优化失稳，raw grad norm 最高 1677，最终单次评测仅 1/84。加入 `max_grad_norm=1.0` 后：
 
-同一个修复后的 serving 快照下，v4 与 v2 的成功题有 9 条互换（v4 独得 9 条、v2 独得 6 条），净差 3 题，McNemar p≈0.66，**不能说 recovery 数据带来了显著收益，只能说没有受害证据**。这是当前 SFT 数据侧最诚实的结论。
+- raw grad norm 中位数 1.56、最大 4.55，没有 >20 的更新；指标图记录的是裁剪前的值。
+- 14001–16996 步平均 loss 0.377，没有再现未裁剪 run 的后段上升。
+- 2 epoch 共 16996 sample step / 532 次更新，最终平均 loss 0.467；训练 11597 秒，含预处理与导出 13297 秒，2 张 H800。
+- `checkpoint_every=1` 同时保留了 epoch-1 和 final；epoch-1 是 8498 步 / 266 次更新。
 
-失败的形态比分数更重要：v4 的 84 题里大量 episode 是「步数耗尽」而不是「提前放弃」，说明模型学会了不轻易 terminate，但还没学会判断「点没反应」。
+`teacher-v8-thought` 共 8498 行 / 504 episode，由多轮教师正例与 recovery 构成，包含 51 条 r4 Kimi 教师成功 episode。Recipe 每题最多保留 3 条差异性正例，短任务家族行 ×2；Console 只注册这一版数据集。
 
 ## 9. 加一个新基座
 

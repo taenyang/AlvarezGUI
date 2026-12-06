@@ -29,6 +29,8 @@ class RuntimeBackendRetiredError(Exception):
 
 
 EVAL_PRIORITY = 8
+# Attempts per evaluation slot (model, task, seed) when trials hit infrastructure errors.
+MAX_TRIAL_ATTEMPTS = 3
 # An H800 evaluation's model is ready once its own pod published an endpoint, or the console put that
 # version online on H800 as a resident deployment (its pod serves every evaluation of the version).
 READY_MODELS_SQL = """ARRAY(
@@ -65,7 +67,7 @@ class EvaluationRequest(BaseModel):
     model_versions: list[str] = Field(min_length=1, max_length=6)
     tasks: list[TaskSpec] = Field(min_length=1)
     trials_per_task: int = Field(default=1, ge=1, le=50)
-    max_steps: int = Field(default=5, ge=1, le=50)
+    max_steps: int = Field(default=5, ge=1, le=80)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     seed: int = 0
     runtime_backend: Literal["firecracker", "docker"] = "firecracker"
@@ -163,12 +165,20 @@ def summarize_trials(trials: list[dict[str, Any]]) -> dict[str, Any]:
     invalid = sum(t["outcome"] == "invalid_output" for t in scored)
     valid_steps = sum(t["model_steps"] for t in scored)
     latencies = sorted(latency for t in scored for latency in t["latencies_ms"])
+    # pass@k: a task counts once if any of its k trials succeeded (k = trials_per_task).
+    passed: dict[tuple[str, str], bool] = {}
+    for t in scored:
+        key = (t["task_type"], t["app_image"])
+        passed[key] = passed.get(key, False) or t["outcome"] == "success"
     return {
         "trials": len(trials),
         "finished": len(finished),
         "scored": len(scored),
         "successes": successes,
         "success_rate": successes / len(scored) if scored else None,
+        "tasks_scored": len(passed),
+        "tasks_passed": sum(passed.values()),
+        "pass_at_k": sum(passed.values()) / len(passed) if passed else None,
         "mean_reward": statistics.fmean(t["reward_total"] for t in scored) if scored else None,
         "mean_steps": statistics.fmean(t["steps"] for t in scored) if scored else None,
         "invalid_outputs": invalid,
@@ -483,7 +493,12 @@ class ConsoleStore:
                            AS active,
                        count(t.task_id) FILTER (WHERE t.status = 'SUCCEEDED') AS successes,
                        count(t.task_id) FILTER (WHERE t.status = 'CANCELED') AS canceled
-                FROM evaluations AS ev LEFT JOIN tasks AS t ON t.eval_id = ev.eval_id
+                FROM evaluations AS ev LEFT JOIN (
+                    -- Latest attempt per slot: a retried trial counts once.
+                    SELECT DISTINCT ON (eval_id, policy_version, task_type, app_image, seed) *
+                    FROM tasks WHERE eval_id IS NOT NULL
+                    ORDER BY eval_id, policy_version, task_type, app_image, seed, created_at DESC
+                ) AS t ON t.eval_id = ev.eval_id
                 GROUP BY ev.eval_id ORDER BY ev.created_at DESC LIMIT %s
                 """,
                 (limit,),
@@ -508,7 +523,7 @@ class ConsoleStore:
             ).fetchone()
             if evaluation is None:
                 return None
-            trials = self._trials("t.eval_id = %s", (eval_id,))
+            trials = _latest_attempts(self._trials("t.eval_id = %s", (eval_id,)))
         summary = []
         for model_version in evaluation["model_versions"]:
             model_trials = [t for t in trials if t["policy_version"] == model_version]
@@ -549,13 +564,15 @@ class ConsoleStore:
                 """
                 SELECT ev.eval_id, ev.model_versions, ev.model_endpoint, ev.output_format,
                        COALESCE((SELECT jsonb_object_agg(me.model_version, me.endpoint) FROM evaluation_model_endpoints AS me
-                                 WHERE me.eval_id = ev.eval_id), '{}'::jsonb) AS model_endpoints
+                                 WHERE me.eval_id = ev.eval_id), '{}'::jsonb) AS model_endpoints,
+                       (SELECT jsonb_agg(DISTINCT t.policy_version) FROM tasks AS t
+                        WHERE t.eval_id = ev.eval_id AND t.status = ANY(%s)) AS active_versions
                 FROM evaluations AS ev
                 WHERE ev.accelerator = 'h800'
                   AND EXISTS (SELECT 1 FROM tasks AS t WHERE t.eval_id = ev.eval_id AND t.status = ANY(%s))
                 ORDER BY ev.created_at
                 """,
-                (list(ACTIVE_STATUSES),),
+                (list(ACTIVE_STATUSES), list(ACTIVE_STATUSES)),
             ).fetchall()
 
     def set_version_endpoint(self, eval_id: str, model_version: str, endpoint: str | None, token: str | None) -> bool:
@@ -726,6 +743,48 @@ class ConsoleStore:
                 created.append(result)
         return created
 
+    def retry_errored_trials(self, eval_id: str | None = None) -> list[dict[str, Any]]:
+        """Requeue, with the same seed, each evaluation slot whose latest attempt hit an infrastructure
+        error (outcome "error"); policy outcomes stay. Without eval_id (the scheduler's sweep) only
+        evaluations with an error in the last 10 minutes are scanned."""
+        scope = ("t.eval_id = %s", (eval_id,)) if eval_id else (
+            """t.eval_id IN (SELECT eval_id FROM tasks WHERE eval_id IS NOT NULL AND status = 'FAILED'
+                             AND updated_at > CURRENT_TIMESTAMP - interval '10 minutes')""", ())
+        created = []
+        with self.connection.transaction():
+            rows = self.connection.execute(
+                f"""
+                SELECT t.eval_id, t.task_type, t.instruction, t.app_image, t.policy_version, t.max_steps,
+                       t.temperature, t.seed, t.runtime_backend, t.status, e.result
+                FROM tasks AS t JOIN episodes AS e ON e.task_id = t.task_id
+                WHERE {scope[0]}
+                ORDER BY t.created_at
+                FOR UPDATE OF t
+                """,
+                scope[1],
+            ).fetchall()
+            latest: dict[tuple[Any, ...], dict[str, Any]] = {}
+            attempts: dict[tuple[Any, ...], int] = {}
+            for row in rows:
+                slot = (row["eval_id"], row["policy_version"], row["task_type"], row["app_image"], row["seed"])
+                latest[slot] = row
+                attempts[slot] = attempts.get(slot, 0) + 1
+            tasks = TaskStore(self.connection)
+            for slot, row in latest.items():
+                if attempts[slot] >= MAX_TRIAL_ATTEMPTS or trial_outcome(row["status"], row["result"]) != "error":
+                    continue
+                result, _ = tasks.create_task(
+                    TaskCreateRequest(
+                        task_type=row["task_type"], instruction=row["instruction"], app_image=row["app_image"],
+                        policy_version=row["policy_version"], max_steps=row["max_steps"], priority=EVAL_PRIORITY,
+                        temperature=row["temperature"], seed=row["seed"], runtime_backend=row["runtime_backend"],
+                    ),
+                    f"{row['eval_id']}:{row['policy_version']}:{row['app_image']}:{row['seed']}:attempt-{attempts[slot] + 1}",
+                    {"eval_id": row["eval_id"]},
+                )
+                created.append(result)
+        return created
+
     def run_evaluations(self, run_id: str) -> list[str]:
         with self.connection.transaction():
             rows = self.connection.execute(
@@ -786,6 +845,18 @@ class ConsoleStore:
                                          if actions_only else steps)
             trials.append(trial)
         return trials
+
+
+def _latest_attempts(trials: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One trial per evaluation slot (model, task, seed): the last attempt, with its attempt count.
+    _trials orders attempts of a slot by creation."""
+    latest: dict[tuple[Any, ...], dict[str, Any]] = {}
+    attempts: dict[tuple[Any, ...], int] = {}
+    for trial in trials:
+        slot = (trial["policy_version"], trial["task_type"], trial["app_image"], trial["seed"])
+        latest[slot] = trial
+        attempts[slot] = attempts.get(slot, 0) + 1
+    return [{**trial, "attempts": attempts[slot]} for slot, trial in latest.items()]
 
 
 def _evaluation_status(active: int, canceled: int) -> str:

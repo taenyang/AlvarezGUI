@@ -46,6 +46,7 @@ class Scheduler:
             store = TaskStore(connection)
             store.requeue_expired_leases()
             store.requeue_stale_allocating(self.stale_after)
+            ConsoleStore(connection).retry_errored_trials()  # Evaluation trials lost to infrastructure errors.
             nodes = ConsoleStore(connection).list_nodes() if self.use_node_capacity else []
         for backend in self.runtime_backends:
             capacity = self.max_active
