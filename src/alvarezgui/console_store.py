@@ -29,7 +29,8 @@ class RuntimeBackendRetiredError(Exception):
 
 
 EVAL_PRIORITY = 4  # Below ROLLOUT_PRIORITY: online RL must not starve behind a large eval queue.
-# Attempts per evaluation slot (model, task, seed) when trials hit infrastructure errors.
+# Automatic attempts per evaluation slot (model, task, seed) after infrastructure errors.
+# An explicit console retry may exceed this limit.
 MAX_TRIAL_ATTEMPTS = 3
 # An H800 evaluation's model is ready once its own pod published an endpoint, or the console put that
 # version online on H800 as a resident deployment (its pod serves every evaluation of the version).
@@ -131,6 +132,8 @@ class RolloutRetryRequest(BaseModel):
 
 class RolloutRequest(BaseModel):
     round: int = Field(ge=0)
+    # Dynamic sampling appends fresh slots to the same group instead of replacing its original rollouts.
+    slot_offset: int = Field(default=0, ge=0)
     policy_version: str = Field(min_length=1)
     group_size: int = Field(ge=2, le=16)
     max_steps: int = Field(ge=1, le=50)
@@ -160,7 +163,7 @@ def trial_outcome(status: str, result: dict[str, Any] | None) -> str:
 
 def summarize_trials(trials: list[dict[str, Any]]) -> dict[str, Any]:
     finished = [t for t in trials if t["outcome"] not in {"queued", "running"}]
-    scored = [t for t in finished if t["outcome"] != "canceled"]
+    scored = [t for t in finished if t["outcome"] not in {"canceled", "error"}]
     successes = sum(t["outcome"] == "success" for t in scored)
     invalid = sum(t["outcome"] == "invalid_output" for t in scored)
     valid_steps = sum(t["model_steps"] for t in scored)
@@ -668,7 +671,7 @@ class ConsoleStore:
             tasks = TaskStore(self.connection)
             for group in request.groups:
                 spec = group.task
-                for index in range(request.group_size):
+                for index in range(request.slot_offset, request.slot_offset + request.group_size):
                     result, _ = tasks.create_task(
                         TaskCreateRequest(
                             task_type=spec.task_type,
@@ -746,7 +749,8 @@ class ConsoleStore:
     def retry_errored_trials(self, eval_id: str | None = None) -> list[dict[str, Any]]:
         """Requeue, with the same seed, each evaluation slot whose latest attempt hit an infrastructure
         error (outcome "error"); policy outcomes stay. Without eval_id (the scheduler's sweep) only
-        evaluations with an error in the last 10 minutes are scanned."""
+        evaluations with an error in the last 10 minutes are scanned, up to MAX_TRIAL_ATTEMPTS.
+        An explicit eval_id is a manual retry and may exceed that automatic limit."""
         scope = ("t.eval_id = %s", (eval_id,)) if eval_id else (
             """t.eval_id IN (SELECT eval_id FROM tasks WHERE eval_id IS NOT NULL AND status = 'FAILED'
                              AND updated_at > CURRENT_TIMESTAMP - interval '10 minutes')""", ())
@@ -771,7 +775,8 @@ class ConsoleStore:
                 attempts[slot] = attempts.get(slot, 0) + 1
             tasks = TaskStore(self.connection)
             for slot, row in latest.items():
-                if attempts[slot] >= MAX_TRIAL_ATTEMPTS or trial_outcome(row["status"], row["result"]) != "error":
+                if ((eval_id is None and attempts[slot] >= MAX_TRIAL_ATTEMPTS)
+                        or trial_outcome(row["status"], row["result"]) != "error"):
                     continue
                 result, _ = tasks.create_task(
                     TaskCreateRequest(

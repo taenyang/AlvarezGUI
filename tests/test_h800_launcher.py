@@ -557,34 +557,29 @@ class H800LauncherTest(unittest.TestCase):
             self.assertIsNone(cfs_staged_copy(uris["remote"], root))
             self.assertIsNone(cfs_staged_copy("file:///etc/passwd", root))
 
-    def test_console_limits_from_heartbeat_reply_gate_new_pods(self) -> None:
+    def test_training_has_no_concurrency_limit(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory, "cfs")
-            (root / "alvarez-runs/run_x").mkdir(parents=True)
-            (root / "alvarez-runs/run_x/run.json").write_text("{}")
-            paths = []
+            runs = iter({"run_id": f"run_{index}"} for index in range(6))
+            heartbeat = {}
 
             def call(method, path, body=None, *args, **kwargs):
-                paths.append(path)
                 if path.endswith("/heartbeat"):
-                    self.assertEqual((body["capacity"]["max_training_runs"], body["capacity"]["max_evaluations"]), (4, 2))
-                    return {"capacity": {"training_runs": 1, "evaluations": 1}}
-                return [] if path == "/internal/v1/evaluations/h800" else {"run": None}
+                    heartbeat.update(body)
+                    return {"capacity": {"training_runs": 1, "evaluations": 1}}  # Stale limits are ignored.
+                return {"run": next(runs, None)} if path.endswith("/training/claim") else []
 
             cp = MagicMock()
             cp.call.side_effect = call
             launcher = FakeLauncher(root, Path(directory, "gpu"), cp)
-            launcher.advance = MagicMock()
+            launcher.start = MagicMock()
             launcher.tick()
-            self.assertTrue(any("claim" in path for path in paths))  # 1 active < ceiling 4.
-            self.assertEqual((launcher.run_limit, launcher.serving_limit), (1, 1))
-            paths.clear()
-            launcher.tick()
-            self.assertFalse(any("claim" in path for path in paths))  # 1 active, console limit 1.
+            self.assertEqual(launcher.start.call_count, 6)
+            self.assertEqual(heartbeat["capacity"], {})  # The console shows “–”, not adjustable ceilings.
 
 
     def test_every_model_of_an_evaluation_gets_its_own_pod_with_no_card_cap(self) -> None:
-        """H800 has no fixed card quota: a 6-model evaluation gets 6 pods at once (the cluster schedules them)."""
+        """All evaluations start at once, and a 6-model evaluation gets 6 pods for the cluster to schedule."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory, "cfs")
             versions = [f"m{index}" for index in range(6)]
@@ -594,13 +589,10 @@ class H800LauncherTest(unittest.TestCase):
             cp.call.side_effect = lambda method, path, body=None, *a, **k: active if path.endswith("/evaluations/h800") else {}
             launcher = FakeLauncher(root, Path(directory, "gpu"), cp)
             launcher.serving_model = lambda version: Path(directory, version)
-            launcher.serving_limit = 1  # Console limit counts evaluations, not cards.
-            launcher.tick_evaluations()
-            self.assertEqual([path.name for path in launcher.serving_dirs()], ["eval_a"])
-            self.assertEqual(sorted(launcher.deployments), [f"alvarez-eval-a-m{index}" for index in range(6)])
-            launcher.serving_limit = 2
             launcher.tick_evaluations()
             self.assertEqual([path.name for path in launcher.serving_dirs()], ["eval_a", "eval_b"])
+            self.assertEqual(sorted(launcher.deployments),
+                             sorted([f"alvarez-eval-a-m{index}" for index in range(6)] + ["alvarez-eval-b-m0"]))
 
     def test_model_pod_restart_cap_fails_the_evaluation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -20,7 +20,7 @@ from pydantic import SecretStr, ValidationError
 from alvarezgui.app import create_app
 from alvarezgui.auth import MAX_FAILURES, SESSION_COOKIE, ConsoleAuth
 from testdb import test_settings
-from alvarezgui.console_store import ConsoleStore, EvaluationRequest, screenshot_path, trial_outcome
+from alvarezgui.console_store import ConsoleStore, EvaluationRequest, screenshot_path, summarize_trials, trial_outcome
 from alvarezgui.consumer import Consumer
 from alvarezgui.db import connect
 from alvarezgui.model_service import PolicyModelService
@@ -31,7 +31,7 @@ from alvarezgui.scheduler import Scheduler
 from alvarezgui.task_store import TaskCreateRequest, TaskStore
 from alvarezgui.training_agent import (
     TrainingAgent, checkpoint_retained, episode_advantages, round_tasks, rollout_metrics, step_advantages,
-    train_options,
+    stuck_steps, train_options,
 )
 
 PASSWORD = "test-console-password"
@@ -279,8 +279,23 @@ class ConsoleApiTest(unittest.TestCase):
         self.assertEqual(rerun["summary"][0]["trials"], 3)
         self.assertEqual([(t["seed"], t["attempts"]) for t in rerun["trials"] if t["policy_version"] == "base-v1"],
                          [(7, 1), (8, 2), (9, 1)])
+        # The scheduler stops at three attempts; an explicit console retry can still recover a persistent error.
+        with connect(self.settings) as connection:
+            for automatic_retries in (1, 0):
+                failed = connection.execute(
+                    """SELECT task_id FROM tasks WHERE eval_id = %s AND policy_version = 'base-v1' AND seed = 8
+                       ORDER BY created_at DESC LIMIT 1""", (eval_id,),
+                ).fetchone()["task_id"]
+                connection.execute("UPDATE tasks SET status = 'FAILED', updated_at = CURRENT_TIMESTAMP WHERE task_id = %s",
+                                   (failed,))
+                connection.execute("UPDATE episodes SET result = %s WHERE task_id = %s",
+                                   (json.dumps({"error": "sandbox network unavailable"}), failed))
+                self.assertEqual(len(ConsoleStore(connection).retry_errored_trials()), automatic_retries)
+        self.assertEqual(retry()["retried_trials"], 1)
         self.drain()
         rerun = json.loads(call(self.app, "GET", f"/api/v1/evaluations/{eval_id}", headers=bearer())[2])
+        self.assertEqual([(t["seed"], t["attempts"]) for t in rerun["trials"] if t["policy_version"] == "base-v1"],
+                         [(7, 1), (8, 4), (9, 1)])
         self.assertEqual((rerun["status"], rerun["summary"][0]["successes"], rerun["summary"][0]["scored"]),
                          ("FINISHED", 3, 3))
         listed = json.loads(call(self.app, "GET", "/api/v1/evaluations", headers=bearer())[2])
@@ -759,6 +774,25 @@ class ConsoleApiTest(unittest.TestCase):
                               {"endpoint": None, "token": None}, bearer())[0], 200)
         with connect(self.settings) as connection:
             self.assertIsNone(TaskStore(connection).claim_next_queued())  # Withdrawn: the other rollout waits.
+
+    def test_rollout_refill_slots_have_fresh_seeds_and_idempotency_keys(self) -> None:
+        run_body = {
+            "algorithm": "grpo", "base_model": "base-v1", "environment_version": "env", "reward_version": "r",
+            "config": {"tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}], "group_size": 2},
+        }
+        run_id = json.loads(call(self.app, "POST", "/api/v1/training/runs", run_body,
+                                 bearer(**{"Idempotency-Key": "refill-run"}))[2])["run_id"]
+        call(self.app, "POST", "/internal/v1/training/claim", headers=bearer())
+        rollout = {"round": 0, "slot_offset": 8, "policy_version": "base-v1", "group_size": 2,
+                   "max_steps": 2, "temperature": 1.0, "seed": 100,
+                   "groups": [{"group_id": "r0-t0", "task": {"task_type": "shopping", "app_image": "android-shop-v1"}}]}
+        status, _, payload = call(self.app, "POST", f"/internal/v1/training/runs/{run_id}/rollouts", rollout, bearer())
+        self.assertEqual(status, 200, payload)
+        with connect(self.settings) as connection:
+            rows = connection.execute("SELECT seed, idempotency_key FROM tasks ORDER BY seed").fetchall()
+        self.assertEqual([row["seed"] for row in rows], [108, 109])
+        self.assertTrue([row["idempotency_key"].endswith(":8") for row in rows][0])
+        self.assertTrue(rows[1]["idempotency_key"].endswith(":9"))
 
     def test_h800_online_deployment_serves_evaluations_and_rollouts_of_its_version(self) -> None:
         """上线到 H800 keeps a resident service: the version's trials claim and use it without any evaluation pod."""
@@ -1449,6 +1483,32 @@ class ConsolePureTest(unittest.TestCase):
                                          + [{"outcome": "success", "attempts": 3, "reward_total": 0.0, "steps": 1,
                                              "group_id": "g"}])["rollout/retries"], 2.0)
 
+    def test_zero_variance_groups_get_bounded_refills_with_fresh_slots(self) -> None:
+        state = {"tasks": [
+            {"episode_id": f"e{i}", "policy_version": "p", "task_type": "shopping", "app_image": "android-shop-v1",
+             "instruction": "i", "group_id": "g", "outcome": "unsuccessful", "reward_total": 0.0, "attempts": 1}
+            for i in range(2)
+        ]}
+        cp = MagicMock()
+        cp.call.side_effect = lambda method, path, body=None: (
+            {"status": "RUNNING", "tasks": state["tasks"]} if method == "GET" else {"tasks": []})
+        agent = TrainingAgent(cp, work_root=Path("/tmp"))
+        run = {"run_id": "run_x", "config": {"group_size": 2, "mixed_group_resamples": 1, "max_steps": 3,
+                                             "temperature": 1.0, "seed": 7}}
+        self.assertIsNone(agent.finished_rollouts(run, 0))
+        refill = next(c for c in cp.call.call_args_list
+                      if c.args[0] == "POST" and c.args[1].endswith("/rollouts"))
+        self.assertEqual(refill.args[2]["slot_offset"], 2)
+        self.assertEqual(refill.args[2]["seed"], 7)
+        state["tasks"] += [{**state["tasks"][0], "episode_id": "e2", "outcome": "success", "reward_total": 1.0},
+                           {**state["tasks"][0], "episode_id": "e3"}]
+        self.assertEqual(len(agent.finished_rollouts(run, 0)), 4)  # Mixed after refill: train all 4.
+        for task in state["tasks"]:
+            task["outcome"], task["reward_total"] = "unsuccessful", 0.0
+        self.assertEqual(len(agent.finished_rollouts(run, 0)), 4)  # Still zero, but the budget is exhausted.
+        self.assertEqual(sum(c.args[0] == "POST" and c.args[1].endswith("/rollouts")
+                             for c in cp.call.call_args_list), 1)
+
     def test_invalid_output_is_penalized_and_its_step_trains(self) -> None:
         from alvarezgui.training_agent import INVALID_OUTPUT_REWARD
 
@@ -1559,6 +1619,18 @@ class ConsolePureTest(unittest.TestCase):
         self.assertEqual(trial_outcome("FAILED", {"error": "sandbox lease expired"}), "error")
         self.assertEqual(trial_outcome("WAITING_MODEL", None), "running")
 
+    def test_trial_summary_excludes_infrastructure_errors(self) -> None:
+        trials = [
+            {"outcome": outcome, "task_type": "android_world", "app_image": app_image,
+             "model_steps": 1, "latencies_ms": [10], "reward_total": reward, "steps": 1}
+            for outcome, app_image, reward in (("success", "a", 1), ("error", "a", 0), ("error", "b", 0))
+        ]
+        summary = summarize_trials(trials)
+        self.assertEqual((summary["trials"], summary["finished"], summary["scored"]), (3, 3, 1))
+        self.assertEqual((summary["successes"], summary["success_rate"]), (1, 1.0))
+        self.assertEqual((summary["tasks_scored"], summary["tasks_passed"], summary["pass_at_k"]), (1, 1, 1.0))
+        self.assertEqual(summary["outcomes"]["error"], 2)
+
     def test_screenshot_path_stays_inside_roots(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp, "runs")
@@ -1658,6 +1730,19 @@ for (const algorithm of ['grpo', 'dapo', 'dr_grpo', 'gigpo']) {
         self.assertIn('knob("output_format"', source)
         self.assertIn('knob("shuffle"', source)
 
+    def test_remote_sandbox_health_is_not_reported_as_unhealthy(self) -> None:
+        source = Path(__file__, "../../src/alvarezgui/console/app.js").resolve().read_text()
+        self.assertIn('s.healthy === false ? h("span", { class: "error-text" }, " 不健康") : ""', source)
+
+    def test_guide_opens_as_closable_floating_dialog(self) -> None:
+        root = Path(__file__, "../../src/alvarezgui/console").resolve()
+        page = (root / "index.html").read_text()
+        self.assertIn('class="guide-fab"', page)
+        self.assertIn('<dialog class="guide-dialog"', page)
+        self.assertIn('method="dialog"', page)
+        self.assertNotIn('data-nav="guide"', page)
+        self.assertIn("dialog.showModal()", (root / "app.js").read_text())
+
     def test_training_config_whitelist(self) -> None:
         with self.assertRaises(ValidationError):
             TrainingConfig.model_validate({"base_model_path": "/root"})
@@ -1703,6 +1788,24 @@ for (const algorithm of ['grpo', 'dapo', 'dr_grpo', 'gigpo']) {
         rollouts[1]["step_records"] = [{"model_output": {"entropy": 0.1}}, {"model_output": None}]
         rollouts[2]["step_records"] = [{"model_output": {"entropy": 9.0}}]  # error rollouts are not scored
         self.assertAlmostEqual(rollout_metrics(rollouts)["rollout/entropy"], 0.3)
+
+    def test_stuck_penalty_trains_only_verified_repeats_and_never_punishes_success(self) -> None:
+        def step(step_id, screen="same", action="tap"):
+            return {"step_id": step_id, "observation": {"screen_hash": screen}, "done": False,
+                    "action": {"type": action, "x": 1, "y": 2, "thought": f"attempt {step_id}"},
+                    "model_output": {"raw_output": "{}"}}
+
+        failed = {"episode_id": "bad", "group_id": "g", "outcome": "unsuccessful", "reward_total": 0.0, "steps": 4,
+                  "step_records": [step(0), step(1), step(2), step(3, screen="changed")]}
+        succeeded = {**failed, "episode_id": "ok", "outcome": "success", "reward_total": 1.0}
+        self.assertEqual(stuck_steps(failed), {2})
+        advantages = step_advantages([failed, succeeded], "grpo", 4, {"stuck_penalty": -0.05})
+        self.assertAlmostEqual(advantages[("bad", 2)][0], -1.05)
+        self.assertEqual(advantages[("bad", 0)][0], -1.0)
+        self.assertEqual(advantages[("ok", 2)][0], 1.0)
+        metrics = rollout_metrics([failed, succeeded])
+        self.assertEqual(metrics["rollout/stuck_episode_rate"], 1.0)  # Detection is reported even for successes.
+        self.assertEqual(metrics["rollout/adjacent_repeat_rate"], 1.0)
 
     def test_step_advantages_per_algorithm(self) -> None:
         def step(step_id, board):

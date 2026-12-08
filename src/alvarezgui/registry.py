@@ -137,6 +137,10 @@ class TrainingConfig(BaseModel):
     step_advantage_omega: float | None = Field(default=None, ge=0, le=10)  # GiGPO step term; 0 turns it off
     step_advantage_gamma: float | None = Field(default=None, gt=0, le=1)
     invalid_output_reward: float = Field(default=-0.2, ge=-1, le=0)
+    # Extra group-size samples for an all-equal group; zero preserves the original one-shot rollout.
+    mixed_group_resamples: int = Field(default=0, ge=0, le=3)
+    # Penalize only repeated actions from an unchanged screen; final task success stays a separate metric.
+    stuck_penalty: float = Field(default=0.0, ge=-1, le=0)
     group_size: int = Field(default=4, ge=2, le=16)
     # ponytail: 100 is only a runaway guard (about 18-36 h at 11-23 min a round), not a tuned limit.
     rounds: int = Field(default=1, ge=1, le=100)
@@ -200,6 +204,8 @@ class TrainingRunRequest(BaseModel):
                       "loss_normalization_constant", "step_advantage_omega", "step_advantage_gamma")
         if self.algorithm == "sft" and any(getattr(self.config, name) is not None for name in components):
             raise ValueError("policy-algorithm components apply only to grpo, dapo, dr_grpo and gigpo")
+        if self.algorithm == "sft" and (self.config.mixed_group_resamples or self.config.stuck_penalty):
+            raise ValueError("rollout resampling and stuck penalties require an online policy algorithm")
         if self.algorithm == "sft" and self.dataset_version is None:
             raise ValueError("sft requires dataset_version")
         if self.algorithm != "sft" and self.dataset_version is None and not self.config.tasks:

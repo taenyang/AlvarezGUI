@@ -187,7 +187,7 @@ flowchart LR
 | 算法 | `sft`，或在线策略算法 `grpo`、`dapo`、`dr_grpo`、`gigpo`（区别见[策略优化算法](#策略优化算法)） |
 | 基础模型 | 必须与算法兼容，不兼容时创建时就会被拒绝 |
 | SFT 专用 | 数据集、merger、输出格式、打乱 |
-| 在线算法专用 | `train_set`、`tasks_per_round`（1–16）、group 大小、轮数（1–100）、采样 temperature、`clip_epsilon`、runtime；DAPO 另有 `clip_epsilon_high`（默认 0.28） |
+| 在线算法专用 | `train_set`、`tasks_per_round`（1–16）、group 大小、轮数（1–100）、采样 temperature、`clip_epsilon`、runtime；零方差组补采 `mixed_group_resamples`、无进展重复动作惩罚 `stuck_penalty`；DAPO 另有 `clip_epsilon_high`（默认 0.28） |
 | 通用 | LoRA / 全参数、学习率、epoch、梯度累积、梯度裁剪（`max_grad_norm`）、micro-batch、预处理缓存、梯度检查点、seed |
 | `eval_set` | 训练成功后自动在这个题目集上评测 |
 | `checkpoint_every` | 每 N 轮 / N 个 epoch 保留一个 checkpoint |
@@ -204,13 +204,14 @@ SFT 当前最稳的 AndroidWorld 配方是 `run_sft_teacher-v8-thought_20261206-
 | 预处理缓存 / 梯度检查点 | 开 / 开 | 本次训练 11597 秒，含预处理与导出 13297 秒，2 张 H800 |
 | 评测 | `android_world-eval` 84 题，50 步，temperature 0 | 对比模型必须放进同一个评测请求 |
 
-最新 v8 评测 `eval_988088465f064509a5ba762914d6ec1b` 覆盖 84 题 × seed 0–2，共 252 trial，基础设施错误 0：
+最新同请求对照 `eval_d0cc023863a74b79904243ec89274d73` 覆盖 84 题 × seeds 1000000/1000001、temperature 0、50 步。基础设施 error 不进入分母：
 
-| 模型 | pass@1 | pass@3 | 非法输出 |
+| 模型 | pass@1 | pass@2 | 剩余基础设施 error |
 |---|---:|---:|---:|
-| **`run_sft_teacher-v8-thought_20261206-221018-final`** | **106/252（42.1%）** | **47/84（56.0%）** | 2 |
+| **`run_sft_teacher-v8-thought_20261206-221018-final-merged-s5g`** | **102/168（60.7%）** | **59/84（70.2%）** | 0 |
+| `rl-hard-v8-grpo-stuck-r2` | 97/167（58.1%） | 54/84（64.3%） | 1 |
 
-未训练的 **Qwen3.6-35B-A3B base 基线为 7/84**（`eval_458328d6…`）。base 与 v8 不在同一个评测请求中，只保留作基座能力参照，不直接计算提升幅度。v8 在 System 上为 12/12、SportsTracker 为 9/18；SimpleCalendar 为 25/51、SaveCopy 为 0/3，后续应针对弱家族补数据，而不是只增加总行数。
+167 个双方均有效的配对中，SFT 独有成功 18、GRPO 独有成功 13，McNemar p=0.473，**没有可靠成功率收益**；训练分布内的重复/卡住指标下降不能直接当作泛化提升。这里的 60.7% 也不能与旧批次的 42.1% 跨天直接比较。未训练的 **Qwen3.6-35B-A3B base 基线为 7/84**（`eval_458328d6…`），同样只作历史参照，不直接计算提升幅度。
 
 在线 RL 的表单默认值仍是推箱子时代调出来的（20 轮 × 8 题 × group 8），在 AndroidWorld 上没有同等规模的实测依据，第一次跑请按[策略优化算法](#怎么选)里的判断改：AndroidWorld 的最优解步数中位数远高于推箱子，`max_steps` 建议 50，`tasks_per_round` 建议 8–16（题目集只有 84 题，抽题不重复优先）。
 
@@ -226,7 +227,9 @@ SFT 当前最稳的 AndroidWorld 配方是 `run_sft_teacher-v8-thought_20261206-
 
 在**模型评测**页展开「新建模型评测」，选模型（checkpoint 默认折叠，最多 6 个）、runtime、推理资源和题目（单个任务或题目集）。一次评测最多 2304 个 trial（模型数 × 题数 × 每题次数）。
 
-建议主评测用 `temperature=0`，结果可复现，不同模型之间可以直接比较。`temperature=0` 的可复现性只在**同一环境、同一天**内成立：按「今天」生成初始状态的任务跨天后初始画面会变，50 步长轨迹会把微小差异级联放大（同一 v2 checkpoint 跨天两次只有 13/84 动作序列完全一致）。要比较两个模型，把它们放进**同一个评测请求**成对跑；跨天、跨批次的绝对分数只作参考。
+建议主评测用 `temperature=0` 减少采样随机性，但它**不保证跨 Pod 逐 token 一致**：不同服务实例、动态 batching、初始化并发和设备状态仍可能让首步输出不同，50 步长轨迹会把微小差异级联放大。按「今天」生成初始状态的任务跨天后也会变化。要比较两个模型，把它们放进**同一个评测请求**成对跑；跨天、跨批次的绝对分数只作参考，必要时用同 checkpoint 两个别名做 A/A 对照来量化剩余波动。
+
+基础设施 `error`（沙箱、ADB、截图上传等）不是策略结果：**不进入 `scored`、成功率、pass@k、mean reward/steps 的分母**，但仍显示在 `trials`、`finished` 和 `outcomes.error` 中。`invalid_output`、`max_steps`、`unsuccessful` 仍计入分母。调度器会对 error 按相同 seed 自动补跑，最多 3 次；评测结束后也可点「重跑出错的 trial」继续补跑，手动操作不受自动次数上限影响，结果按每个 slot 的最后一次 attempt 计算。
 
 选 H800 时每个模型一个按需 Pod；已经「上线到 H800」的版本不再起 Pod，直接用它的常驻服务。
 
@@ -283,7 +286,7 @@ flowchart LR
 
 每种算法其实是一组组件的预设（`training_agent.ALGORITHM_PRESETS`），见下面的[算法组件](#算法组件)。不改组件时，各算法的行为和下文描述一致。
 
-4 种算法都会跳过 advantage 为 0 的步骤：不下载截图，也不做前向。组内 reward 全相同时，GRPO、DAPO、Dr. GRPO 这一组每一步的 advantage 都是 0，整组被跳过；一轮里所有组都被跳过时，这一轮不更新模型。GiGPO 不一定整组跳过：组内都通关时，经过同一个状态的步骤如果后续步数不同，折扣回报也不同，步骤级 advantage 就不为 0。
+4 种算法都会跳过 advantage 为 0 的步骤：不下载截图，也不做前向。组内 reward 全相同且没有步级 shaping 时，GRPO、DAPO、Dr. GRPO 这一组每一步的 advantage 都是 0，整组被跳过；`mixed_group_resamples` 可以在训练前给这些组追加新 seed 的一整组 rollout，原轨迹仍保留。GiGPO 不一定整组跳过：组内都通关时，经过同一个状态的步骤如果后续步数不同，折扣回报也不同，步骤级 advantage 就不为 0。`stuck_penalty` 也能让失败轨迹中已确认的无进展重复步产生非零 advantage。
 
 把一条 rollout 看成论文里的一条回答，把其中每一步看成一个 token，各算法就能直接对应到这个平台上。
 
@@ -294,7 +297,7 @@ flowchart LR
 | 算法 | 每步 advantage | 每步 loss 权重 | clip 范围 | 额外机制 |
 |---|---|---|---|---|
 | **GRPO** | (R_i − mean R) / std R | 1 / (G · \|o_i\|)，每条 rollout 总权重相同；G 只数参与训练的 rollout | [1−ε, 1+ε] | 无 |
-| **DAPO** | (R_i − mean R) / std R | 1 / Σ\|o_i\|，所有步骤一视同仁 | [1−ε, 1+ε_high]，默认 ε=0.2、ε_high=0.28 | 截断过滤：到 `max_steps` 的 rollout 不参与 loss，但仍计入组均值。论文的动态采样会补采到满 batch，这里没有实现 |
+| **DAPO** | (R_i − mean R) / std R | 1 / Σ\|o_i\|，所有步骤一视同仁 | [1−ε, 1+ε_high]，默认 ε=0.2、ε_high=0.28 | 截断过滤：到 `max_steps` 的 rollout 不参与 loss，但仍计入组均值。可用补采预算追加零方差组，但不保证补到满 batch |
 | **Dr. GRPO** | R_i − mean R（不除 std） | 1 / (G · `max_steps`)，用常数代替 \|o_i\| | [1−ε, 1+ε] | 无 |
 | **GiGPO** | A_E(i) + ω · A_S(i, t)，ω=1 | 1 / Σ\|o_i\| | [1−ε, 1+ε] | 步骤级优势 A_S：同一组里画面相同的步骤（anchor state）比较折扣回报 γ^(T−t)·R_i，γ=0.95 |
 
@@ -319,11 +322,13 @@ flowchart LR
 | `step_advantage_gamma`：步级折扣 γ | 0–1，默认 0.95 | – | – | – | 0.95 |
 | `invalid_output_reward`：无效输出轨迹的 reward | −1–0，默认 −0.2 | −0.2 | −0.2 | −0.2 | −0.2 |
 
+- `mixed_group_resamples`：在线算法共用，默认 0、最多 3。终局 reward 全相同的组追加一整组新 seed，原轨迹不丢弃、仍进入基线；有运行时错误的组不补采。它是有预算的整组补采，不是 DAPO 论文的「持续补到满 batch」。
+- `stuck_penalty`：−1–0，默认 0。连续 3 个模型步动作相同（忽略 thought）且 UI 文本或 screen hash 未变，从第三步起给该步额外负 advantage；成功轨迹不罚，终局 reward 和评测成功率不变。全失败组因此只训练有证据的卡住步，不虚构任务进度 reward。
 - `drop_zero_variance_groups` 和「跳过 advantage 为 0 的步骤」不同：后者所有算法都会做，不影响分母；前者先把整组去掉，再算长度归一化的分母，被去掉的组不会稀释其余组的权重。
 - `overlong` 为 `mask` 时，被屏蔽的 rollout 不训练，但仍计入组内基线；为 `penalty` 时，它的 reward 改成 `overlong_penalty`，再参与基线和训练。这里的长度是步数，不是 DAPO 论文里的 token 长度，所以没有实现论文的线性软惩罚。
 - 无效输出指 JSON 不合法（或动作 schema 不符）。这样的 rollout 在出错那一步结束，这一步也作为训练行，拿这条 rollout 的负 advantage。`invalid_output_reward` 只影响训练，评测的成功率和 reward 不变。
 - 组件只对在线算法生效，SFT 设置这些字段会被拒绝。
-- 组合示例：GRPO 加 `loss_normalization=batch_steps` 和 `clip_epsilon_high=0.28`，就是去掉截断过滤和动态采样的 DAPO；Dr. GRPO 加 `step_advantage_omega=1`，接近 GiGPO，只差长度归一化的分母。
+- 组合示例：GRPO 加 `loss_normalization=batch_steps` 和 `clip_epsilon_high=0.28`，就是去掉截断过滤、且不启用补采预算的 DAPO；Dr. GRPO 加 `step_advantage_omega=1`，接近 GiGPO，只差长度归一化的分母。
 
 ### 各算法解决什么问题
 
@@ -336,7 +341,7 @@ flowchart LR
 ```
 
 - **GRPO**（DeepSeekMath）：每条 rollout 先在内部对步骤求平均，再在组内求平均。问题在于，advantage 为负时，越长的 rollout 每一步分到的惩罚越小。AndroidWorld 里一次 50 步的失败，每一步只受 1/50 的惩罚。
-- **DAPO**：所有步骤直接平均，长 rollout 不再被摊薄。上界放宽到 0.28，让低概率但正确的动作更容易被提高，避免熵塌缩。被步数上限截断的 rollout 可能只是「还没走完」，不当作失败惩罚。论文还有动态采样：丢掉 reward 全相同的组后继续采样，直到 batch 填满。本平台所有算法都会跳过这些组，但没有补采。
+- **DAPO**：所有步骤直接平均，长 rollout 不再被摊薄。上界放宽到 0.28，让低概率但正确的动作更容易被提高，避免熵塌缩。被步数上限截断的 rollout 可能只是「还没走完」，不当作失败惩罚。论文还有动态采样：丢掉 reward 全相同的组后继续采样，直到 batch 填满。本平台可用 `mixed_group_resamples` 做有限次整组补采，原轨迹保留，但不保证填满 batch。
 - **Dr. GRPO**：指出 GRPO 的两个偏差。除以 std 会让 reward 方差小的组（太容易或太难的题）权重偏大。除以 |o_i| 会让错误回答倾向于变长。去掉这两项后，loss 对应带均值基线的 Monte Carlo 策略梯度。
 - **GiGPO**：多步 agent 任务里，整条 rollout 只有一个 reward，同一条里每一步拿到同样的 advantage。如果几条 rollout 经过了同一个页面状态，就能比较它们在这个状态下选了不同动作后的回报，单独奖励或惩罚这一步。这一步计算只用已有的 rollout，不需要额外采样。AndroidWorld 的重复页面很多（同一个 App 的列表页、详情页），比推箱子更适合这个假设。
 
@@ -346,7 +351,7 @@ flowchart LR
 |---|---|---|
 | AndroidWorld 这类长步数多步任务（默认） | Dr. GRPO | 不按 rollout 长度归一，短的的成功轨迹不会被压低权重；advantage 不除 std |
 | 和早期实验对比、作为基线 | GRPO | 实现最简单 |
-| 题目太简单或太难，很多组的 reward 全相同 | GiGPO，或换题目集 | GRPO、DAPO、Dr. GRPO 会整组跳过这些组，有效样本变少。GiGPO 在都通关的组里仍能区分步数多少。根本办法是让题目难度和模型能力匹配 |
+| 题目太简单或太难，很多组的 reward 全相同 | `mixed_group_resamples`、GiGPO，或换题目集 | 整组补采用新 seed 增加出现混合 reward 的机会，原轨迹不丢；GiGPO 在都通关的组里仍能区分步数多少。根本办法是让题目难度和模型能力匹配 |
 | `max_steps` 设得偏小，很多 rollout 被截断 | DAPO | 截断过滤不把「没走完」当失败 |
 | 失败 rollout 越来越长、模型学会拖步数 | DAPO 或 Dr. GRPO | 两者都不再按 rollout 长度摊薄惩罚 |
 | 题目难度差异大，不想让 std 放大少数组 | Dr. GRPO | advantage 不除 std |
@@ -356,10 +361,10 @@ flowchart LR
 **实现与论文的差异**：
 
 - 都没有 KL 项（β = 0）。DAPO 和 Dr. GRPO 原文就去掉了 KL；GRPO 和 GiGPO 原文有 KL，这里省掉了。
-- 没有实现 DAPO 的动态采样（补采到满 batch）。reward 全相同的组被跳过或舍弃后不补采，每轮的有效样本数可能少于 `tasks_per_round × group_size`。这一点 4 种算法都一样。
+- 没有完整实现 DAPO 的动态采样（持续补采到满 batch）。`mixed_group_resamples` 只对零方差组追加有限次整组采样，因此每轮有效样本数可能多于 `tasks_per_round × group_size`，但仍不保证每组都有非零终局 advantage。
 - DAPO 的 soft overlong punishment 按 token 长度线性扣分，这里没有实现；可以用 `overlong=penalty` 给到 `max_steps` 的 rollout 一个固定的负 reward。
 - 每轮的样本训练 `epochs` 遍，每 `gradient_accumulation` 个样本做一次 optimizer step（默认 1，即每个样本一次）。论文是把一个 batch 切成 mini-batch 更新，两者的更新次数和每次的样本数不同。
-- **在线 RL 到目前只在推箱子 fixture 上跑过对比，AndroidWorld 上还没有同等规模的实测**。11-23 的 GiGPO（`run_39185a4e…`）和 Dr. GRPO（`run_a58c3b10…`）在 48 道训练题上都没有超过 SFT 基础模型（`eval_d203e261…`：SFT 69/192，Dr. GRPO 62/192，GiGPO 43/192），当时是 12 轮 × 每轮 4 题，每题只练了 1 次。上表的推荐依据是论文结论和任务特点，不是 AndroidWorld 上的实测结果。
+- AndroidWorld 已跑过 v8 GRPO 多轮与同请求多 checkpoint 对照；早期二值 reward 的 11 轮实验没有显示相对 SFT 的可靠收益，所以不能根据训练分布内的成功率或重复率下降宣称泛化提升。算法推荐仍需结合同请求多 seed 评测，不把推箱子或单轮 rollout 指标直接当成 AndroidWorld 泛化结论。
 - 带 history 的 checkpoint 已可用于在线 RL：rollout 训练行按采样 checkpoint 的 `output_format`、`history_steps` 和 `history_outcomes` 重建 prompt，训练时再从实际 rollout 行继承输出格式，保证 train/serve 协议一致。实现与限制见 [docs/rl.md](docs/rl.md)。
 
 参考：[DeepSeekMath（GRPO）](https://arxiv.org/abs/2402.03300)、[DAPO](https://arxiv.org/abs/2503.14476)、[Dr. GRPO](https://arxiv.org/abs/2503.20783)、[GiGPO](https://arxiv.org/abs/2505.10978)。

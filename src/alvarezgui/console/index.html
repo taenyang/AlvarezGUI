@@ -11,7 +11,7 @@
     document.documentElement.dataset.theme = theme;
   })();
 </script>
-<link rel="stylesheet" href="/console/static/style.css?v=35">
+<link rel="stylesheet" href="/console/static/style.css?v=36">
 </head>
 <body>
 <header class="topbar">
@@ -25,7 +25,6 @@
     <a href="#/runs" data-nav="runs"><span class="nav-index">03</span>训练实验</a>
     <a href="#/evaluations" data-nav="evaluations"><span class="nav-index">04</span>模型评测</a>
     <a href="#/devices" data-nav="devices"><span class="nav-index">05</span>真机实测</a>
-    <a href="#/guide" data-nav="guide"><span class="nav-index">06</span>使用教程</a>
   </nav>
   <div class="header-actions">
     <button class="theme-toggle" type="button" data-theme-toggle>
@@ -36,7 +35,15 @@
   </div>
 </header>
 <main id="view"></main>
+<button class="guide-fab" type="button" data-guide-open aria-label="使用教程" title="使用教程">?</button>
+<dialog class="guide-dialog" data-guide-dialog aria-labelledby="guide-title">
+  <div class="guide-dialog-header">
+    <h2 id="guide-title">使用教程</h2>
+    <form method="dialog"><button type="submit" aria-label="关闭使用教程" title="关闭">×</button></form>
+  </div>
+  <div data-guide-content></div>
+</dialog>
 <script src="/console/static/theme.js"></script>
-<script type="module" src="/console/static/app.js?v=37"></script>
+<script type="module" src="/console/static/app.js?v=38"></script>
 </body>
 </html>

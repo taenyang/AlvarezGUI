@@ -360,21 +360,16 @@ def deployment_manifest(template: dict[str, Any], name: str, run_id: str, script
 
 
 class H800Launcher:
-    def __init__(self, agent: TrainingAgent, *, kubectl: list[str], template: str, max_runs: int = 4,
+    def __init__(self, agent: TrainingAgent, *, kubectl: list[str], template: str,
                  root: Path = CFS_ROOT, node_id: str = "h800-k8s",
-                 source_dir: Path = Path(__file__).resolve().parent, poll_seconds: float = 15.0,
-                 max_serving: int = 2) -> None:
+                 source_dir: Path = Path(__file__).resolve().parent, poll_seconds: float = 15.0) -> None:
         self.agent, self.cp = agent, agent.cp
-        self.kubectl, self.template_name, self.max_runs = kubectl, template, max_runs
+        self.kubectl, self.template_name = kubectl, template
         self.root, self.runs_root = root, root / "alvarez-runs"
-        self.serving_root, self.max_serving = root / "alvarez-serving", max_serving
-        # Resident deployments the console put online on H800, one pod each; they are not capped by
-        # max_serving, which only holds back new evaluations. Versions online here serve their own trials,
-        # so an evaluation of them needs no pod of its own.
+        self.serving_root = root / "alvarez-serving"
+        # Versions online here serve their own trials, so an evaluation of them needs no pod of its own.
         self.deployment_root = root / "alvarez-deployments"
         self.resident_versions: set[str] = set()
-        # max_* are the ceilings; the console picks values within them, applied from each heartbeat reply.
-        self.run_limit, self.serving_limit = max_runs, max_serving
         self.node_id, self.source_dir = node_id, source_dir
         self.poll_seconds = poll_seconds
         self._template: dict[str, Any] | None = None
@@ -449,13 +444,11 @@ class H800Launcher:
                 self.advance(run_dir)
             except Exception:
                 log.exception("run %s: advance failed; retrying next tick", run_dir.name)
-        active = len(self.active_dirs())
-        while active < self.run_limit:
+        while True:
             run = self.cp.call("POST", "/internal/v1/training/claim")["run"]
             if run is None:
                 break
             self.start(run)
-            active += 1
         try:
             self.tick_evaluations()
         except Exception:
@@ -465,18 +458,12 @@ class H800Launcher:
         except Exception:
             log.exception("merge tick failed")
         active_ids = [path.name for path in self.active_dirs()]
-        reply = self.cp.call("POST", f"/internal/v1/nodes/{self.node_id}/heartbeat", {
-            "role": "gpu", "address": f"k8s:{self.template_name}",
-            "capacity": {"training_runs": self.max_runs, "max_training_runs": self.max_runs,
-                         "evaluations": self.max_serving, "max_evaluations": self.max_serving},
+        self.cp.call("POST", f"/internal/v1/nodes/{self.node_id}/heartbeat", {
+            "role": "gpu", "address": f"k8s:{self.template_name}", "capacity": {},
             "resources": {"accelerator": "h800", "active_runs": active_ids,
                           "active_evaluations": [path.name for path in self.serving_dirs()]},
             "heartbeat_interval_seconds": max(10, int(self.poll_seconds)),
         })
-        capacity = reply.get("capacity", {}) if isinstance(reply, dict) else {}
-        # Lowering never stops running pods; it only holds back new ones.
-        self.run_limit = capacity.get("training_runs", self.max_runs)
-        self.serving_limit = capacity.get("evaluations", self.max_serving)
 
     # --- staging ----------------------------------------------------------------
 
@@ -1119,10 +1106,9 @@ class H800Launcher:
             if eval_id in finished:
                 # Finished, then given new trials (retried infrastructure errors): keep the old logs, serve again.
                 work.rename(work.with_name(f"{eval_id}.done-{int(time.time())}"))
-            # One pod (one H800) per model. The cluster has no fixed card quota: pods that do not fit stay Pending
-            # until the scheduler places them, and each model's trials start once its own pod is up. The console
-            # limit (in evaluations) only holds back new evaluations; lowering it never stops running pods.
-            if not work.exists() and len(self.serving_dirs()) < self.serving_limit:
+            # One pod (one H800) per model, with no concurrency cap: pods that do not fit stay Pending
+            # until the scheduler places them, and each model's trials start once its own pod is up.
+            if not work.exists():
                 self.start_serving(evaluation)
 
     @staticmethod
@@ -1441,8 +1427,6 @@ def main() -> None:
     serve.add_argument("--control-plane-url", required=True)
     serve.add_argument("--kubeconfig", required=True)
     serve.add_argument("--template-deployment", required=True)
-    serve.add_argument("--max-runs", type=int, default=4, help="ceiling for concurrent H800 training pods (console adjusts within)")
-    serve.add_argument("--max-serving", type=int, default=2, help="ceiling for concurrent H800 evaluations, each one pod per model (console adjusts within)")
     pod = commands.add_parser("pod")
     pod.add_argument("run_dir", type=Path)
     serve_pod_parser = commands.add_parser("serve-pod")
@@ -1465,8 +1449,8 @@ def main() -> None:
         raise SystemExit("CONSOLE_PASSWORD must be set")
     cp = ControlPlane(args.control_plane_url, password)
     agent = TrainingAgent(cp, work_root=CFS_ROOT / "alvarez-runs")
-    H800Launcher(agent, kubectl=["kubectl", "--kubeconfig", args.kubeconfig], template=args.template_deployment,
-                 max_runs=args.max_runs, max_serving=args.max_serving).serve_forever()
+    H800Launcher(agent, kubectl=["kubectl", "--kubeconfig", args.kubeconfig],
+                 template=args.template_deployment).serve_forever()
 
 
 if __name__ == "__main__":
