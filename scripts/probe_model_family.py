@@ -16,8 +16,8 @@ import time
 import torch
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
-from alvarezgui.minicpm_service import MiniCPMService
-from alvarezgui.minicpm_training import (
+from alvarezgui.model_service import MiniCPMService
+from alvarezgui.policy_training import (
     _collate_sft, _language_attention_targets, _lora_model, _masked_batch, _move, _sft_sample_losses,
     load_dataset, train,
 )

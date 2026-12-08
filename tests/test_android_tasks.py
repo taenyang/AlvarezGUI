@@ -128,7 +128,7 @@ class AndroidTaskTest(unittest.TestCase):
                        return_value=SimpleNamespace(app_names=app_names, goal="Create a note.")), \
                  patch("android_world.env.adb_utils.launch_app") as launch_app:
                 result = runtime._initialize_android_world(
-                    "test", resolve_android_task("android_world", "android_world:MarkorCreateNote:0"), "x")
+                    "test", resolve_android_task("android_world", "android_world:MarkorCreateNote:0"))
             self.assertEqual([c.args[0] for c in launch_app.call_args_list], launches)
             # The goal actually in effect comes back: some tasks only decide it during initialize_task.
             self.assertTrue(result["instruction"].startswith("Create a note.\n"))

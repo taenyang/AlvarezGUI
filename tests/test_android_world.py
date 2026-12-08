@@ -73,9 +73,20 @@ class AndroidWorldTest(unittest.TestCase):
             self.assertEqual(list(pool.map(lambda name: instruction(name, seed), names)), [expected[n] for n in names])
         cls = task_registry()["ExpenseDeleteSingle"]
         with patch.object(cls, "initialize_task", side_effect=lambda env: random.seed(0)):
-            with self.assertRaisesRegex(ValueError, "does not match initialized"):
-                instantiate("ExpenseDeleteSingle", seed, env=object(), expected_instruction="wrong task")
+            instantiate("ExpenseDeleteSingle", seed, env=object())
         self.assertEqual(random.getstate(), state)
+
+    def test_initialized_goal_replaces_preinitialization_date_wording(self) -> None:
+        from android_world.task_evals import task_eval
+        from android_world.task_evals.information_retrieval import task_app_utils
+        from alvarezgui.node_agent.android_world_tasks import format_instruction, instantiate, instruction
+
+        name, seed = "TasksCompletedTasksForDate", 0
+        with patch.object(task_eval.TaskEval, "initialize_task"), \
+                patch.object(task_app_utils, "setup_task_state"):
+            initialized = instantiate(name, seed, env=SimpleNamespace(interaction_cache=""))
+        self.assertIn("Tuesday", initialized.goal)
+        self.assertNotEqual(format_instruction(initialized.goal), instruction(name, seed))
 
     def test_push_creates_missing_parent_directories(self) -> None:
         # Task setup clears a directory and then pushes into it; `adb push` would recreate the

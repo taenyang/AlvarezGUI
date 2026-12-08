@@ -71,7 +71,7 @@ if __name__ == "__main__":
 
 class ActionHistoryTest(unittest.TestCase):
     def test_history_prompt_is_shared_by_training_rows_and_serving(self) -> None:
-        from alvarezgui.minicpm_training import _validate_protocol
+        from alvarezgui.policy_training import _validate_protocol
         from alvarezgui.policy_output import history_steps, recent
 
         self.assertEqual(policy_instruction("task", history=[]), policy_instruction("task"))  # old checkpoints
@@ -90,7 +90,7 @@ class ActionHistoryTest(unittest.TestCase):
             _validate_protocol({**row, "history": actions[:1]}, "action-v1")
 
     def test_history_outcomes_render_only_when_the_checkpoint_was_trained_with_them(self) -> None:
-        from alvarezgui.minicpm_training import DatasetValidationError, _validate_protocol
+        from alvarezgui.policy_training import DatasetValidationError, _validate_protocol
         from alvarezgui.policy_output import format_history_action, policy_history_outcomes
 
         # screen_changed is legacy runtime metadata too: never execute it or send it to the model.

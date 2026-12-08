@@ -8,8 +8,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from alvarezgui.minicpm_service import service_instruction
-from alvarezgui.minicpm_training import load_dataset
+from alvarezgui.model_service import service_instruction
+from alvarezgui.policy_training import load_dataset
 from alvarezgui.node_agent.android_tasks import SOKOBAN_INSTRUCTION
 from alvarezgui.policy_output import parse_policy_output, policy_instruction
 from alvarezgui.sokoban_sft import SOKOBAN_OUTPUT_FORMATS

@@ -11,15 +11,15 @@ from urllib.error import HTTPError
 
 from alvarezgui.consumer import _model_image_uri
 from alvarezgui.console_store import trial_outcome
-from alvarezgui.minicpm_service import MiniCPMService, _parse_action
+from alvarezgui.model_service import PolicyModelService, _parse_action
 from alvarezgui.model import InvalidActionOutputError
 from alvarezgui.node_agent.runtime import RuntimeOperationError
 from alvarezgui.sokoban import ACTIONS
 
 
-class MiniCPMServiceTest(unittest.TestCase):
+class PolicyModelServiceTest(unittest.TestCase):
     def test_adapter_merge_requires_explicit_validated_checkpoint_path(self) -> None:
-        from alvarezgui.minicpm_service import load_pretrained
+        from alvarezgui.model_service import load_pretrained
 
         with tempfile.TemporaryDirectory() as directory:
             checkpoint = Path(directory)
@@ -53,7 +53,7 @@ class MiniCPMServiceTest(unittest.TestCase):
                     self.assertEqual((checkpoint / "adapter_config.json").read_text(), "{}")
 
     def test_merge_writes_full_checkpoint_with_adapter_metadata(self) -> None:
-        from alvarezgui.minicpm_service import merge_adapter
+        from alvarezgui.model_service import merge_adapter
 
         with tempfile.TemporaryDirectory() as directory:
             root, base = Path(directory, "checkpoints"), Path(directory, "base")
@@ -76,6 +76,8 @@ class MiniCPMServiceTest(unittest.TestCase):
                 output.parent.mkdir()
                 merge_adapter(adapter, output)
             peft.PeftModel.from_pretrained.return_value.merge_and_unload.assert_called_once_with(safe_merge=True)
+            # Small shards: sglang loads them in parallel; 2 x 33 GB took 7-13 min to load from CFS.
+            self.assertEqual(merged.save_pretrained.call_args.kwargs["max_shard_size"], "5GB")
             self.assertEqual(sorted(path.name for path in output.iterdir()),
                              ["chat_template.jinja", "model.safetensors", "policy_config.json", "tokenizer.json"])
             self.assertEqual(json.loads((output / "policy_config.json").read_text()),
@@ -89,7 +91,7 @@ class MiniCPMServiceTest(unittest.TestCase):
             import torch
         except ImportError:
             self.skipTest("requires torch")
-        from alvarezgui.minicpm_service import token_entropies
+        from alvarezgui.model_service import token_entropies
 
         logits = torch.tensor([[0.0, 0.0, 0.0, 0.0], [10.0, -float("inf"), -float("inf"), 10.0],
                                [100.0, 0.0, 0.0, 0.0]])
@@ -103,7 +105,7 @@ class MiniCPMServiceTest(unittest.TestCase):
                           "max_tokens": 8, "temperature": 1.0}
         from alvarezgui.model import InferenceRequest
 
-        service = MiniCPMService(lambda _: "unused")
+        service = PolicyModelService(lambda _: "unused")
         service.torch = torch
 
         class Inputs(dict):
@@ -145,6 +147,17 @@ class MiniCPMServiceTest(unittest.TestCase):
         with self.assertRaises(InvalidActionOutputError):
             _parse_action('{"type":"back"} trailing output')
 
+    def test_parse_action_rejects_concatenated_json_objects(self) -> None:
+        # run_dr_grpo_…-160913 round 1 line 1139: four actions in one reply. Serving used to rescue the
+        # last one and execute it; the trainer then rejected the raw text and the whole round failed.
+        # It must be an invalid output here too, so the step trains as a penalized row instead.
+        multi = ('{"thought":"a","type":"tap","x":500,"y":300},'
+                 '{"thought":"b","type":"text","text":"hi"}')
+        with self.assertRaises(InvalidActionOutputError):
+            _parse_action(multi, "thought-action-v1")
+        # Leading prose before a single action is still accepted.
+        self.assertEqual(_parse_action('Next action: {"type":"back"}'), {"type": "back"})
+
     def test_parse_action_rejects_coordinates_outside_the_model_screen(self) -> None:
         # Seen in run_f630a6de round 8: accepted by serving, then rejected by the trainer's dataset check.
         for raw in ('{"type":"tap","x":1000,"y":360}', '{"type":"tap","x":10,"y":1280}',
@@ -157,11 +170,11 @@ class MiniCPMServiceTest(unittest.TestCase):
         # A checkpoint fine-tuned on 720x1280 pixels would tap the wrong place under normalized coordinates.
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "policy_config.json").write_text(json.dumps({"output_format": "action-v1"}))
-            service = MiniCPMService(lambda _: directory, loader=lambda _: self.fail("must not load weights"))
+            service = PolicyModelService(lambda _: directory, loader=lambda _: self.fail("must not load weights"))
             with self.assertRaisesRegex(ValueError, "pixel-720x1280.*normalized-1000"):
                 service._model("old")
         with tempfile.TemporaryDirectory() as directory:  # A base model has no policy_config.json.
-            service = MiniCPMService(lambda _: directory, loader=lambda _: (object(), object(), None))
+            service = PolicyModelService(lambda _: directory, loader=lambda _: (object(), object(), None))
             service._model("base")
 
     def test_parse_action_rejects_non_integer_coordinates_like_the_trainer(self) -> None:
@@ -327,9 +340,9 @@ class MiniCPMServiceTest(unittest.TestCase):
             (Path(directory) / "policy_config.json").write_text(json.dumps({
                 "output_format": "action-v1", "max_tokens": 96, "coordinate_space": "normalized-1000",
             }))
-            service = MiniCPMService(lambda _: directory, loader=lambda _: (object(), object(), None))
+            service = PolicyModelService(lambda _: directory, loader=lambda _: (object(), object(), None))
             request = InferenceRequest(request_id="r", model_version="v", instruction="solve", image_uri="data:,")
-            with patch("alvarezgui.minicpm_service._read_image", return_value=object()), patch.object(
+            with patch("alvarezgui.model_service._read_image", return_value=object()), patch.object(
                 service, "_generate", return_value=(json.dumps(tap), 0.25)
             ) as generate:
                 response = service.infer(request)
@@ -354,7 +367,7 @@ class MiniCPMServiceTest(unittest.TestCase):
             (Path(directory) / "policy_config.json").write_text(json.dumps({
                 "output_format": "sokoban-plan-v1", "coordinate_space": "normalized-1000",
             }))
-            service = MiniCPMService(lambda _: directory, loader=lambda _: (object(), object(), None))
+            service = PolicyModelService(lambda _: directory, loader=lambda _: (object(), object(), None))
             with self.assertRaisesRegex(ValueError, "unsupported checkpoint output format"):
                 service.load("plan")
 
@@ -363,7 +376,7 @@ class MiniCPMServiceTest(unittest.TestCase):
             from PIL import Image
         except ImportError:
             self.skipTest("Pillow is not installed")
-        from alvarezgui.minicpm_training import _board_crop_image
+        from alvarezgui.policy_training import _board_crop_image
         from alvarezgui.model import InferenceRequest
 
         image = Image.new("RGB", (720, 1280), "black")
@@ -372,8 +385,8 @@ class MiniCPMServiceTest(unittest.TestCase):
             (Path(directory) / "policy_config.json").write_text(json.dumps({
                 "visual_views": "full+board-crop", "coordinate_space": "normalized-1000",
             }))
-            service = MiniCPMService(lambda _: directory, loader=lambda _: (object(), object(), None))
-            with patch("alvarezgui.minicpm_service._read_image", return_value=image), patch.object(
+            service = PolicyModelService(lambda _: directory, loader=lambda _: (object(), object(), None))
+            with patch("alvarezgui.model_service._read_image", return_value=image), patch.object(
                 service, "_generate", return_value=(json.dumps(ACTIONS["left"]), None)
             ) as generate:
                 service.infer(InferenceRequest(
@@ -412,7 +425,7 @@ class MiniCPMServiceTest(unittest.TestCase):
             }))
             torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
             model = SimpleNamespace(device="cpu")
-            service = MiniCPMService(
+            service = PolicyModelService(
                 lambda _: str(checkpoint),
                 loader=lambda _: (model, object(), torch),
             )
@@ -420,7 +433,7 @@ class MiniCPMServiceTest(unittest.TestCase):
                 request_id="r", model_version="perception", instruction="solve", image_uri="data:,"
             )
             with patch.object(service, "_load_perception_heads", return_value=FakeHeads()), patch(
-                "alvarezgui.minicpm_service._read_image", return_value=object()
+                "alvarezgui.model_service._read_image", return_value=object()
             ), patch.object(service, "_predict_direction", return_value="left") as predict, patch.object(
                 service, "_generate", side_effect=AssertionError("decoder must not run")
             ):
@@ -450,7 +463,7 @@ class MiniCPMServiceTest(unittest.TestCase):
         import time
         from urllib.request import Request, urlopen
 
-        from alvarezgui.minicpm_service import _ModelServer, serve
+        from alvarezgui.model_service import _ModelServer, serve
 
         service = Mock()
         service.health.return_value = {"loaded_versions": ["v"]}
@@ -507,7 +520,7 @@ class MiniCPMServiceTest(unittest.TestCase):
         from alvarezgui.model import InferenceRequest
 
         request = InferenceRequest(request_id="r", model_version="v", instruction="i", image_uri="data:,", max_tokens=8)
-        service = MiniCPMService(lambda _: "unused")
+        service = PolicyModelService(lambda _: "unused")
         from contextlib import nullcontext
 
         service.torch = SimpleNamespace(inference_mode=nullcontext)
@@ -544,8 +557,8 @@ class MiniCPMServiceTest(unittest.TestCase):
     def test_load_checkpoint_factory_and_instance_load_are_distinct(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             checkpoint = Path(directory)
-            with patch.object(MiniCPMService, "_model", return_value=(object(), object())) as load:
-                service = MiniCPMService.load_checkpoint(checkpoint, "model-v1")
+            with patch.object(PolicyModelService, "_model", return_value=(object(), object())) as load:
+                service = PolicyModelService.load_checkpoint(checkpoint, "model-v1")
             load.assert_called_once_with("model-v1")
             self.assertEqual(service.max_loaded, 1)
 

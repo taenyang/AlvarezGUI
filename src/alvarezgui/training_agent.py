@@ -466,7 +466,7 @@ def round_tasks(config: dict[str, Any], round_number: int) -> list[dict[str, Any
 
 
 def train_options(config: dict[str, Any], algorithm: str | None = None) -> dict[str, Any]:
-    """Map a run's TrainingConfig onto ``minicpm_training.train`` keyword arguments."""
+    """Map a run's TrainingConfig onto ``policy_training.train`` keyword arguments."""
     return {
         "learning_rate": config["learning_rate"],
         "epochs": config["epochs"],

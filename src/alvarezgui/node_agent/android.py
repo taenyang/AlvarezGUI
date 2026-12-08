@@ -61,7 +61,7 @@ class AndroidRuntime:
         self._ui_texts.pop(sandbox_id, None)
         self._set_screen(sandbox_id, task.screen)
         if task.task_kind == "android_world":
-            return self._initialize_android_world(sandbox_id, task, instruction)
+            return self._initialize_android_world(sandbox_id, task)
         try:
             self._adb(sandbox_id, "shell", "am", "force-stop", task.target_package)
             if task.task_kind in {"shopping_fixture", "sokoban_fixture"}:
@@ -131,7 +131,7 @@ class AndroidRuntime:
                 raise RuntimeOperationError(f"display did not change to {width}x{height}")
             time.sleep(0.2)
 
-    def _initialize_android_world(self, sandbox_id: str, task: AndroidTask, instruction: str) -> dict[str, Any]:
+    def _initialize_android_world(self, sandbox_id: str, task: AndroidTask) -> dict[str, Any]:
         from android_world.env import adb_utils
 
         from alvarezgui.node_agent import android_world_env, android_world_tasks
@@ -144,7 +144,7 @@ class AndroidRuntime:
             reconnect=lambda: self._adb_reconnect(sandbox_id),
         )
         env.reset(go_home=True)
-        task_eval = android_world_tasks.instantiate(*task.android_world, env=env, expected_instruction=instruction)
+        task_eval = android_world_tasks.instantiate(*task.android_world, env=env)
         # Start inside the task's (first) app, as the public traces in the SFT data do, not on the home screen.
         # ponytail: departs from AndroidWorld's home-screen start; make it a per-task flag if that matters.
         if task_eval.app_names:

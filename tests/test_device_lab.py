@@ -144,6 +144,12 @@ class DeviceLabTest(unittest.TestCase):
         self.assertIsNotNone(session.image_uri)
         self.assertEqual(session.screen, (720, 1280))
 
+    def test_create_generates_id_when_blank(self) -> None:
+        status, created = call(app_for(self.lab), "POST", "/api/v1/devices",
+                               {"sandbox_id": "", "task_type": "free"})
+        self.assertEqual(status, 201)
+        self.assertRegex(created["sandbox_id"], r"^lab-[0-9a-f]{8}$")
+
     def test_create_validates_id_and_task(self) -> None:
         with self.assertRaises(Exception) as bad:
             self.lab.create("1nope", "free", "", "x")
@@ -170,6 +176,25 @@ class DeviceLabTest(unittest.TestCase):
         snapshot = self.lab.get("labE").snapshot()
         self.assertEqual(len(snapshot["steps"]), 1)
         self.assertEqual(self.runtime.actions[-1], {"type": "back"})
+
+    def test_delete_step_updates_history_frames_and_done(self) -> None:
+        self.lab.create("labDelete", "free", "", "x")
+        session = self.lab.get("labDelete")
+        for action in ({"type": "back"}, {"type": "home"}, {"type": "terminate", "reason": "done"}):
+            self.lab.act(session, action, "user")
+        expected_frames = [session.frames[0], session.frames[2]]
+        app = app_for(self.lab)
+        status, snapshot = call(app, "POST", "/api/v1/devices/labDelete/steps/2/delete")
+        self.assertEqual(status, 200)
+        self.assertEqual([row["step"] for row in snapshot["steps"]], [1, 2])
+        self.assertEqual([row["action"]["type"] for row in snapshot["steps"]], ["back", "terminate"])
+        self.assertEqual([action["type"] for action in session.history], ["back", "terminate"])
+        self.assertEqual(session.frames, expected_frames)
+        self.assertTrue(snapshot["done"])
+        status, snapshot = call(app, "POST", "/api/v1/devices/labDelete/steps/2/delete")
+        self.assertEqual(status, 200)
+        self.assertFalse(snapshot["done"])
+        self.assertEqual(call(app, "POST", "/api/v1/devices/labDelete/steps/2/delete")[0], 404)
 
     def test_free_terminate_ends_without_touching_runtime(self) -> None:
         self.lab.create("labF", "free", "", "x")
@@ -210,6 +235,24 @@ class DeviceLabTest(unittest.TestCase):
         self.assertEqual(rows[0]["group_id"], "MarkorCreateNote")
         self.assertTrue(Path(rows[0]["image"]).read_bytes().startswith(b"\x89PNG"))
 
+    def test_saved_recording_can_be_listed_and_loaded_from_server(self) -> None:
+        import tempfile
+        self.settings.data_dir = Path(tempfile.mkdtemp(prefix="alvarez-lab-replay-"))
+        self.lab.create("labReplay", "free", "", "goal")
+        session = self.lab.get("labReplay")
+        self.lab.act(session, {"type": "back"}, "user")
+        self.lab.act(session, {"type": "terminate", "reason": "done"}, "user")
+        saved = self.lab.save_recording("labReplay")
+        episode = Path(saved["path"]).name
+        app = app_for(self.lab)
+        self.assertEqual(call(app, "GET", "/api/v1/device-recordings"),
+                         (200, [{"episode": episode, "steps": 2}]))
+        status, recording = call(app, "GET", f"/api/v1/device-recordings/{episode}")
+        self.assertEqual(status, 200)
+        self.assertEqual(recording["actions"],
+                         [{"type": "back"}, {"type": "terminate", "reason": "done"}])
+        self.assertEqual(call(app, "GET", "/api/v1/device-recordings/missing")[0], 404)
+
     def test_recording_refuses_model_steps(self) -> None:
         self.lab.create("labS", "free", "", "x")
         self.lab.start_agent("labS", "m1", "do it", 30, 0.0)
@@ -238,9 +281,10 @@ class DeviceLabTest(unittest.TestCase):
         app = app_for(self.lab)
         self.assertEqual(call(app, "GET", "/api/v1/devices")[0], 200)
         status, created = call(app, "POST", "/api/v1/devices",
-                               {"sandbox_id": "labR", "task_type": "free", "instruction": "x"})
+                               {"sandbox_id": "labR", "task_type": "free"})
         self.assertEqual(status, 201)
         self.assertEqual(created["sandbox_id"], "labR")
+        self.assertEqual(created["instruction"], "")
         status, _ = call(app, "POST", "/api/v1/devices/labR/action", {"action": {"type": "tap", "x": 5, "y": 5}})
         self.assertEqual(status, 200)
         status, _ = call(app, "POST", "/api/v1/devices/labR/action", {"action": {"type": "nope"}})

@@ -4,20 +4,23 @@ import time
 import uuid
 import zlib
 import shutil
+import tempfile
+import zipfile
 from collections.abc import Generator
 from datetime import timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import parse_qs, unquote, urlparse
 
 import psycopg
 import redis
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictInt
 from typing import Any, Literal
+from starlette.background import BackgroundTask
 
 from alvarezgui.artifacts import get as get_artifact, put_png
 from alvarezgui.auth import SESSION_COOKIE, SESSION_SECONDS, ConsoleAuth
@@ -36,7 +39,8 @@ from alvarezgui.console_store import (
     ServingFailure,
     screenshot_path,
 )
-from alvarezgui.node_agent.android_tasks import TASK_CATALOG, TASK_SETS
+from alvarezgui.node_agent.android_tasks import TASK_CATALOG, TASK_SETS, UnsupportedAndroidTask, default_instruction
+from alvarezgui.node_agent.android_world_tasks import EVAL_SEEDS, TRAIN_SEEDS, parse_app_image
 from alvarezgui.queue import (
     RUNTIME_BACKENDS,
     TASK_CONSUMER_GROUP,
@@ -70,12 +74,14 @@ from alvarezgui.registry import (
     ModelVersionRequest,
     RegistryConflictError,
     RegistryStore,
+    TaskSpec,
     TrainingRunRequest,
     VersionNotFoundError,
 )
 from alvarezgui.db import get_db
 from alvarezgui.device_lab import DeviceLab, add_device_routes
 from alvarezgui.h800_launcher import CFS_ROOT, MERGE_TARGET, cfs_checkpoint, cfs_staged_copy, serving_file
+from alvarezgui.policy_training import DatasetValidationError, _validate_row, validate_rows
 from alvarezgui.sokoban import load_levels
 from alvarezgui.task_store import (
     CancelRequest,
@@ -123,6 +129,9 @@ REPO_DIR = Path(__file__).resolve().parents[2]
 DOC_IMAGES_DIR = REPO_DIR / "docs" / "images"
 PUBLIC_PATHS = {"/console/login"}
 MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
+# Uploaded datasets land here; PATH_MAP mirrors it to CFS alvarez-data, so H800 staging syncs the images.
+DATASET_ROOT = Path("/home/alvarez-datasets")
+NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
 
 
 SOKOBAN_LEVELS = Path(__file__).resolve().parents[2] / "fixtures" / "sokoban" / "levels.json"
@@ -164,6 +173,10 @@ def create_app(
     redis_client: redis.Redis | None = None,
 ) -> FastAPI:
     current_settings = settings or Settings()
+    # Uploaded task sets; built-in ones live in code (android_tasks.TASK_SETS).
+    task_set_dir = current_settings.data_dir / "task-sets"
+    for path in sorted(task_set_dir.glob("*.json")) if task_set_dir.is_dir() else []:
+        TASK_SETS.setdefault(path.stem, {**json.loads(path.read_text(encoding="utf-8")), "custom": True})
     app = FastAPI(title="AlvarezGUI Control Plane")
     current_runtime = runtime
     current_model_service = model_service or FakeModelService()
@@ -534,8 +547,8 @@ def create_app(
         except redis.RedisError as exc:
             return {"available": False, "error": str(exc)[:200]}
 
-    def sandboxes_with_health(store: ConsoleStore) -> list[dict[str, Any]]:
-        rows = store.list_sandboxes()
+    def sandboxes_with_health(store: ConsoleStore, node_id: str | None = None) -> list[dict[str, Any]]:
+        rows = [row for row in store.list_sandboxes() if node_id is None or row["node_id"] == node_id]
         for row in rows:
             if row["node_id"] != current_settings.node_id:
                 row["state"], row["healthy"] = "REMOTE", None
@@ -554,10 +567,15 @@ def create_app(
         store = ConsoleStore(connection)
         return {
             "nodes": store.list_nodes(),
-            "sandboxes": sandboxes_with_health(store),
             "task_status_counts": store.task_status_counts(),
             "queue": queue_stats(),
         }
+
+    # Separate from the overview: each sandbox costs a runtime health check, so the console asks for a
+    # node's sandboxes only while that node is expanded.
+    @app.get("/api/v1/sandboxes")
+    def list_sandboxes(node_id: str | None = None, connection: psycopg.Connection = Depends(database)) -> list[dict]:
+        return sandboxes_with_health(ConsoleStore(connection), node_id)
 
     @app.post("/internal/v1/nodes/{node_id}/heartbeat")
     def node_heartbeat(
@@ -662,13 +680,178 @@ def create_app(
             raise HTTPException(status_code=404, detail="image is not a PNG")
         return Response(content=payload, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
 
+    @app.get("/api/v1/datasets/{version}/download")
+    def download_dataset(version: str, connection: psycopg.Connection = Depends(database)) -> FileResponse:
+        """A zip of rows.jsonl plus every referenced image, with ``image`` rewritten to ``images/<n>.png``."""
+        rows = dataset_by_version(version, connection)
+        # ponytail: built in a temp file (datasets reach GBs of PNGs); stream the zip if disk becomes the limit.
+        handle = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
+        handle.close()
+        names: dict[str, str] = {}
+        try:
+            with zipfile.ZipFile(handle.name, "w") as archive:  # PNGs are already compressed: store them.
+                out = []
+                for row in rows:
+                    image = row.get("image")
+                    if isinstance(image, str):
+                        if image not in names:
+                            names[image] = f"images/{len(names)}{Path(image).suffix or '.png'}"
+                            archive.writestr(names[image], serving_file(image))
+                        row = {**row, "image": names[image]}
+                    out.append(json.dumps(row, ensure_ascii=False) + "\n")
+                archive.writestr("rows.jsonl", "".join(out), compress_type=zipfile.ZIP_DEFLATED)
+        except OSError as exc:
+            Path(handle.name).unlink(missing_ok=True)
+            raise HTTPException(status_code=503, detail=f"dataset file unavailable: {exc}") from None
+        return FileResponse(handle.name, media_type="application/zip", filename=f"{version}.zip",
+                            background=BackgroundTask(Path(handle.name).unlink, missing_ok=True))
+
+    @app.post("/api/v1/datasets/upload")
+    def upload_dataset(
+        file: UploadFile = File(...),
+        dataset_version: str = Form(..., pattern=NAME_PATTERN),  # Trust boundary: a path component.
+        schema_version: str = Form(default="action-v1", min_length=1),
+        connection: psycopg.Connection = Depends(database),
+    ) -> dict:
+        """A zip as downloaded (rows.jsonl + images/) or a bare JSONL whose image paths already exist here."""
+        target_dir = DATASET_ROOT / dataset_version
+        if target_dir.exists():
+            raise HTTPException(status_code=409, detail=f"directory already exists: {target_dir}")
+        target_dir.mkdir(parents=True)
+        try:
+            if zipfile.is_zipfile(file.file):
+                file.file.seek(0)
+                with zipfile.ZipFile(file.file) as archive:
+                    text = archive.read("rows.jsonl").decode("utf-8")
+                    rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+                    if not all(isinstance(row, dict) for row in rows):
+                        raise ValueError("every line must be a JSON object")
+                    (target_dir / "images").mkdir()
+                    for row in rows:
+                        image = row.get("image")
+                        if isinstance(image, str):
+                            # Only images/<basename>: never a path the archive chose (zip slip).
+                            local = target_dir / "images" / PurePosixPath(image).name
+                            if not local.exists():
+                                data = archive.read(f"images/{local.name}")
+                                if not _valid_png(data):
+                                    raise ValueError(f"images/{local.name} is not a valid PNG")
+                                local.write_bytes(data)
+                            row["image"] = str(local)
+            else:
+                file.file.seek(0)
+                rows = [json.loads(line) for line in file.file.read().decode("utf-8").splitlines() if line.strip()]
+            if not rows:
+                raise ValueError("dataset is empty")
+            if not all(isinstance(row, dict) for row in rows):
+                raise ValueError("every line must be a JSON object")
+            # The trainer's own rules, so a bad dataset fails here instead of on an H800 pod. Report up to
+            # 20 bad rows at once; line numbers count non-blank lines.
+            errors = []
+            for line, row in enumerate(rows, 1):
+                try:
+                    _validate_row(row, line)
+                except DatasetValidationError as exc:
+                    errors.append(str(exc))
+                    if len(errors) == 20:
+                        break
+            if errors:
+                raise ValueError("\n".join(errors))
+            validate_rows(rows, str(rows[0].get("output_format", "action-v1")))
+        except (KeyError, ValueError, zipfile.BadZipFile) as exc:  # JSONDecodeError/UnicodeDecodeError too.
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise HTTPException(status_code=422, detail=f"invalid dataset:\n{exc}") from None
+        target = target_dir / "rows.jsonl"
+        target.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+        try:
+            return RegistryStore(connection).register_dataset(DatasetRequest(
+                dataset_version=dataset_version, source=str(target),
+                schema_version=schema_version, sample_count=len(rows)))
+        except RegistryConflictError:
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise HTTPException(status_code=409, detail="dataset version already exists") from None
+
+    @app.delete("/api/v1/datasets/{version}")
+    def delete_dataset(version: str, connection: psycopg.Connection = Depends(database)) -> dict:
+        try:
+            row = RegistryStore(connection).delete_dataset(version)
+        except RegistryConflictError:
+            raise HTTPException(status_code=409, detail="dataset is used by a training run; delete the run first") from None
+        if row is None:
+            raise HTTPException(status_code=404, detail="dataset not found")
+        dataset_rows.cache_clear()  # A re-upload under this version reuses the same source path.
+        # Files go only for uploads (their exact layout); other sources, e.g. teacher datasets, stay on disk.
+        uploaded = DATASET_ROOT / version
+        if unquote(urlparse(row["source"]).path) == str(uploaded / "rows.jsonl"):
+            shutil.rmtree(uploaded, ignore_errors=True)
+        return {"deleted": version}
+
+    @app.get("/api/v1/task-sets/{name}/download")
+    def download_task_set(name: str) -> Response:
+        if name not in TASK_SETS:
+            raise HTTPException(status_code=404, detail="task set not found")
+        task_set = TASK_SETS[name]
+        body = {"name": name, "label": task_set["label"], "purpose": task_set["purpose"], "tasks": task_set["tasks"]}
+        return Response(content=json.dumps(body, ensure_ascii=False, indent=2), media_type="application/json",
+                        headers={"Content-Disposition": f'attachment; filename="{name}.json"'})
+
+    @app.post("/api/v1/task-sets/upload")
+    def upload_task_set(
+        file: UploadFile = File(...),
+        name: str = Form(..., pattern=NAME_PATTERN),
+        label: str = Form(..., min_length=1, max_length=200),
+        purpose: Literal["train", "eval"] = Form(...),
+    ) -> dict:
+        """A JSON file as downloaded ({..., "tasks": [...]}) or a bare task list; the form sets name/label/purpose."""
+        if name in TASK_SETS:
+            raise HTTPException(status_code=409, detail="task set already exists")
+        try:
+            data = json.loads(file.file.read().decode("utf-8"))
+            tasks = data["tasks"] if isinstance(data, dict) else data
+            tasks = [TaskSpec(**task).model_dump(exclude_none=True) for task in tasks]
+            if not tasks:
+                raise ValueError("task set is empty")
+            # Train and eval seeds live in disjoint ranges so their task parameters never coincide;
+            # a train set on eval seeds would leak evaluation tasks into training.
+            seeds = TRAIN_SEEDS if purpose == "train" else EVAL_SEEDS
+            for task in tasks:
+                parsed = parse_app_image(task["app_image"]) if task["task_type"] == "android_world" else None
+                if parsed is not None and parsed[1] not in seeds:
+                    raise ValueError(f"{task['app_image']}: a {purpose} seed must be in "
+                                     f"{seeds.start}..{seeds.stop - 1}")
+        except (KeyError, TypeError, ValueError, UnsupportedAndroidTask) as exc:  # ValidationError is a ValueError.
+            raise HTTPException(status_code=422, detail=f"invalid task set: {exc}") from None
+        task_set = {"label": label, "purpose": purpose, "tasks": tasks}
+        task_set_dir.mkdir(parents=True, exist_ok=True)
+        (task_set_dir / f"{name}.json").write_text(json.dumps(task_set, ensure_ascii=False, indent=2), encoding="utf-8")
+        TASK_SETS[name] = {**task_set, "custom": True}
+        return {"name": name, "task_count": len(tasks)}
+
+    @app.delete("/api/v1/task-sets/{name}")
+    def delete_task_set(name: str) -> dict:
+        if name not in TASK_SETS:
+            raise HTTPException(status_code=404, detail="task set not found")
+        if not TASK_SETS[name].get("custom"):
+            raise HTTPException(status_code=409, detail="built-in task sets are defined in code and cannot be deleted")
+        # Runs copied their tasks at creation, so existing runs are unaffected.
+        (task_set_dir / f"{name}.json").unlink(missing_ok=True)
+        del TASK_SETS[name]
+        return {"deleted": name}
+
     @app.get("/api/v1/task-sets/{name}")
     def get_task_set(name: str) -> dict[str, Any]:
         if name not in TASK_SETS:
             raise HTTPException(status_code=404, detail="task set not found")
         boards = {level["id"]: level["board"] for level in load_levels(SOKOBAN_LEVELS)}
+        def goal(task: dict[str, Any]) -> str | None:  # What the seed generated, so a hand-made set can be checked.
+            try:
+                return task.get("instruction") or default_instruction(task["task_type"], task["app_image"])
+            except Exception:
+                return None
+
         return {"name": name, **TASK_SETS[name], "tasks": [
-            {**task, "board": boards.get(task["app_image"].partition(":")[2])} for task in TASK_SETS[name]["tasks"]]}
+            {**task, "board": boards.get(task["app_image"].partition(":")[2]), "instruction": goal(task)}
+            for task in TASK_SETS[name]["tasks"]]}
 
     @app.get("/internal/v1/model-versions/{version}")
     def get_model_version(version: str, connection: psycopg.Connection = Depends(database)) -> dict:

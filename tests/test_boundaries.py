@@ -84,6 +84,23 @@ class BoundariesTest(unittest.TestCase):
             200,
         )
 
+    def test_initialized_instruction_is_persisted_before_policy_execution(self) -> None:
+        runtime = StubRuntime()
+        with connect(self.settings) as connection:
+            store = TaskStore(connection)
+            created = store.create_task(TaskCreateRequest(
+                task_type="shopping", instruction="original", app_image="test", policy_version="v1", max_steps=2,
+            ), uuid.uuid4().hex)[0]
+            claimed = store.claim_next_queued()
+        consumer = Consumer(self.settings, runtime, MagicMock())
+        self.addCleanup(consumer.close)
+        with patch.object(runtime, "initialize_task", return_value={"instruction": "initialized goal"}), \
+                patch.object(consumer, "_run_episode"):
+            consumer._process({"task_id": created["task_id"], "episode_id": claimed["episode_id"]})
+        with connect(self.settings) as connection:
+            context = TaskStore(connection).get_execution_context(created["task_id"], claimed["episode_id"])
+        self.assertEqual(context["instruction"], "initialized goal")
+
     def test_remote_lifecycle_dispatches_to_lease_owner(self) -> None:
         task = TaskCreateRequest(
             task_type="shopping",

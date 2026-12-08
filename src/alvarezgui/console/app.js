@@ -109,10 +109,6 @@ function table(columns, rows, onClick, expand) {
       : h("tr", {}, h("td", { colSpan: columns.length, class: "muted" }, "暂无数据"))));
 }
 
-function tile(label, value, sub) {
-  return h("div", { class: "card tile" }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), sub ? h("div", { class: "sub" }, sub) : null);
-}
-
 function poll(fn, ms) {
   clearInterval(pollTimer);
   const token = routeToken;
@@ -274,10 +270,10 @@ function lineChart(title, points, { format = (v) => fmt.num(v, 4), xLabel = "ste
 }
 
 function actionOverlay(action) {
-  if (!action || !["tap", "swipe"].includes(action.type)) return null;
+  if (!action || !["tap", "swipe", "long_press"].includes(action.type)) return null;
   // Model coordinates are normalized 0..999 on both axes, so the overlay stretches with the screenshot.
   const svg = h("svg", { viewBox: "0 0 1000 1000", preserveAspectRatio: "none" });
-  if (action.type === "tap") {
+  if (action.type !== "swipe") {
     svg.append(h("circle", { cx: action.x, cy: action.y, r: 34, fill: "none", stroke: "#fff", "stroke-width": 10, "vector-effect": "non-scaling-stroke" }));
     svg.append(h("circle", { cx: action.x, cy: action.y, r: 34, fill: "rgba(208,59,59,0.25)", stroke: "#d03b3b", "stroke-width": 6, "vector-effect": "non-scaling-stroke" }));
   } else {
@@ -292,6 +288,7 @@ function describeAction(action) {
   if (!action) return "–";
   switch (action.type) {
     case "tap": return `tap (${action.x}, ${action.y})`;
+    case "long_press": return `long_press (${action.x}, ${action.y}) ${action.duration_ms} ms`;
     case "swipe": return `swipe (${action.x1}, ${action.y1}) → (${action.x2}, ${action.y2})`;
     case "text": return `text "${action.text}"`;
     case "wait": return `wait ${action.duration_ms} ms`;
@@ -304,30 +301,27 @@ function describeAction(action) {
 
 async function resourcesPage() {
   const root = h("div");
-  view.replaceChildren(pageHeading("SYSTEM OVERVIEW / 01", "资源总览", "实时查看节点心跳、GPU / KVM 能力、队列压力和当前 sandbox。"), root);
-  await poll(async () => {
+  nodeUi.expanded.clear();  // Entering the page loads no sandboxes until a node is clicked.
+  view.replaceChildren(pageHeading("SYSTEM OVERVIEW / 01", "资源总览", "实时查看节点心跳、GPU / KVM 能力；点节点 Sandbox 数量展开已启动 sandbox。"), root);
+  const render = async () => {
     if (root.contains(document.activeElement) && ["SELECT", "INPUT"].includes(document.activeElement.tagName)) return;
-    const [data, catalog] = await Promise.all([
+    const [data, catalog, sandboxes] = await Promise.all([
       api("/api/v1/overview"),
       api("/api/v1/catalog"),
+      // Only expanded nodes: every sandbox costs a health check and a screenshot, which made the page hang.
+      // A failed node shows its error in place instead of "加载中…" forever.
+      Promise.all([...nodeUi.expanded].map((id) => api(`/api/v1/sandboxes?node_id=${encodeURIComponent(id)}`)
+        .then((rows) => { nodeUi.errors.delete(id); return rows; })
+        .catch((error) => { nodeUi.errors.set(id, error.message); return []; })))
+        .then((lists) => lists.flat()),
     ]);
-    const counts = data.task_status_counts;
-    const active = ["ALLOCATING", "RUNNING_ENV", "WAITING_MODEL"].reduce((n, s) => n + (counts[s] || 0), 0);
-    const queue = data.queue;
-    const online = catalog.model_versions.filter((m) => m.h800_endpoint).map((m) => m.version);
     root.replaceChildren(
-      h("div", { class: "grid" },
-        tile("运行中任务", active, `等待模型 ${counts.WAITING_MODEL || 0}`),
-        tile("排队任务", counts.QUEUED || 0, queue.available ? `Stream ${queue.length} 条，未确认 ${queue.pending}` : "Redis 不可用"),
-        tile("累计成功 / 失败", `${counts.SUCCEEDED || 0} / ${counts.FAILED || 0}`, `已取消 ${counts.CANCELED || 0}`),
-        tile("H800 常驻模型", online.length, online.join(", ") || "无；评测按需起 Pod")),
       h("h3", {}, "节点"),
-      h("div", { class: "card" }, nodesTable(data.nodes)),
-      h("h3", {}, "Sandbox"),
-      h("div", { class: "card" }, sandboxTable(data.sandboxes)),
+      h("div", { class: "card" }, nodesTable(data.nodes, sandboxes, render)),
       modelSections(catalog.model_versions),
     );
-  }, 5000);
+  };
+  await poll(render, 5000);
 }
 
 // Resources-page state that survives the 5 s re-render: expanded run groups, and a delete in progress.
@@ -498,16 +492,31 @@ async function mergeModel(m) {
   } catch (error) { alert(`合并失败：${error.message}`); }
 }
 
-function nodesTable(nodes) {
+// Nodes whose started-sandbox list is open; module-level so it survives the 5 s re-render.
+const nodeUi = { expanded: new Set(), errors: new Map() };
+
+// `refresh` re-renders with the expanded nodes' sandboxes, which are fetched only once a node is opened.
+function nodesTable(nodes, sandboxes = [], refresh = null) {
   return table([
     { label: "节点", render: (n) => h("div", {}, h("div", {}, n.node_id), h("div", { class: "muted" }, n.address || "")) },
     { label: "角色", render: (n) => (n.role === "gpu" ? "GPU 训练/推理" : "Android microVM") },
     { label: "状态", render: (n) => badge(n.status) },
     { label: "资源", render: (n) => (n.role === "gpu" ? gpuCell(n.resources) : hostCell(n.resources)) },
-    { label: "Sandbox", num: true, render: (n) => (n.role === "gpu" ? (n.resources.active_run ? fmt.short(n.resources.active_run) : "空闲") : `${n.active_sandboxes} / ${n.capacity.sandboxes ?? "?"}`) },
+    { label: "Sandbox", num: true, render: (n) => (n.role === "gpu" ? (n.resources.active_run ? fmt.short(n.resources.active_run) : "空闲") : h("button", { class: "link-count", title: "点击查看该节点已启动的 sandbox", onclick: (event) => {
+      const row = event.currentTarget.closest("tr");
+      if (nodeUi.expanded.delete(n.node_id)) {
+        if (row.nextElementSibling?.classList.contains("expanded")) row.nextElementSibling.remove();
+        return;
+      }
+      nodeUi.expanded.add(n.node_id);
+      row.after(h("tr", { class: "expanded" }, h("td", { colSpan: row.children.length, class: "muted" }, "加载中…")));
+      refresh?.();
+    } }, `${n.active_sandboxes} / ${n.capacity.sandboxes ?? "?"}`)) },
     { label: "并发设置", render: concurrencyCell },
     { label: "最近心跳", render: (n) => fmt.time(n.last_heartbeat_at) },
-  ], nodes);
+  ], nodes, null, (n) => (!nodeUi.expanded.has(n.node_id) ? null
+    : nodeUi.errors.has(n.node_id) ? h("div", { class: "error-text" }, `加载 sandbox 失败：${nodeUi.errors.get(n.node_id)}`)
+      : sandboxTable(sandboxes.filter((s) => s.node_id === n.node_id))));
 }
 
 const CONCURRENCY = { sandboxes: "Sandbox", training_runs: "训练", evaluations: "评测推理（每个模型一个 Pod）" };
@@ -622,13 +631,12 @@ const METRIC_LABELS = {
   "rollout/mean_steps": ["每轮平均步数", "round"],
   "rollout/zero_variance_groups": ["零方差组数（无梯度）", "round"],
   "rollout/entropy": ["每轮采样熵 nats/token（按采样 temperature / top-k / top-p）", "round", (v) => fmt.num(v, 3)],
-  "train/loss": ["loss", "update"],
-  "train/entropy": ["策略熵 nats/token（训练样本，temperature 1）", "update", (v) => fmt.num(v, 3)],
-  "train/grad_norm": ["梯度范数", "update"],
-  "train/ratio": ["策略比 ratio", "update"],
-  "train/clipped": ["clip 率（每次更新的样本）", "update", (v) => `${(v * 100).toFixed(1)}%`],
-  "train/advantage": ["advantage", "update"],
-  "train/learning_rate": ["学习率", "update", (v) => Number(v).toExponential(1)],
+  "train/loss": ["loss（样本步）", "样本步"],
+  "train/entropy": ["策略熵 nats/token（样本步）", "样本步", (v) => fmt.num(v, 3)],
+  "train/ratio": ["策略比 ratio（样本步，更新窗口内共享同一权重）", "样本步"],
+  "train/clipped": ["clip 率（样本步，按更新窗口均值）", "样本步", (v) => `${(v * 100).toFixed(1)}%`],
+  "train/advantage": ["advantage（样本步）", "样本步"],
+  "train/learning_rate": ["学习率", "样本步", (v) => Number(v).toExponential(1)],
   "gpu/utilization_percent": ["GPU 利用率 %", "秒", (v) => fmt.num(v, 0)],
   "gpu/memory_used_mib": ["显存 MiB", "秒", (v) => fmt.num(v, 0)],
 };
@@ -855,7 +863,7 @@ function runForm(catalog) {
   knob("epochs", "epochs", "每轮样本训练几遍。在线算法建议 1：多遍会偏离采样时的策略，clip 比例上升"),
   knob("gradient_accumulation", "梯度累积", "每多少个样本做一次 optimizer 更新（有效 batch = micro-batch × 梯度累积）。默认 16：一轮约 300–500 行，约 20–30 次更新；设成 1 相当于每个样本更新一次"),
   knob("max_grad_norm", "梯度范数裁剪阈值", "每次 optimizer 更新前裁剪梯度 L2 范数，留空不裁剪；图里仍显示裁剪前的值。SFT 可先用 1.0；在线 RL 参考常规梯度的约 3 倍，只削尖峰"),
-  knob("clip_epsilon", "clip ε", "PPO-clip 范围：新旧策略概率比超出 1 ± ε 的样本不再贡献梯度"),
+  knob("clip_epsilon", "clip ε", "PPO-clip 范围：新旧策略概率比超出 1 ± ε 的 token 不再贡献梯度"),
 
   knob("batch_size", "micro-batch", "一次前向放几个样本。在线算法建议 1：H800 上 batch 4 只快 10%，峰值显存已到 78.7 GB（80 GB 卡），长样本会爆显存。SFT 在 H800 常用 4"),
   knob("cache_preprocessed", "缓存预处理输入", "把截图预处理结果放在 CPU 内存里复用。在线算法的 old_logprob 和训练共用一份，预处理时间减半；SFT 多个 epoch 也只做一遍。333 条双视图约需 10 GiB 内存"),
@@ -924,6 +932,7 @@ function runForm(catalog) {
 
 async function runDetailPage(runId) {
   const root = h("div");
+  const open = new Set(); // Collapsed by default; the 4 s re-render keeps whatever the user expanded.
   view.replaceChildren(h("div", { class: "row" }, h("a", { href: "#/runs" }, "← 训练实验")), root);
   await poll(async () => {
     const [run, metrics, rollouts] = await Promise.all([
@@ -951,7 +960,7 @@ async function runDetailPage(runId) {
         h("dt", {}, "基础模型"), h("dd", {}, run.base_model),
         h("dt", {}, "Runtime"), h("dd", {}, run.runtime_backend || "unknown"),
         h("dt", {}, "数据"), h("dd", {}, runData(run) || "–"),
-        h("dt", {}, "评测题目"), h("dd", {}, run.config.eval_set || (run.config.eval_tasks?.length ? run.config.eval_tasks : run.config.tasks || []).map((t) => t.app_image).join(", ") || "–"),
+        h("dt", {}, "评测题目"), h("dd", {}, evalTaskList(run.config, open)),
         h("dt", {}, "配置"), h("dd", {}, h("div", { class: "row" },
           h("span", { class: "mono" }, JSON.stringify({ ...run.config, tasks: undefined, eval_tasks: undefined })),
           h("button", { onclick: () => { pendingRecipe = run; location.hash = "#/runs"; } }, "复用配置"))),
@@ -961,12 +970,18 @@ async function runDetailPage(runId) {
         run.metrics.error ? [h("dt", {}, "错误"), h("dd", { class: "error-text" }, run.metrics.error)] : null)),
       h("h3", {}, "指标监控"),
       names.length + extra.length
-        ? h("div", { class: "charts" },
-          names.map((name) => { const [title, xLabel, format] = METRIC_LABELS[name]; return lineChart(title, series[name], { xLabel, format }); }),
-          extra.map((name) => lineChart(name, series[name])))
+        ? (() => {
+          const chart = (name) => { const [title, xLabel, format] = METRIC_LABELS[name] || [name]; return lineChart(title, series[name], { xLabel, format }); };
+          // update/* metrics duplicate per-sample values on a different x axis and confuse the panel; hide them.
+          const visible = (n) => !n.startsWith("update/");
+          const sampleNames = names.filter(visible);
+          return h("div", {},
+            sampleNames.length || extra.length ? h("div", { class: "charts" },
+              sampleNames.map(chart), extra.filter(visible).map((name) => lineChart(name, series[name]))) : null);
+        })()
         : h("div", { class: "card muted" }, active ? "等待训练 agent 上报指标…" : "该实验没有逐步指标"),
       h("h3", {}, "Rollout 轨迹"),
-      rolloutBrowser(rollouts),
+      rolloutBrowser(rollouts, open),
       h("h3", {}, "实验结果评测"),
       evals.length ? evals.map((ev) => h("div", { class: "card" }, h("a", { href: `#/evaluations/${ev.eval_id}` }, `评测 ${fmt.short(ev.eval_id)}`), " ", badge(ev.status), evalSummary(ev))) : h("div", { class: "card muted" }, "训练成功后会自动评测基础模型与产出模型"),
       h("h3", {}, "训练日志"),
@@ -976,7 +991,18 @@ async function runDetailPage(runId) {
   }, 4000);
 }
 
-function rolloutBrowser(rollouts) {
+// A <details> whose open state lives in `open` under `key`, so a re-render does not collapse it.
+const keptDetails = (open, key, attrs, ...children) => h("details", { ...attrs, open: open.has(key),
+  ontoggle: (e) => { e.target.open ? open.add(key) : open.delete(key); } }, ...children);
+
+function evalTaskList(config, open) {
+  const tasks = (config.eval_tasks?.length ? config.eval_tasks : config.tasks || []).map((t) => t.app_image);
+  if (!tasks.length) return config.eval_set || "–";
+  return keptDetails(open, "eval-tasks", {}, h("summary", {}, `${config.eval_set ? `${config.eval_set} · ` : ""}${tasks.length} 题`),
+    h("div", { class: "mono" }, tasks.join(", ")));
+}
+
+function rolloutBrowser(rollouts, open) {
   if (!rollouts.length) return h("div", { class: "card muted" }, "没有在线 rollout（离线数据集训练或尚未开始）");
   const rounds = new Map();
   for (const r of rollouts) {
@@ -985,7 +1011,7 @@ function rolloutBrowser(rollouts) {
     if (!groups.has(r.group_id)) groups.set(r.group_id, []);
     groups.get(r.group_id).push(r);
   }
-  return h("div", {}, [...rounds].map(([round, groups]) => h("details", { class: "card", open: round === Math.max(...rounds.keys()) },
+  return h("div", {}, [...rounds].map(([round, groups]) => keptDetails(open, `round-${round}`, { class: "card" },
     h("summary", {}, `第 ${round} 轮 · ${[...groups.values()].flat().length} 条 rollout · 成功 ${[...groups.values()].flat().filter((r) => r.outcome === "success").length}`),
     [...groups].map(([groupId, members]) => {
       const rewards = members.map((m) => m.reward_total);
@@ -1005,29 +1031,97 @@ function rolloutBrowser(rollouts) {
 
 // ---------------------------------------------------------------- data
 
+// Download through navigation (the response is an attachment); stop the click from opening the row.
+const downloadButton = (url) => h("button", { onclick: (event) => { event.stopPropagation(); location.href = url; } }, "下载");
+
+// Table whose last row holds a button, e.g. the upload entry.
+function tableWithFooter(columns, rows, onClick, footer) {
+  const node = table(columns, rows, onClick);
+  node.tBodies[0].append(h("tr", {}, h("td", { colSpan: columns.length }, footer)));
+  return node;
+}
+
+// Native <dialog> form: POSTs its named fields as multipart to `url`, then re-renders the page.
+function uploadDialog(title, url, fields) {
+  const message = h("p", { class: "muted", style: "white-space:pre-wrap;max-height:240px;overflow:auto" });
+  const submit = h("button", { class: "primary", type: "submit" }, "上传");
+  const dialog = h("dialog", { class: "card upload-dialog" });
+  const form = h("form", {}, h("h3", {}, title),
+    fields.map(([label, input]) => h("label", {}, label, input)), message,
+    h("div", { class: "row" }, h("div", { class: "spacer" }),
+      h("button", { type: "button", onclick: () => dialog.close() }, "取消"), submit));
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    submit.disabled = true;
+    message.textContent = "上传中…";
+    try {
+      const response = await fetch(url, { method: "POST", body: new FormData(form), credentials: "same-origin" });
+      const body = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(typeof body?.detail === "string" ? body.detail : JSON.stringify(body?.detail ?? response.statusText));
+      dialog.close();
+      route();
+    } catch (error) {
+      message.textContent = `失败：${error.message}`;
+      submit.disabled = false;
+    }
+  });
+  dialog.append(form);
+  dialog.addEventListener("close", () => dialog.remove());
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
 async function dataPage() {
   const catalog = await api("/api/v1/catalog");
   const viewer = h("div");
+  const enc = encodeURIComponent;
+  const namePattern = "[A-Za-z0-9][A-Za-z0-9._\\-]*";
+  const uploadDataset = () => uploadDialog("上传数据集", "/api/v1/datasets/upload", [
+    ["文件（下载得到的 zip，含 rows.jsonl 与 images/；或图片路径已在本机的 jsonl）",
+      h("input", { type: "file", name: "file", accept: ".zip,.jsonl,.ndjson", required: true })],
+    ["版本号", h("input", { name: "dataset_version", required: true, pattern: namePattern, placeholder: "字母数字开头，可含 . _ -" })],
+    ["schema", h("input", { name: "schema_version", required: true, value: catalog.datasets.at(-1)?.schema_version || "android-sft-v1" })],
+  ]);
+  const uploadTaskSet = () => uploadDialog("上传题目集", "/api/v1/task-sets/upload", [
+    ["文件（下载得到的 JSON，或题目数组 [{task_type, app_image}]）", h("input", { type: "file", name: "file", accept: ".json", required: true })],
+    ["", h("p", { class: "muted" }, "仿照已下载的题目改写即可。Android World 的 app_image 是 android_world:<任务名>:<seed>：",
+      "任务名保持不变，换一个 seed 就是同类型、参数不同的新题（文件名、金额、日期等随 seed 变化）。",
+      "训练用 seed 0–999，评测用 1000000–1000999，超出所选用途的范围会被拒绝，以免评测题混进训练。",
+      "推箱子只能从已有关卡里挑选组合。")],
+    ["名称", h("input", { name: "name", required: true, pattern: namePattern })],
+    ["说明", h("input", { name: "label", required: true })],
+    ["用途", h("select", { name: "purpose" }, h("option", { value: "train" }, "训练"), h("option", { value: "eval" }, "评测"))],
+  ]);
   view.replaceChildren(
     pageHeading("DATA REGISTRY / 02", "数据管理", "SFT 使用离线轨迹数据集；在线策略算法 每轮从题目集抽题在线 rollout，训练后在评测题目集上自动评测。"),
     h("h3", {}, "离线轨迹数据集"),
-    h("div", { class: "card" }, table([
+    h("div", { class: "card" }, tableWithFooter([
       { label: "版本", render: (d) => h("span", { class: "mono" }, d.dataset_version) },
       { label: "schema", key: "schema_version" },
       { label: "样本数", num: true, render: (d) => fmt.num(d.sample_count, 0) },
       { label: "来源", render: (d) => h("span", { class: "mono" }, d.source) },
       { label: "注册时间", render: (d) => fmt.time(d.created_at) },
-    ], catalog.datasets, (d) => datasetViewer(viewer, d.dataset_version))),
+      { label: "操作", render: (d) => h("div", { class: "row" },
+        downloadButton(`/api/v1/datasets/${enc(d.dataset_version)}/download`),
+        actionButton("删除", `删除数据集 ${d.dataset_version}？\n被训练实验引用时会拒绝；通过上传创建的数据集会连同文件一起删除。`,
+          () => api(`/api/v1/datasets/${enc(d.dataset_version)}`, { method: "DELETE" }))) },
+    ], catalog.datasets, (d) => datasetViewer(viewer, d.dataset_version), h("button", { onclick: uploadDataset }, "上传"))),
     viewer,
     h("h3", {}, "题目集"),
     h("div", { class: "card" },
-      h("p", { class: "muted" }, "训练题目集只能用于训练，评测题目集只能用于评测（含训练后的自动评测）；题数不设上限。"),
-      table([
+      h("p", { class: "muted" }, "训练题目集只能用于训练，评测题目集只能用于评测（含训练后的自动评测）；题数不设上限。内置题目集定义在代码中，只有上传的可以删除。"),
+      tableWithFooter([
         { label: "名称", render: (s) => h("span", { class: "mono" }, s.name) },
         { label: "说明", key: "label" },
         { label: "用途", render: (s) => (s.purpose === "train" ? "训练" : "评测") },
         { label: "题目", render: (s) => taskSetDetails(s) },
-      ], catalog.task_sets)),
+        { label: "操作", render: (s) => h("div", { class: "row" },
+          downloadButton(`/api/v1/task-sets/${enc(s.name)}/download`),
+          s.custom
+            ? actionButton("删除", `删除题目集 ${s.name}？已创建的实验不受影响。`,
+              () => api(`/api/v1/task-sets/${enc(s.name)}`, { method: "DELETE" }))
+            : h("button", { disabled: true, title: "内置题目集定义在代码中，不能删除" }, "删除")) },
+      ], catalog.task_sets, null, h("button", { onclick: uploadTaskSet }, "上传"))),
   );
 }
 
@@ -1071,6 +1165,8 @@ function taskSetDetails(set) {
       const full = await api(`/api/v1/task-sets/${encodeURIComponent(set.name)}`);
       body.replaceChildren(h("div", { class: "checks" }, full.tasks.map((t) => h("div", { class: "card" },
         h("div", { class: "mono" }, t.app_image),
+        // The goal without the shared action-format suffix that format_instruction appends.
+        t.instruction ? h("div", { style: "white-space:pre-wrap" }, t.instruction.split("\nTap/swipe coordinates")[0]) : null,
         t.board ? h("pre", { class: "mono" }, t.board.join("\n")) : null))));
       body.className = "";
     } catch (error) { body.replaceChildren(`读取失败：${error.message}`); loaded = false; }
@@ -1341,7 +1437,7 @@ function deviceCreateForm(catalog) {
     catalog.tasks.map((t) => h("option", { value: `${t.task_type}|${t.app_image}` }, t.label)),
     h("option", { value: "android_world|" }, "Android World 题目（填任务名:seed）"));
   const awTask = h("input", { type: "text", maxlength: 90, placeholder: "例如 MarkorCreateNote:0（seed 省略则为 0）" });
-  const instruction = h("textarea", { placeholder: "留给模型的指令；自由模式必填" });
+  const instruction = h("textarea", { placeholder: "可选；仅启动手机可留空，运行模型前必填" });
   const awRow = h("label", {}, "AW 任务:seed", awTask, h("span", { class: "hint" }, "任务名见模型评测页题目集；seed 决定题目内容，换 seed 重开即换题"));
   const instructionRow = h("label", { class: "wide" }, "指令", instruction);
   const syncFields = () => {
@@ -1365,8 +1461,7 @@ function deviceCreateForm(catalog) {
       if (!raw) { message.replaceChildren(h("p", { class: "error-text" }, "填 Android World 任务名，如 MarkorCreateNote:0")); return; }
       image = `android_world:${raw.includes(":") ? raw : `${raw}:0`}`;
     }
-    // An empty name would trip the backend's min_length check; a fresh unique id is the whole point here.
-    const body = { sandbox_id: id.value.trim() || `lab-${crypto.randomUUID().slice(0, 8)}`,
+    const body = { sandbox_id: id.value.trim(),
                    task_type: taskType, app_image: image, instruction: instruction.value.trim() };
     submit.disabled = true;
     submit.textContent = "启动中（首帧最长约 1 分钟）…";
@@ -1423,12 +1518,17 @@ function deviceScreenUrl(sandboxId, hash) {
   return `/api/v1/devices/${encodeURIComponent(sandboxId)}/screen?h=${encodeURIComponent(hash || "")}`;
 }
 
-// Map a click/drag inside the screen image to a normalized 0..999 action.
-function screenToAction(img, x1, y1, x2, y2) {
+// Map a click/drag/long press inside the screen image to a normalized 0..999 model action.
+function screenToAction(img, x1, y1, x2, y2, durationMs = 0) {
   const box = img.getBoundingClientRect();
   const nx = (v) => Math.max(0, Math.min(999, Math.round((v - box.left) / box.width * 1000)));
   const ny = (v) => Math.max(0, Math.min(999, Math.round((v - box.top) / box.height * 1000)));
-  if (Math.hypot(nx(x2) - nx(x1), ny(y2) - ny(y1)) < 20) return { type: "tap", x: nx(x1), y: ny(y1) };  // jitter = tap
+  if (Math.hypot(nx(x2) - nx(x1), ny(y2) - ny(y1)) < 20) {  // jitter = tap / long press
+    const x = nx(x1), y = ny(y1);
+    return durationMs >= 500
+      ? { type: "long_press", x, y, duration_ms: Math.min(10000, Math.round(durationMs)) }
+      : { type: "tap", x, y };
+  }
   return { type: "swipe", x1: nx(x1), y1: ny(y1), x2: nx(x2), y2: ny(y2), duration_ms: 300 };
 }
 
@@ -1437,7 +1537,7 @@ async function deviceDetailPage(sandboxId) {
   const frame = h("div", { class: "device-frame" });  // img + action overlay, swapped only on new frames
   const stepsBox = h("div");
   const message = h("div");
-  let lastHash = null, dragFrom = null, running = false;
+  let lastHash = null, dragFrom = null, running = false, replaying = false;
 
   const post = async (path, body) => {
     message.replaceChildren();
@@ -1449,22 +1549,27 @@ async function deviceDetailPage(sandboxId) {
     }
   };
 
-  const sendAction = async (action) => {
-    if (running) { message.replaceChildren(h("p", { class: "error-text" }, "模型正在操作，先停止再接管")); return; }
+  const sendAction = async (action, fromReplay = false) => {
+    if (running || (replaying && !fromReplay)) {
+      message.replaceChildren(h("p", { class: "error-text" }, running ? "模型正在操作，先停止再接管" : "正在重放轨迹，请等待完成"));
+      return null;
+    }
     frame.querySelector(".device-overlay")?.replaceChildren(actionOverlay(action));  // show where the tap landed
-    if (await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/action`, { action })) lastHash = "";
+    const result = await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/action`, { action });
+    if (result) lastHash = "";
+    return result;
   };
 
   const bindFrame = (img) => {
     img.addEventListener("pointerdown", (event) => {
       if (running) return;
-      dragFrom = [event.clientX, event.clientY];
+      dragFrom = [event.clientX, event.clientY, Date.now()];
       img.setPointerCapture(event.pointerId);
       event.preventDefault();
     });
     img.addEventListener("pointerup", (event) => {
       if (!dragFrom) return;
-      const action = screenToAction(img, dragFrom[0], dragFrom[1], event.clientX, event.clientY);
+      const action = screenToAction(img, dragFrom[0], dragFrom[1], event.clientX, event.clientY, Date.now() - dragFrom[2]);
       dragFrom = null;
       sendAction(action);
     });
@@ -1475,14 +1580,52 @@ async function deviceDetailPage(sandboxId) {
     h("button", { onclick: () => sendAction({ type: "back" }) }, "返回"),
     h("button", { onclick: () => sendAction({ type: "home" }) }, "Home"),
     h("button", { onclick: () => sendAction({ type: "enter" }) }, "回车"),
+    h("button", { title: "录制 wait Action", onclick: () => sendAction({ type: "wait", duration_ms: 1000 }) }, "等待 1 秒"),
     h("input", { type: "text", maxlength: 200, placeholder: "输入文本，回车发送", style: "min-width:200px",
       onkeydown: (event) => { if (event.key === "Enter" && event.target.value) { sendAction({ type: "text", text: event.target.value }); event.target.value = ""; } } }),
-    h("button", { onclick: async () => { if (await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/refresh`) !== null) lastHash = ""; } }, "刷新画面"),
+    h("button", { class: "primary", title: "仅刷新截图，没有对应模型 Action，不写入教师轨迹", onclick: async () => { if (await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/refresh`) !== null) lastHash = ""; } }, "刷新画面"),
     h("button", { title: "结束任务（terminate）；教师轨迹必须以它收尾", onclick: () => sendAction({ type: "terminate", reason: "done" }) }, "完成任务"),
-    h("button", { class: "primary", title: "把全部手动步骤保存为教师轨迹（var/teacher-console），供 build_teacher_dataset.py 生成 SFT 数据", onclick: async () => {
+    h("button", { class: "primary", title: "仅保存轨迹，没有对应模型 Action；输出到 var/teacher-console，供 build_teacher_dataset.py 生成 SFT 数据", onclick: async () => {
+      if (replaying) { message.replaceChildren(h("p", { class: "error-text" }, "轨迹重放完成后再保存")); return; }
       const saved = await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/recording`);
-      if (saved) message.replaceChildren(h("p", {}, `已保存 ${saved.steps} 步：`, h("span", { class: "mono" }, saved.path)));
-    } }, "保存教师轨迹"));
+      if (saved) {
+        message.replaceChildren(h("p", {}, `已保存 ${saved.steps} 步：`, h("span", { class: "mono" }, saved.path)));
+        const episode = saved.path.split("/").pop();
+        if (![...traceSelect.options].some((option) => option.value === episode)) {
+          if (!traceSelect.value) traceSelect.replaceChildren();
+          traceSelect.append(h("option", { value: episode }, `${episode} · ${saved.steps} 步`));
+        }
+        traceSelect.value = episode;
+      }
+    } }, "保存教师轨迹"),
+    h("span", { class: "hint" }, "点击=Tap · 拖动=Swipe · 长按≥0.5秒=Long press；蓝色为辅助操作，刷新/保存不追加轨迹步骤"));
+
+  const recordings = await api("/api/v1/device-recordings");
+  const traceSelect = h("select", {}, recordings.length
+    ? recordings.map((recording) => h("option", { value: recording.episode }, `${recording.episode} · ${recording.steps} 步`))
+    : h("option", { value: "" }, "暂无服务端已保存轨迹"));
+  const replayButton = h("button", { class: "primary", onclick: async () => {
+    if (running || replaying) return;
+    const episode = traceSelect.value;
+    if (!episode) { message.replaceChildren(h("p", { class: "error-text" }, "先保存一条教师轨迹")); return; }
+    try {
+      replaying = true;
+      traceSelect.disabled = replayButton.disabled = true;
+      const { actions } = await api(`/api/v1/device-recordings/${encodeURIComponent(episode)}`);
+      if (!confirm(`读取到 ${actions.length} 步，将在当前手机依次执行并追加到执行记录。继续？`)) return;
+      for (const [index, action] of actions.entries()) {
+        if (!await sendAction(action, true)) throw new Error(`重放在第 ${index + 1} 步停止`);
+      }
+      message.replaceChildren(h("p", {}, `已重放 ${actions.length} 步`));
+    } catch (error) {
+      message.replaceChildren(h("p", { class: "error-text" }, error.message));
+    } finally {
+      replaying = false;
+      traceSelect.disabled = replayButton.disabled = false;
+    }
+  } }, "读取并重放轨迹");
+  const replayControls = h("div", { class: "row", style: "margin-top:10px" }, traceSelect, replayButton,
+    h("span", { class: "hint" }, "读取服务端 var/teacher-console 中已保存的轨迹；动作会依次执行并重新截图记录"));
 
   const catalog = await api("/api/v1/catalog");
   const models = catalog.model_versions.filter((m) => m.status !== "RETIRED");
@@ -1493,6 +1636,7 @@ async function deviceDetailPage(sandboxId) {
   const maxSteps = h("input", { type: "number", min: 1, max: 100, value: 30 });
   const temperature = h("input", { type: "number", min: 0, max: 2, step: 0.1, value: 0 });
   const start = h("button", { class: "primary", disabled: !models.length, onclick: async () => {
+    if (replaying) { message.replaceChildren(h("p", { class: "error-text" }, "轨迹重放完成后再启动模型")); return; }
     if (await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/agent`, {
       model_version: modelSelect.value, instruction: prompt.value.trim(),
       max_steps: Number(maxSteps.value), temperature: Number(temperature.value) })) lastHash = "";
@@ -1509,7 +1653,7 @@ async function deviceDetailPage(sandboxId) {
     h("div", { class: "row" }, h("a", { href: "#/devices" }, "← 真机实测"), h("h2", {}, `设备 ${sandboxId}`), h("div", { class: "spacer" }),
       actionButton("销毁手机", `销毁 ${sandboxId}？`, () => api(`/api/v1/devices/${encodeURIComponent(sandboxId)}/destroy`, { method: "POST" }), "#/devices")),
     h("div", { class: "device-grid" },
-      h("div", {}, statusLine, frame, controls),
+      h("div", {}, statusLine, frame, controls, replayControls),
       agentCard),
     h("h3", {}, "执行记录"), stepsBox);
 
@@ -1532,13 +1676,19 @@ async function deviceDetailPage(sandboxId) {
           s.invalid ? h("span", { class: "badge serious" }, "非法输出") : null,
           s.done ? h("span", { class: "badge good" }, "任务结束") : null,
           s.reward?.success ? h("span", { class: "badge good" }, "成功") : null,
-          s.latency_ms != null ? h("span", { class: "muted" }, fmt.ms(s.latency_ms)) : null),
+          s.latency_ms != null ? h("span", { class: "muted" }, fmt.ms(s.latency_ms)) : null,
+          h("span", { class: "spacer" }),
+          h("button", { class: "danger", disabled: running || replaying, title: "只删除记录，不会撤销手机已执行的操作", onclick: async () => {
+            if (replaying || !confirm(`删除第 ${s.step} 步？此操作不会撤销手机上的动作。`)) return;
+            await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/steps/${s.step}/delete`);
+          } }, "删除")),
         s.thought ? h("div", { class: "secondary" }, s.thought) : null,
         h("div", { class: "mono" }, describeAction(s.action) || "（无动作）"),
         s.raw_output ? h("details", {}, h("summary", { class: "muted" }, "模型原文"), h("pre", { style: "white-space:pre-wrap" }, s.raw_output)) : null))))
     : h("div", { class: "card muted" }, "还没有执行步骤；点屏幕或让模型操作"));
     if (!promptTouched && !prompt.value && d.instruction) { prompt.value = d.instruction; }
-    start.disabled = running || !models.length;
+    start.disabled = running || replaying || !models.length;
+    replayButton.disabled = traceSelect.disabled = running || replaying;
     stop.disabled = !running;
   }, 1500);
 }

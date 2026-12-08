@@ -393,7 +393,7 @@ class Consumer:
             context = self._store_call("get_execution_context", task_id, episode_id)
             if context is None:
                 raise RuntimeOperationError("task execution context is missing")
-            self.runtime.initialize_task(
+            initialized = self.runtime.initialize_task(
                 sandbox_id,
                 context["task_type"],
                 context["app_image"],
@@ -406,7 +406,8 @@ class Consumer:
             return
 
         if not self._store_call(
-            "mark_running_env", task_id, episode_id, sandbox_id, self.runtime_backend
+            "mark_running_env", task_id, episode_id, sandbox_id, self.runtime_backend,
+            initialized.get("instruction"),
         ):
             self._destroy(sandbox_id)
             return

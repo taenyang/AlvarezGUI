@@ -134,6 +134,7 @@ class DeviceLab:
         return [session.snapshot() for session in self._sessions.values()]
 
     def create(self, sandbox_id: str, task_type: str, app_image: str, instruction: str) -> DeviceSession:
+        sandbox_id = sandbox_id or f"lab-{uuid.uuid4().hex[:8]}"
         if not SANDBOX_ID_PATTERN.match(sandbox_id):
             raise HTTPException(status_code=422, detail="sandbox_id must start with a letter (letters, digits, ., -, _)")
         runtime = self.require_runtime()
@@ -264,6 +265,24 @@ class DeviceLab:
             session.touch()
         return result
 
+    def delete_step(self, sandbox_id: str, step: int) -> DeviceSession:
+        session = self.get(sandbox_id)
+        with session.lock:
+            if session.status == "running":
+                raise HTTPException(status_code=409, detail="agent loop is running; stop it first")
+            if not 1 <= step <= len(session.steps):
+                raise HTTPException(status_code=404, detail="device step not found")
+            session.steps.pop(step - 1)
+            session.frames.pop(step - 1)
+            # Invalid model outputs have display rows but no executable action in model history.
+            session.history[:] = [row["action"] for row in session.steps if row["action"] is not None]
+            for index, row in enumerate(session.steps, 1):
+                row["step"] = index
+            session.done = bool(session.steps and session.steps[-1]["done"])
+            session.saved_to = None
+            session.touch()
+        return session
+
     def save_recording(self, sandbox_id: str) -> dict[str, Any]:
         """Write the manual steps as a teacher trajectory in teach_android_world.py's layout,
         so scripts/build_teacher_dataset.py turns it into SFT rows unchanged."""
@@ -307,6 +326,28 @@ class DeviceLab:
             session.saved_to = str(out)
         return {"path": str(out), "steps": len(rows)}
 
+    def list_recordings(self) -> list[dict[str, Any]]:
+        root = Path(self.settings.data_dir) / "teacher-console"
+        paths = sorted(root.glob("*/trajectory.jsonl"), key=lambda path: path.parent.name, reverse=True)
+        return [{"episode": path.parent.name,
+                 "steps": sum(1 for line in path.read_text(encoding="utf-8").splitlines() if line.strip())}
+                for path in paths]
+
+    def load_recording(self, episode: str) -> dict[str, Any]:
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", episode):
+            raise HTTPException(status_code=404, detail="recording not found")
+        path = Path(self.settings.data_dir) / "teacher-console" / episode / "trajectory.jsonl"
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="recording not found")
+        actions = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            content = next(message["content"] for message in row["conversations"] if message["role"] == "assistant")
+            actions.append(json.loads(content))
+        return {"episode": episode, "actions": actions}
+
     def start_agent(self, sandbox_id: str, model_version: str, instruction: str,
                     max_steps: int, temperature: float) -> DeviceSession:
         session = self.get(sandbox_id)
@@ -324,6 +365,7 @@ class DeviceLab:
             session.error = None
             session.history.clear()
             session.steps.clear()
+            session.frames.clear()
             session.cancel.clear()
             session.status = "running"
         threading.Thread(target=self._agent_loop, args=(session,),
@@ -358,6 +400,7 @@ class DeviceLab:
                         session.steps.append({"step": step, "action": None, "done": False,
                                               "source": "model", "invalid": True,
                                               "raw_output": model_output.get("raw_output")})
+                        session.frames.append(None)
                         session.touch()
                     return
                 if session.cancel.is_set():
@@ -446,7 +489,7 @@ class DeviceLab:
 
 class DeviceCreateRequest(BaseModel):
     # Module level: with PEP 563 annotations, FastAPI only resolves models from module globals.
-    sandbox_id: str = Field(min_length=1, max_length=64)
+    sandbox_id: str = Field(default="", max_length=64)
     task_type: str = Field(min_length=1, max_length=64)
     app_image: str = Field(default="", max_length=190)
     instruction: str = Field(default="", max_length=4000)
@@ -474,6 +517,14 @@ def add_device_routes(app: FastAPI, lab: DeviceLab) -> None:
                 pass
 
     app.router.add_event_handler("shutdown", destroy_lab_sandboxes)
+
+    @app.get("/api/v1/device-recordings")
+    def list_device_recordings() -> list[dict[str, Any]]:
+        return lab.list_recordings()
+
+    @app.get("/api/v1/device-recordings/{episode}")
+    def load_device_recording(episode: str) -> dict[str, Any]:
+        return lab.load_recording(episode)
 
     @app.get("/api/v1/devices")
     def list_devices() -> list[dict[str, Any]]:
@@ -528,6 +579,10 @@ def add_device_routes(app: FastAPI, lab: DeviceLab) -> None:
             pass  # the action worked; a hiccup on the confirmation screenshot is not the caller's failure
         return {"done": bool(result.get("done")), "reward": result.get("reward") or {},
                 "screen_hash": session.screen_hash}
+
+    @app.post("/api/v1/devices/{sandbox_id}/steps/{step}/delete")
+    def delete_device_step(sandbox_id: str, step: int) -> dict[str, Any]:
+        return lab.delete_step(sandbox_id, step).snapshot()
 
     @app.post("/api/v1/devices/{sandbox_id}/recording")
     def save_recording(sandbox_id: str) -> dict[str, Any]:

@@ -19,7 +19,7 @@ import uuid
 from alvarezgui.policy_output import OUTPUT_FORMATS, parse_policy_output, policy_instruction
 
 SOKOBAN_OUTPUT_FORMATS = ("action-v1",)
-from alvarezgui.minicpm_training import load_dataset
+from alvarezgui.policy_training import load_dataset
 from alvarezgui.node_agent.android_tasks import SOKOBAN_INSTRUCTION, sokoban_action_allowed
 from alvarezgui.sokoban import ACTIONS, LEVEL_COUNTS, load_levels, parse_board, render_board, solve, transition
 
@@ -711,7 +711,7 @@ def main() -> None:
             cp = ControlPlane(args.control_plane_url, settings.console_password.get_secret_value())
             result = cp.call("POST", "/internal/v1/datasets", {
                 "dataset_version": args.version, "source": path.as_uri(),
-                "schema_version": "minicpm-sft-v1", "sample_count": len(rows),
+                "schema_version": "android-sft-v1", "sample_count": len(rows),
             })
         else:
             from alvarezgui.training_agent import ControlPlane

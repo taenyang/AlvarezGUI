@@ -74,7 +74,7 @@ class SglangAdapterTest(unittest.TestCase):
                 request = InferenceRequest(request_id="r", model_version="v", instruction="solve",
                                            image_uri="data:image/png;base64," + png, temperature=1.0, seed=7)
                 FakeSglang.reply = '{"type": "swipe", "x1": 1, "y1": 2, "x2": 3, "y2": 4, "duration_ms": 200}'
-                with patch("alvarezgui.minicpm_training._board_crop_image", side_effect=lambda image: image):
+                with patch("alvarezgui.policy_training._board_crop_image", side_effect=lambda image: image):
                     response = service.infer(request)
                 body = FakeSglang.bodies[-1]
                 self.assertEqual(response.action["type"], "swipe")
@@ -84,7 +84,7 @@ class SglangAdapterTest(unittest.TestCase):
                 self.assertEqual((body["temperature"], body["seed"], body["max_tokens"]), (1.0, 7, 128))
                 self.assertFalse(body["chat_template_kwargs"]["enable_thinking"])
                 FakeSglang.reply = "up"
-                with patch("alvarezgui.minicpm_training._board_crop_image", side_effect=lambda image: image), \
+                with patch("alvarezgui.policy_training._board_crop_image", side_effect=lambda image: image), \
                         self.assertRaises(InvalidActionOutputError) as error:
                     service.infer(request)
                 self.assertEqual((error.exception.raw_output, error.exception.output_format), ("up", "action-v1"))
@@ -97,7 +97,7 @@ class SglangAdapterTest(unittest.TestCase):
         import socket
         import time
 
-        from alvarezgui.minicpm_service import serve
+        from alvarezgui.model_service import serve
         from alvarezgui.model_http import HttpModelService
 
         fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeSglang)
@@ -226,8 +226,8 @@ class MergeForRolloutTest(unittest.TestCase):
 
             merged = []
             training = types.SimpleNamespace(load_dataset=lambda _: [], train=train)
-            with patch.dict(sys.modules, {"alvarezgui.minicpm_training": training}), \
-                    patch("alvarezgui.minicpm_service.merge_adapter", lambda src, dst: merged.append((src, dst))), \
+            with patch.dict(sys.modules, {"alvarezgui.policy_training": training}), \
+                    patch("alvarezgui.model_service.merge_adapter", lambda src, dst: merged.append((src, dst))), \
                     patch("alvarezgui.h800_launcher.train_options", lambda config, algorithm=None: {}):
                 run_pod(run_dir)
             self.assertEqual(merged, [(output, Path(str(output) + "-merged"))])
@@ -440,8 +440,8 @@ class EvaluationServingTest(unittest.TestCase):
                                "h": {"path": "/hf", "backend": "hf"}}, "sglang_memory": 0.8}
             (work / "spec.json").write_text(json.dumps(spec))
             with patch.object(sglang_adapter, "_start", start), \
-                    patch.object(sglang_adapter, "MiniCPMService", FakeHF), \
-                    patch("alvarezgui.minicpm_service.merge_adapter", merge), \
+                    patch.object(sglang_adapter, "PolicyModelService", FakeHF), \
+                    patch("alvarezgui.model_service.merge_adapter", merge), \
                     patch.object(sglang_adapter, "serve", lambda service, *a, **k: served.append(service)), \
                     patch.object(sglang_adapter.signal, "signal"):
                 sglang_adapter.run(work)

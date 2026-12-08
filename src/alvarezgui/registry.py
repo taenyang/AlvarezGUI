@@ -907,6 +907,17 @@ class RegistryStore:
             )
         return self.get_model_version(version)
 
+    def delete_dataset(self, version: str) -> dict[str, Any] | None:
+        """Unregister a dataset no run references; returns the deleted row, None if unknown."""
+        with self.connection.transaction():
+            if self.connection.execute(
+                "SELECT 1 FROM training_runs WHERE dataset_version = %s LIMIT 1", (version,)
+            ).fetchone():
+                raise RegistryConflictError("dataset is referenced by a training run")
+            return self.connection.execute(
+                "DELETE FROM datasets WHERE dataset_version = %s RETURNING dataset_version, source", (version,)
+            ).fetchone()
+
     def list_datasets(self) -> list[dict[str, Any]]:
         with self.connection.transaction():
             return self.connection.execute(

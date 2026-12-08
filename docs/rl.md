@@ -89,25 +89,32 @@ GiGPO 的步级 advantage 需要同一组内「动作前页面状态相同」的
 ### loss
 
 ```python
-ratio = exp(current_logprob - old_logprob)
-per_sample = -loss_weight * min(ratio * A, clamp(ratio, 1 - eps, 1 + eps_high) * A)
+# 对 completion 的每个 token 分别做 PPO-clip，再在 response 内取平均。
+ratio_t = exp(current_token_logprob_t - old_token_logprob_t)
+per_sample = -loss_weight * mean_t(
+    min(ratio_t * A, clamp(ratio_t, 1 - eps, 1 + eps_high) * A)
+)
 loss = per_sample.mean()
 ```
 
+不能用 `exp(sum(current_logprob - old_logprob))` 代替：那条序列级 ratio 会把几十 token 的偏差连乘，且梯度随 response 长度放大。`run_grpo_android-world-train_20261207-205033` 因此在 lr 1e-6、梯度裁剪 1.0 下仍两次更新后 NaN。监控里的 `train/ratio` 是 response 内 token ratio 的算术平均，`train/clipped` 是 response 内被 clip 的 token 比例。
+
+top-k/top-p 只用于 rollout 探索；PPO ratio 的 old/current 都走未截断的 raw log-softmax，因此同一策略初始 ratio 仍为 1。不要把 top-k/top-p 的硬掩码和重归一化放进训练 logprob：被截掉的 token 会落在约 −103 的 logprob floor，参数稍变后新旧差可超过 89，`exp` 在 fp32 溢出并产生 NaN 梯度。早期把「采样截断复刻进训练」当作训推对齐是错误归因；未截断的旧 run 首个窗口 ratio 本来就已经是 1，后续漂移来自上面的序列级 ratio。
+
 几个实现细节值得单独说：
 
-- **`old_logprob` 来自采样策略**，不是本轮训练后的模型。每轮开始时如果 rollout 没带 logprob，就在加载的基座（也就是本轮采样用的那个 checkpoint）上做一次无梯度前向补上。**逐行算，不批处理**：批处理时 batch 内的 padding 和归约顺序会让 logprob 差到 0.16 nats（11-25 实测），足以把 ratio 推离 1 很远。
+- **old token logprob 来自采样策略**，不是本轮训练后的模型。每轮开始时如果行里没有 `old_token_logprobs`，就在加载的基座（也就是本轮采样用的那个 checkpoint）上做一次无梯度前向补上，保留每个 completion token 的值，并存其和为 `old_logprob` 供兼容检查。**逐行算，不批处理**：批处理时 batch 内的 padding 和归约顺序会让 logprob 差到 0.16 nats（11-25 实测），足以把 ratio 推离 1 很远。
 - **logprob 按采样 temperature 缩放**：`logits / T` 再做 log_softmax，这样 ratio 比较的是采样分布。T=0（贪心）时除以 1。不缩放时 T=0.7 下训推 logprob 最大差 1.57，缩放到 0.20。
 - **只对 completion 位置做 fp32 log_softmax**。整条 prompt（约 1300 token × 24.8 万词表）的 fp32 log_softmax 每行约 1.3 GB，autograd 还要留着，batch 4 直接爆 80 GB。
 - **没有 entropy 项**。熵只作为监控指标记录（`train/entropy`、`rollout/entropy`），不参与目标函数。熵塌缩会先表现为组内 reward 全相同，所以这个指标是预警而不是正则。
 - **权重缩放**。一轮里所有样本的 `loss_weight` 先缩放到均值 1，再乘到 loss 上。这样各步的相对权重不变，而不同算法的更新幅度在同一个学习率下可比。
 - **梯度累积的尾批**。loss 是样本均值，Accelerate 会除以累积次数；因此每个窗口按**实际样本数**重新缩放，短批和最后一个窗口都不会被放大或缩小。
 
-`_validate_grpo_rows` 在训练前检查：每组必须有 `group_size` 条 rollout（除非行上已经带了 episode 级 advantage），policy 行必须有 `old_logprob`。
+`_validate_grpo_rows` 在训练前检查：每组必须有 `group_size` 条 rollout（除非行上已经带了 episode 级 advantage）；不补算时，policy 行必须有 `old_token_logprobs`。
 
 ## 4. 常驻 Pod 状态机
 
-H800 是 best-effort 资源，在线 RL 的每轮开销主要来自「起 Pod、加载权重、销毁」，所以一个 run 常驻两个 Pod，只在 run 结束时释放：
+H800 是 best-effort 资源，在线 RL 的每轮开销主要来自「起 Pod、加载权重、销毁」，所以一个 run 常驻两个 Pod，只在 run 结束时释放。第 0 轮起采样服务时就同时拉起训练 worker，让它加载基座与采样重叠；它在 round-0 的 `spec.json` 出现前一直空闲轮询，此后每轮只增量加载 LoRA。
 
 | Pod | 生命周期 | 每轮做什么 |
 |---|---|---|
@@ -134,7 +141,7 @@ stateDiagram-v2
 - **权重热更新通过文件交接。** launcher 写 `next.json`，adapter 进程轮询它，调 sglang 的 `/update_weights_from_disk`，成功后原子写 `current.json`；期间 `swap()` 把 `swapping` 置真，推理接口返回 503，consumer 重试。**只有 `current.json` 等于本轮想要的版本、且健康检查通过，launcher 才把 endpoint 发布给控制面**——绝不能让 rollout 用上一轮的权重采样，否则 old_logprob 和实际策略对不上。
 - **swap 失败就停 Pod，不回退。** 服务上一轮的权重比没有服务更危险：训练会静默地用错策略算 ratio。
 - **合并副本有账本。** 每轮把 LoRA 合并成完整权重（sglang 不能直接服务 adapter），路径记在 `merged-copies.json`；只有当前在用的那份保留，其余删除，避免 CFS 无限增长。
-- **单轮重启上限 5 次。** livenessProbe 会原地重启卡死的容器；超过 5 次就让 run 失败，而不是无限重试烧卡。
+- **常驻 Pod 不设重启次数上限。** livenessProbe 原地重启卡死的容器；进程写出 `FAILED` 时，launcher 先撤回 endpoint，再删除 Pod 让 Deployment 重建，并清除失败标记后重试当前轮。日志持续追加到 CFS；如果故障是确定性的配置或代码错误，需要人工取消 run，不能靠重启次数兜底。
 - **全零方差会失败而不是静默成功。** 如果所有轮都没有产生过策略更新（`policy_version` 还是基座），run 标成失败，理由是「没有一轮产生策略更新」，不会给一个和基座完全一样的「训练成功」模型。
 
 ## 5. 失败模式与排查
@@ -156,7 +163,7 @@ stateDiagram-v2
 2. **没有部分分。** `is_successful` 只有 0/1，84 题里模型做对 7–15 题，能提供梯度的组很少。上游 AndroidWorld 有 progress 概念，但平台目前只读 success。
 3. **没有动态采样（DAPO 原文的补采）。** 零方差组跳过或丢弃后不补采，每轮有效样本数少于 `tasks_per_round × group_size`。
 4. **没有 KL 项。** 四种算法都没有 β。对长步数任务，策略漂移只能靠 clip 和早停控制。
-5. **常驻 Pod 的抢占恢复只在单测里验证过。** 集群上被挪节点、重新拉镜像（约 5.5 分钟）的路径有 `check_restarts` 和 `ensure_worker` 兜底，但没有真实故障演练。
+5. **常驻 Pod 的抢占恢复缺少真实故障演练。** 集群上被挪节点、重新拉镜像（约 5.5 分钟）的路径由 livenessProbe、Pod 重建和 `ensure_worker` 兜底；进程失败后无限重试有单测覆盖，但还没有主动杀 Pod 的集群演练。
 
 建议先用 `qwen3.6-35b-a3b` + SFT 后的 v8 checkpoint、`dr_grpo`、8 题 × group 8 × `max_steps 50` 跑 2 轮，确认能产生非零更新、ratio 稳定在 1 附近；再谈算法对比。
 

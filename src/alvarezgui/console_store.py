@@ -28,7 +28,7 @@ class RuntimeBackendRetiredError(Exception):
     """A historical runtime cannot be used to create new work."""
 
 
-EVAL_PRIORITY = 8
+EVAL_PRIORITY = 4  # Below ROLLOUT_PRIORITY: online RL must not starve behind a large eval queue.
 # Attempts per evaluation slot (model, task, seed) when trials hit infrastructure errors.
 MAX_TRIAL_ATTEMPTS = 3
 # An H800 evaluation's model is ready once its own pod published an endpoint, or the console put that
@@ -416,7 +416,7 @@ class ConsoleStore:
             known = {
                 row["version"]
                 for row in self.connection.execute(
-                    "SELECT version FROM model_versions WHERE version = ANY(%s) AND status != 'RETIRED' FOR UPDATE",
+                    "SELECT version FROM model_versions WHERE version = ANY(%s) AND status != 'RETIRED' FOR SHARE",
                     (request.model_versions,),
                 ).fetchall()
             }
@@ -652,7 +652,7 @@ class ConsoleStore:
         created = []
         with self.connection.transaction():
             policy = self.connection.execute(
-                "SELECT status FROM model_versions WHERE version = %s FOR UPDATE", (request.policy_version,)
+                "SELECT status FROM model_versions WHERE version = %s FOR SHARE", (request.policy_version,)
             ).fetchone()
             if policy is None or policy["status"] == "RETIRED":
                 raise VersionNotFoundError(f"model version not found: {request.policy_version}")

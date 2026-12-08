@@ -42,6 +42,7 @@ class FakeLauncher(H800Launcher):
         agent.register.return_value = "run_abc-final"
         super().__init__(agent, kubectl=["kubectl"], template="template", root=root)
         self.serving, self.deployments = serving, {}
+        self.deleted_pods: list[str] = []
 
     def kube(self, *args: str, stdin: str | None = None) -> str:
         if args[0] == "get" and args[1] == "deployment" and args[2] == "template":
@@ -49,6 +50,9 @@ class FakeLauncher(H800Launcher):
         if args[0] == "apply":
             manifest = json.loads(stdin)
             self.deployments[manifest["metadata"]["name"]] = manifest
+            return ""
+        if args[0] == "delete" and args[1] == "pods":
+            self.deleted_pods.append(args[3])
             return ""
         if args[0] == "delete" and args[2] != "-l":  # By name.
             self.deployments.pop(args[2], None)
@@ -357,8 +361,8 @@ class H800LauncherTest(unittest.TestCase):
 
             launcher.tick()  # Claim and stage.
             self.assertTrue(json.loads((run_dir / "online.json").read_text())["resident"])
-            launcher.tick()  # The resident rollout service for round 0.
-            self.assertEqual(list(launcher.deployments), ["alvarez-roll-abc"])
+            launcher.tick()  # The resident rollout service for round 0, plus the worker loading in parallel.
+            self.assertEqual(set(launcher.deployments), {"alvarez-roll-abc", "alvarez-train-abc-w"})
             container = launcher.deployments["alvarez-roll-abc"]["spec"]["template"]["spec"]["containers"][0]
             self.assertIn("livenessProbe", container)
             self.assertIn(str(serve / "ready.json"), container["livenessProbe"]["exec"]["command"][2])
@@ -366,6 +370,12 @@ class H800LauncherTest(unittest.TestCase):
             # The pod reserves the same fraction the card count was sized against; a smaller default
             # here would hand a two-card pod 40 GB per card instead of the 44 it was planned for.
             self.assertEqual(json.loads((serve / "spec.json").read_text())["sglang_memory"], 0.8)
+            self.assertIn("export TMPDIR=/tmp/sglang", (serve / "pod.sh").read_text())
+            (serve / "FAILED").write_text("sglang exited with status -9; see sglang.log\n")
+            launcher.tick()  # A dead rollout pod is replaced, not a terminal run failure.
+            self.assertFalse((serve / "FAILED").exists())
+            self.assertEqual(launcher.deleted_pods, ["gpu-be-label=alvarez-roll-abc"])
+            agent.finish.assert_not_called()
             base = root / "alvarez-models/M"
             (serve / "ready.json").write_text(json.dumps({"port": 4321}))
             launcher.tick()  # Answering, but not yet on round 0's policy: nothing is published or sampled.
@@ -377,8 +387,8 @@ class H800LauncherTest(unittest.TestCase):
             self.assertEqual(agent.request_rollouts.call_args.args[1:], (0, "base"))
             launcher.tick()  # Rollouts done: withdraw (the service stays), queue round 0 for the worker.
             self.assertEqual(endpoints()[-1], {"endpoint": None, "token": None})
-            self.assertEqual(set(launcher.deployments), {"alvarez-roll-abc"})
-            launcher.tick()  # The worker appears with its probes.
+            self.assertEqual(set(launcher.deployments), {"alvarez-roll-abc", "alvarez-train-abc-w"})
+            launcher.tick()  # Still one worker and one rollout service.
             self.assertEqual(set(launcher.deployments), {"alvarez-roll-abc", "alvarez-train-abc-w"})
             worker = launcher.deployments["alvarez-train-abc-w"]["spec"]["template"]["spec"]["containers"][0]
             self.assertEqual(worker["livenessProbe"], WORKER_PROBES["livenessProbe"])
@@ -405,19 +415,19 @@ class H800LauncherTest(unittest.TestCase):
             self.assertFalse(merged0.exists())  # The service's merged copies go with it.
             self.assertTrue(output0.exists())  # The checkpoint itself stays.
 
-    def test_resident_pod_restart_cap_fails_the_run(self) -> None:
+    def test_resident_training_failures_restart_without_a_retry_cap(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             launcher = FakeLauncher(Path(directory, "cfs"), Path(directory, "gpu"), MagicMock())
             launcher.fail = MagicMock()
             work = Path(directory, "round-3")
             work.mkdir()
-            for count, ok in ((2, True), (7, True), (8, False)):
-                launcher.restarts = MagicMock(return_value=count)
-                self.assertEqual(launcher.check_restarts("run_abc", work.parent, work, "w", "training worker"), ok)
-            self.assertIn("restarted 6 times in round-3", launcher.fail.call_args.args[2])
-            (work / "restarts-training-worker.json").unlink()
-            launcher.restarts = MagicMock(return_value=1)  # A recreated pod counts from zero again.
-            self.assertTrue(launcher.check_restarts("run_abc", work.parent, work, "w", "training worker"))
+            for attempt in range(MAX_CONTAINER_RESTARTS + 3):
+                (work / "FAILED").write_text(f"trainer killed, attempt {attempt}\n")
+                self.assertFalse(launcher.trained_resident("run_abc", work.parent, work))
+                self.assertFalse((work / "FAILED").exists())
+            launcher.fail.assert_not_called()
+            self.assertEqual(launcher.deleted_pods,
+                             ["gpu-be-label=alvarez-train-abc-w"] * (MAX_CONTAINER_RESTARTS + 3))
 
     def test_canceled_run_deletes_deployment(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -799,9 +809,9 @@ class H800LauncherTest(unittest.TestCase):
                 "run": {"run_id": "run_x", "algorithm": "grpo", "config": config},
                 "base_model": "/model", "dataset": str(work / "train.jsonl"),
                 "output_dir": str(work / "output")}))
-            with patch("alvarezgui.minicpm_training.load_dataset",
+            with patch("alvarezgui.policy_training.load_dataset",
                        return_value=[{"output_format": "thought-action-v1"}]), \
-                    patch("alvarezgui.minicpm_training.train", return_value={}) as train:
+                    patch("alvarezgui.policy_training.train", return_value={}) as train:
                 run_pod(work)
             self.assertEqual(train.call_args.kwargs["output_format"], "thought-action-v1")
 
@@ -840,7 +850,7 @@ class MergeJobTest(unittest.TestCase):
 
             def merge(source: Path, target: Path) -> None:
                 target.mkdir()
-            with patch("alvarezgui.minicpm_service.merge_adapter", side_effect=merge):
+            with patch("alvarezgui.model_service.merge_adapter", side_effect=merge):
                 run_pod(work)
             self.assertTrue(output.is_dir() and (work / "COMPLETE").exists())
             launcher.tick_merges()

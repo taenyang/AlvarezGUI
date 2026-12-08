@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from alvarezgui.action import COORDINATE_SPACE
-from alvarezgui.minicpm_service import _read_image, token_entropies
+from alvarezgui.model_service import _read_image, token_entropies
 from alvarezgui.model_families import MINICPM_V_4_7, ModelFamily, model_family, prepare_model
 from alvarezgui.policy_output import MAX_TOKENS as POLICY_MAX_TOKENS
 from alvarezgui.node_agent.android_world_tasks import EVAL_SEEDS, parse_app_image
@@ -115,6 +115,49 @@ def _validate_row(row: dict[str, Any], line_number: int) -> dict[str, Any]:
     except (KeyError, TypeError, ValueError) as exc:
         raise DatasetValidationError(f"line {line_number}: reward.total must be numeric") from exc
     return row
+
+
+def validate_rows(rows: list[dict[str, Any]], output_format: str,
+                  algorithm: str | None = None) -> tuple[bool, int]:
+    """Dataset-wide checks before training; returns (history_outcomes, history window).
+
+    ``algorithm=None`` is an upload, whose trainer is not chosen yet: per-algorithm rules are skipped.
+    """
+    declared = {bool(row.get("history_outcomes", False)) for row in rows}
+    if len(declared) > 1:
+        raise DatasetValidationError("rows disagree on history outcomes")
+    history_outcomes = declared.pop() if declared else False
+    for row in rows:
+        for action in row.get("history") or []:
+            if isinstance(action, dict) and "foreground" in action and not history_outcomes:
+                raise DatasetValidationError(f"row {row.get('id')!r} history carries foreground but "
+                                             "the dataset does not declare history_outcomes")
+    for row in rows:
+        _validate_protocol(row, output_format, history_outcomes)
+        if algorithm is not None and row.get("invalid_output") is True and algorithm not in POLICY_ALGORITHMS:
+            raise DatasetValidationError("invalid_output rows are only trainable by policy algorithms")
+        # A step the teacher marked wrong is kept in a trajectory so the NEXT row can show the recovery;
+        # imitating the mistake itself would teach exactly the behaviour it is there to fix.
+        if row.get("mistake") is True:
+            raise DatasetValidationError("mistake rows must not be training targets; drop them when building")
+        # Evaluation parameters are reserved: a row from an eval seed makes every later eval score meaningless.
+        parsed = parse_app_image(str(row.get("app_image", "")))
+        if parsed is not None and parsed[1] in EVAL_SEEDS:
+            raise DatasetValidationError(f"row {row.get('id')!r} uses evaluation seed {parsed[1]}; train on TRAIN_SEEDS")
+        # Teacher targets must keep the prompt's word limit. Policy rows are the policy's own executed samples:
+        # their logprob must be trained as sampled, so a long thought is the reward's business, not a reject.
+        if algorithm is not None and output_format == "thought-action-v1" and algorithm not in POLICY_ALGORITHMS:
+            thought = str(json.loads(row["conversations"][-1]["content"]).get("thought", ""))
+            if len(thought.split()) > THOUGHT_MAX_WORDS:
+                raise DatasetValidationError(f"row {row.get('id')!r} thought exceeds {THOUGHT_MAX_WORDS} words")
+    # The previous-action window the rows were built with; serving reads it back from policy_config.
+    windows = {row.get("history_steps", 0) for row in rows}
+    if len(windows) != 1:
+        raise DatasetValidationError("rows disagree on history_steps")
+    window = history_steps({"history_steps": windows.pop()})
+    if any(len(row.get("history", [])) > window for row in rows):
+        raise DatasetValidationError("a row carries more previous actions than its history_steps")
+    return history_outcomes, window
 
 
 def group_advantages(rows: Iterable[dict[str, Any]]) -> list[float]:
@@ -660,14 +703,21 @@ def _validate_grpo_rows(rows: list[dict[str, Any]], group_size: int, require_old
     group_counts = defaultdict(int)
     for row in rows:
         group_counts[str(row["group_id"])] += 1
-        if "old_logprob" not in row:
-            if not require_old_logprob:
-                continue
-            raise DatasetValidationError("policy rows require old_logprob from rollout collection")
-        try:
-            float(row["old_logprob"])
-        except (TypeError, ValueError) as exc:
-            raise DatasetValidationError("policy old_logprob must be numeric") from exc
+        if "old_logprob" in row:
+            try:
+                float(row["old_logprob"])
+            except (TypeError, ValueError) as exc:
+                raise DatasetValidationError("policy old_logprob must be numeric") from exc
+        if require_old_logprob:
+            values = row.get("old_token_logprobs")
+            if not isinstance(values, (list, tuple)) or not values:
+                raise DatasetValidationError("policy rows require per-token old logprobs")
+            try:
+                finite = all(math.isfinite(float(value)) for value in values)
+            except (TypeError, ValueError) as exc:
+                raise DatasetValidationError("policy old_token_logprobs must be numeric") from exc
+            if not finite:
+                raise DatasetValidationError("policy old_token_logprobs must be finite")
     # Precomputed episode-level advantages already encode the group baseline.
     if not all("advantage" in row for row in rows) and any(count < group_size for count in group_counts.values()):
         raise DatasetValidationError("each policy group must contain group_size rollouts")
@@ -1016,8 +1066,9 @@ def train(
     ``shuffle`` reorders SFT rows every epoch with a permutation seeded by ``seed`` and
     the epoch number, so a resumed run replays the same order.
 
-    ``compute_old_logprob`` fills missing policy ``old_logprob`` values with the loaded base policy
-    before any update, which matches on-policy rollouts sampled from that same checkpoint.
+    ``compute_old_logprob`` fills missing per-token old logprobs (and their ``old_logprob`` sum) with the
+    loaded base policy before any update, which matches on-policy rollouts sampled from that same checkpoint.
+    PPO clipping is per completion token, as in GRPO; a sequence-level exp(sum(log-ratio)) is not equivalent.
     Policy rows may carry ``loss_weight`` (set by ``training_agent.step_advantages``): the algorithm's
     per-step normalization (GRPO 1/|o_i|, DAPO and GiGPO 1/sum|o_i|, Dr. GRPO 1/max_steps). Weights are
     rescaled to mean 1 over the rows, so relative weighting is exact while the update size per optimizer
@@ -1078,39 +1129,12 @@ def train(
                                              or not math.isfinite(sampling_temperature) or sampling_temperature < 0):
         raise ValueError("sampling_temperature must be finite and non-negative")
     logit_scale = float(sampling_temperature) if sampling_temperature else 1.0
+    # PPO ratios use the model's continuous distribution. top-k/top-p are rollout exploration knobs, not a
+    # differentiable policy: their hard masks put sampled tokens at a -103 logprob floor after tiny updates,
+    # overflowing exp(current-old) (diagnostic row 37). Old and current both use raw log-softmax, so ratio=1
+    # for an unchanged policy even when rollouts truncate sampling.
     # Whether history lines carry "-> app". Serving renders the same lines the checkpoint trained on.
-    declared = {bool(row.get("history_outcomes", False)) for row in rows}
-    if len(declared) > 1:
-        raise DatasetValidationError("rows disagree on history outcomes")
-    history_outcomes = declared.pop() if declared else False
-    for row in rows:
-        for action in row.get("history") or []:
-            if isinstance(action, dict) and "foreground" in action and not history_outcomes:
-                raise DatasetValidationError(f"row {row.get('id')!r} history carries foreground but "
-                                             "the dataset does not declare history_outcomes")
-    for row in rows:
-        _validate_protocol(row, output_format, history_outcomes)
-        if row.get("invalid_output") is True and algorithm not in POLICY_ALGORITHMS:
-            raise DatasetValidationError("invalid_output rows are only trainable by policy algorithms")
-        # A step the teacher marked wrong is kept in a trajectory so the NEXT row can show the recovery;
-        # imitating the mistake itself would teach exactly the behaviour it is there to fix.
-        if row.get("mistake") is True:
-            raise DatasetValidationError("mistake rows must not be training targets; drop them when building")
-        # Evaluation parameters are reserved: a row from an eval seed makes every later eval score meaningless.
-        parsed = parse_app_image(str(row.get("app_image", "")))
-        if parsed is not None and parsed[1] in EVAL_SEEDS:
-            raise DatasetValidationError(f"row {row.get('id')!r} uses evaluation seed {parsed[1]}; train on TRAIN_SEEDS")
-        if output_format == "thought-action-v1":
-            thought = str(json.loads(row["conversations"][-1]["content"]).get("thought", ""))
-            if len(thought.split()) > THOUGHT_MAX_WORDS:
-                raise DatasetValidationError(f"row {row.get('id')!r} thought exceeds {THOUGHT_MAX_WORDS} words")
-    # The previous-action window the rows were built with; serving reads it back from policy_config.
-    windows = {row.get("history_steps", 0) for row in rows}
-    if len(windows) != 1:
-        raise DatasetValidationError("rows disagree on history_steps")
-    window = history_steps({"history_steps": windows.pop()})
-    if any(len(row.get("history", [])) > window for row in rows):
-        raise DatasetValidationError("a row carries more previous actions than its history_steps")
+    history_outcomes, window = validate_rows(rows, output_format, algorithm)
     if algorithm in POLICY_ALGORITHMS:
         if group_size < 2:
             raise ValueError(f"{algorithm.upper()} requires group_size >= 2")
@@ -1259,13 +1283,18 @@ def train(
         with torch.no_grad():
             # Row by row on purpose: batched rows changed old_logprob by up to 0.16 nats (WORKLOG 11-25).
             for index, row in enumerate(rows):
-                if "old_logprob" in row:
+                if "old_token_logprobs" in row:
                     continue
                 batch, labels = sample_batch(index)
                 batch = _move(batch, accelerator.device)
                 with accelerator.autocast():
                     logits = model(**batch, use_cache=False).logits
-                row["old_logprob"] = float(_sample_logprobs(torch, logits / logit_scale, labels.to(logits.device))[0])
+                old_tokens = _sample_token_logprobs(torch, logits, labels.to(logits.device), logit_scale)
+                row["old_token_logprobs"] = old_tokens.detach().cpu().tolist()
+                row["old_logprob"] = float(old_tokens.sum())
+                # Freed now, not when the next row's forward rebinds it: two ~3 GB full-sequence logits at once
+                # OOM'd card 0 of a 2-card 35B split (run_dr_grpo_…-143311).
+                del logits
         model.train()
         old_logprob_seconds = time.monotonic() - before_old_logprob
     remainder = len(dataloader) % gradient_accumulation
@@ -1298,18 +1327,36 @@ def train(
                             sample_losses = _sft_sample_losses(torch, outputs.logits, labels)
                             loss = sample_losses.mean()
                     else:
-                        current_logprob = _sample_logprobs(torch, outputs.logits / logit_scale, labels)
+                        completion = labels[..., 1:] != -100
+                        token_rows = completion.nonzero()[:, 0]
+                        token_counts = completion.sum(dim=1)
+                        if (token_counts == 0).any():
+                            raise DatasetValidationError("each policy sample must contain an assistant token")
+                        current_tokens = _sample_token_logprobs(torch, outputs.logits, labels, logit_scale)
+                        old_tokens = torch.cat([torch.as_tensor(rows[i]["old_token_logprobs"], dtype=torch.float32,
+                                                                device=current_tokens.device) for i in indices])
+                        if old_tokens.shape != current_tokens.shape:
+                            raise DatasetValidationError("old_token_logprobs do not match the completion token count")
+                        token_ratio = torch.exp(current_tokens - old_tokens)
+                        per_sample = lambda values: torch.tensor(values, device=current_tokens.device, dtype=torch.float32)
+                        advantage = per_sample([advantages[i] for i in indices])
+                        token_advantage = advantage[token_rows]
+                        token_losses = -per_sample([loss_weights[i] for i in indices])[token_rows] * torch.minimum(
+                            token_ratio * token_advantage,
+                            token_ratio.clamp(1 - clip_epsilon, upper_clip) * token_advantage)
+                        sample_losses = torch.zeros(len(indices), device=current_tokens.device,
+                                                    dtype=token_losses.dtype).index_add(0, token_rows, token_losses) / token_counts
+                        # Metrics are means over each response's tokens, not exp(sum(log-ratio)): the latter made
+                        # a tiny parameter update explode into NaN after two updates (run_grpo_…-205033).
+                        ratio = torch.zeros(len(indices), device=current_tokens.device,
+                                            dtype=token_ratio.dtype).index_add(0, token_rows, token_ratio) / token_counts
+                        token_clipped = ((token_ratio < 1 - clip_epsilon) | (token_ratio > upper_clip)).to(token_ratio.dtype)
+                        clipped = torch.zeros(len(indices), device=current_tokens.device,
+                                              dtype=token_ratio.dtype).index_add(0, token_rows, token_clipped) / token_counts
                         with torch.no_grad():  # Monitoring only; the objective has no entropy term.
-                            completion = labels[..., 1:] != -100
                             sample_entropies = [
                                 float(token_entropies(torch, outputs.logits[sample, :-1, :][completion[sample]]).mean())
                                 for sample in range(len(indices))]
-                        per_sample = lambda values: torch.tensor(values, device=current_logprob.device, dtype=torch.float32)
-                        old_logprob = per_sample([float(rows[i]["old_logprob"]) for i in indices])
-                        ratio = torch.exp(current_logprob - old_logprob)
-                        advantage = per_sample([advantages[i] for i in indices])
-                        sample_losses = -per_sample([loss_weights[i] for i in indices]) * torch.minimum(
-                            ratio * advantage, ratio.clamp(1 - clip_epsilon, upper_clip) * advantage)
                         loss = sample_losses.mean()
                 # Accelerate divides by the configured microbatch count. Weight by actual
                 # samples in this window, including a short microbatch and/or final window.
@@ -1325,6 +1372,16 @@ def train(
                     if accelerator.sync_gradients
                     else None
                 )
+                # Fail fast on divergence instead of training to completion and dying at the merge: a NaN/Inf
+                # loss or grad_norm never recovers, and peft refuses to merge NaN weights at the end anyway
+                # (run_dr_grpo_…-191805 burned ~25 min producing NaN weights it then could not merge).
+                if algorithm in POLICY_ALGORITHMS:
+                    finite_loss = all(math.isfinite(float(v)) for v in sample_losses.detach().cpu())
+                    finite_grad = grad_norm is None or math.isfinite(grad_norm)
+                    if not finite_loss or not finite_grad:
+                        raise FloatingPointError(
+                            f"policy training diverged at sample step {len(losses)} (update {updates}): "
+                            f"loss finite={finite_loss}, grad_norm={grad_norm}; aborting before the merge")
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 if accelerator.sync_gradients and not accelerator.optimizer_step_was_skipped:
@@ -1345,7 +1402,7 @@ def train(
                         entropy = sample_entropies[sample_index]
                         step_metrics["train/ratio"] = ratio_value
                         step_metrics["train/advantage"] = advantages[sample]
-                        step_metrics["train/clipped"] = float(not 1 - clip_epsilon <= ratio_value <= upper_clip)
+                        step_metrics["train/clipped"] = float(clipped[sample_index].detach().cpu())
                         step_metrics["train/loss_weight"] = loss_weights[sample]
                         if math.isfinite(entropy):
                             step_metrics["train/entropy"] = entropy
@@ -1426,17 +1483,18 @@ def _sft_sample_losses(torch: Any, logits: Any, labels: Any) -> Any:
     return token_losses.sum(dim=-1) / counts
 
 
-def _sample_logprobs(torch: Any, logits: Any, labels: Any) -> Any:
-    """Per-sample sum of completion-token log-probabilities, shape (batch,); masked/padded tokens add 0.
+def _sample_token_logprobs(torch: Any, logits: Any, labels: Any, temperature: float = 1.0) -> Any:
 
-    Only completion positions go through the fp32 log_softmax: over the whole ~1300-token prompt that
-    tensor is ~1.3 GB per row (248k vocabulary) and autograd keeps it, which exhausted 80 GB at batch 4.
+    """Completion-token logprobs in row-major order under the model's continuous distribution.
+
+    Only completion positions go through the fp32 log_softmax and the temperature division: over the whole
+    prompt (thousands of screenshot tokens x 248k vocabulary) each such tensor is GBs per row, and autograd
+    keeps it, which exhausted 80 GB at batch 4.
     """
     mask = labels[..., 1:] != -100
-    selected = logits[..., :-1, :][mask].float()
-    token_log_probs = torch.log_softmax(selected, dim=-1).gather(-1, labels[..., 1:][mask].unsqueeze(-1)).squeeze(-1)
-    rows = mask.nonzero()[:, 0]
-    return torch.zeros(mask.shape[0], device=logits.device, dtype=token_log_probs.dtype).index_add(0, rows, token_log_probs)
+    selected = logits[..., :-1, :][mask].float() / temperature
+    return torch.log_softmax(selected, dim=-1).gather(
+        -1, labels[..., 1:][mask].unsqueeze(-1)).squeeze(-1)
 
 
 def main() -> None:

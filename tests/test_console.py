@@ -1,11 +1,13 @@
 import asyncio
 import hashlib
+import io
 import json
 import shutil
 import subprocess
 import tempfile
 import unittest
 import uuid
+import zipfile
 import zlib
 from pathlib import Path
 from typing import Any
@@ -21,12 +23,12 @@ from testdb import test_settings
 from alvarezgui.console_store import ConsoleStore, EvaluationRequest, screenshot_path, trial_outcome
 from alvarezgui.consumer import Consumer
 from alvarezgui.db import connect
-from alvarezgui.minicpm_service import MiniCPMService
+from alvarezgui.model_service import PolicyModelService
 from alvarezgui.model import FakeModelService, InferenceRequest, ModelVersionNotFoundError
 from runtime_stub import StubRuntime
 from alvarezgui.registry import DatasetRequest, ModelVersionRequest, RegistryStore, TrainingConfig, TrainingRunRequest
 from alvarezgui.scheduler import Scheduler
-from alvarezgui.task_store import TaskStore
+from alvarezgui.task_store import TaskCreateRequest, TaskStore
 from alvarezgui.training_agent import (
     TrainingAgent, checkpoint_retained, episode_advantages, round_tasks, rollout_metrics, step_advantages,
     train_options,
@@ -116,6 +118,19 @@ class ConsoleApiTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.redis.delete(self.stream)
 
+    def test_task_creation_shares_model_version_read_lock(self) -> None:
+        request = TaskCreateRequest(task_type="shopping", instruction="i", app_image="android-shop-v1",
+                                    policy_version="base-v1", max_steps=1)
+        with connect(self.settings) as held, connect(self.settings) as contender:
+            held.execute("BEGIN")
+            contender.execute("SET statement_timeout = 1000")
+            contender.execute("BEGIN")
+            TaskStore(held).create_task(request, f"held-{uuid.uuid4()}")
+            # FOR UPDATE deadlocks concurrent eval + rollout creation; FOR SHARE must let both proceed.
+            TaskStore(contender).create_task(request, f"contender-{uuid.uuid4()}")
+            held.rollback()
+            contender.rollback()
+
     def drain(self) -> None:
         """Run scheduler + consumer until no task is left queued (fake runtime terminates immediately).
 
@@ -197,7 +212,7 @@ class ConsoleApiTest(unittest.TestCase):
         self.assertEqual(call(self.app, "GET", "/console/readme")[0], 303)
         status, _, readme = call(self.app, "GET", "/console/readme", headers={"Cookie": session})
         self.assertEqual((status, readme.startswith("# AlvarezGUI".encode())), (200, True))
-        self.assertEqual(call(self.app, "GET", "/console/docs/images/aw-delete-event-step0.png", headers={"Cookie": session})[0], 200)
+        self.assertEqual(call(self.app, "GET", "/console/docs/images/aw-v8-delete-events-step00.png", headers={"Cookie": session})[0], 200)
         self.assertEqual(call(self.app, "GET", "/console/docs/images/..%2F..%2FREADME.md", headers={"Cookie": session})[0], 404)
         self.assertEqual(call(self.app, "GET", "/api/v1/overview", headers={"Cookie": session})[0], 200)
         self.assertEqual(call(self.app, "GET", "/api/v1/overview", headers=bearer())[0], 200)
@@ -302,7 +317,7 @@ class ConsoleApiTest(unittest.TestCase):
     def test_h800_runs_run_concurrently(self) -> None:
         with connect(self.settings) as connection:
             RegistryStore(connection).register_dataset(DatasetRequest(
-                dataset_version="data-v1", source="file:///data.jsonl", schema_version="minicpm-sft-v1", sample_count=1))
+                dataset_version="data-v1", source="file:///data.jsonl", schema_version="android-sft-v1", sample_count=1))
         body = {"algorithm": "sft", "base_model": "base-v1", "dataset_version": "data-v1",
                 "environment_version": "env", "reward_version": "reward", "config": {"accelerator": "h800"}}
         ids = []
@@ -336,7 +351,7 @@ class ConsoleApiTest(unittest.TestCase):
             with connect(self.settings) as connection:
                 RegistryStore(connection).register_dataset(DatasetRequest(
                     dataset_version="view-v1", source=Path(tmp, "train.jsonl").as_uri(),
-                    schema_version="minicpm-sft-v1", sample_count=3))
+                    schema_version="android-sft-v1", sample_count=3))
             page = json.loads(call(self.app, "GET", "/api/v1/datasets/view-v1/rows?offset=1&limit=5", headers=bearer())[2])
             self.assertEqual((page["total"], [r["id"] for r in page["rows"]], page["rows"][0]["index"]), (3, ["r1", "r2"], 1))
             status, _, payload = call(self.app, "GET", "/api/v1/datasets/view-v1/rows/2/image", headers=bearer())
@@ -347,11 +362,89 @@ class ConsoleApiTest(unittest.TestCase):
         self.assertEqual(len(task_set["tasks"]), 16)  # validation + test levels
         self.assertEqual(len(task_set["tasks"][0]["board"]), 6)
 
+    def test_dataset_and_task_set_download_upload_delete_round_trip(self) -> None:
+        def multipart(fields: dict[str, str], filename: str, payload: bytes):
+            boundary = uuid.uuid4().hex
+            parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                     for k, v in fields.items()]
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+                         f"Content-Type: application/octet-stream\r\n\r\n".encode() + payload + b"\r\n")
+            return b"".join(parts) + f"--{boundary}--\r\n".encode(), bearer(**{
+                "Content-Type": f"multipart/form-data; boundary={boundary}"})
+
+        with tempfile.TemporaryDirectory() as tmp, patch("alvarezgui.app.DATASET_ROOT", Path(tmp, "datasets")):
+            app = create_app(self.settings.model_copy(update={"data_dir": Path(tmp)}))
+            png = b"\x89PNG\r\n\x1a\n" + b"".join(
+                len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
+                for kind, data in ((b"IHDR", b"\x00\x00\x00\x01\x00\x00\x00\x01\x08\x00\x00\x00\x00"),
+                                   (b"IDAT", b"x"), (b"IEND", b"")))
+            (Path(tmp) / "a.png").write_bytes(png)
+            rows = [{"id": f"r{i}", "episode_id": "e", "group_id": "g", "step_id": i, "image": f"{tmp}/a.png",
+                     "conversations": [{"role": "user", "content": "<image>\nDo the next action."},
+                                       {"role": "assistant", "content": '{"type":"back"}'}],
+                     "reward": {"total": 1.0}, "done": i == 1} for i in range(2)]
+            (Path(tmp) / "src.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+            with connect(self.settings) as connection:
+                RegistryStore(connection).register_dataset(DatasetRequest(
+                    dataset_version="src-v1", source=Path(tmp, "src.jsonl").as_uri(), schema_version="s", sample_count=2))
+            status, _, archive = call(app, "GET", "/api/v1/datasets/src-v1/download", headers=bearer())
+            with zipfile.ZipFile(io.BytesIO(archive)) as zipped:  # The shared image is stored once.
+                self.assertEqual((status, sorted(zipped.namelist()), zipped.read("images/0.png")),
+                                 (200, ["images/0.png", "rows.jsonl"], png))
+            status, _, _ = call(app, "POST", "/api/v1/datasets/upload",
+                                *multipart({"dataset_version": "../escape"}, "d.zip", archive))
+            self.assertEqual(status, 422)
+            body, headers = multipart({"dataset_version": "copy-v1", "schema_version": "s"}, "d.zip", archive)
+            self.assertEqual(call(app, "POST", "/api/v1/datasets/upload", body, headers)[0], 200)
+            self.assertEqual(call(app, "POST", "/api/v1/datasets/upload", body, headers)[0], 409)
+            page = json.loads(call(app, "GET", "/api/v1/datasets/copy-v1/rows", headers=bearer())[2])
+            image = Path(tmp, "datasets/copy-v1/images/0.png")
+            self.assertEqual(([r["image"] for r in page["rows"]], image.read_bytes()), ([str(image)] * 2, png))
+            # Rows are checked with the trainer's rules before anything is registered.
+            broken = [{**rows[0], "conversations": []}, {k: v for k, v in rows[1].items() if k != "reward"}]
+            body, headers = multipart({"dataset_version": "broken-v1"}, "d.jsonl",
+                                      "".join(json.dumps(r) + "\n" for r in broken).encode())
+            status, _, payload = call(app, "POST", "/api/v1/datasets/upload", body, headers)
+            detail = json.loads(payload)["detail"]
+            self.assertEqual((status, "line 1: final turns" in detail, "line 2: missing reward" in detail), (422, True, True))
+            self.assertFalse(Path(tmp, "datasets/broken-v1").exists())
+            leak = [{**rows[0], "app_image": "android_world:MarkorCreateFolder:1000000"}]
+            body, headers = multipart({"dataset_version": "leak-v1"}, "d.jsonl", (json.dumps(leak[0]) + "\n").encode())
+            self.assertIn("evaluation seed", json.loads(call(app, "POST", "/api/v1/datasets/upload", body, headers)[2])["detail"])
+            self.assertEqual(call(app, "DELETE", "/api/v1/datasets/copy-v1", headers=bearer())[0], 200)
+            self.assertFalse(Path(tmp, "datasets/copy-v1").exists())
+            self.assertEqual(call(app, "DELETE", "/api/v1/datasets/src-v1", headers=bearer())[0], 200)
+            self.assertTrue(Path(tmp, "src.jsonl").exists())  # Not an upload: its files stay.
+
+            status, _, exported = call(app, "GET", "/api/v1/task-sets/sokoban-eval/download", headers=bearer())
+            self.assertEqual((status, len(json.loads(exported)["tasks"])), (200, 16))
+            body, headers = multipart({"name": "mine", "label": "my set", "purpose": "eval"}, "t.json", exported)
+            self.assertEqual(call(app, "POST", "/api/v1/task-sets/upload", body, headers)[0], 200)
+            sets = {s["name"]: s for s in json.loads(call(app, "GET", "/api/v1/catalog", headers=bearer())[2])["task_sets"]}
+            self.assertEqual((len(sets["mine"]["tasks"]), sets["mine"]["custom"]), (16, True))
+            self.assertTrue(Path(tmp, "task-sets/mine.json").is_file())  # Reloaded by create_app after a restart.
+            bad, headers = multipart({"name": "bad", "label": "x", "purpose": "eval"}, "t.json",
+                                     b'[{"task_type": "nope", "app_image": "nope"}]')
+            self.assertEqual(call(app, "POST", "/api/v1/task-sets/upload", bad, headers)[0], 422)
+            # A new seed is a new task of the same kind; seeds must match the purpose's range.
+            leak, headers = multipart({"name": "leak", "label": "x", "purpose": "train"}, "t.json",
+                                      b'[{"task_type": "android_world", "app_image": "android_world:MarkorCreateFolder:1000000"}]')
+            self.assertEqual(call(app, "POST", "/api/v1/task-sets/upload", leak, headers)[0], 422)
+            fresh, headers = multipart({"name": "fresh", "label": "x", "purpose": "train"}, "t.json",
+                                       b'[{"task_type": "android_world", "app_image": "android_world:MarkorCreateFolder:7"}]')
+            self.assertEqual(call(app, "POST", "/api/v1/task-sets/upload", fresh, headers)[0], 200)
+            detail = json.loads(call(app, "GET", "/api/v1/task-sets/fresh", headers=bearer())[2])
+            self.assertIn("folder_7", detail["tasks"][0]["instruction"])
+            self.assertEqual(call(app, "DELETE", "/api/v1/task-sets/fresh", headers=bearer())[0], 200)
+            self.assertEqual(call(app, "DELETE", "/api/v1/task-sets/sokoban-eval", headers=bearer())[0], 409)
+            self.assertEqual(call(app, "DELETE", "/api/v1/task-sets/mine", headers=bearer())[0], 200)
+            self.assertFalse(Path(tmp, "task-sets/mine.json").exists())
+
     def test_adapter_base_is_flagged_and_rejected_at_creation_unless_lora_sft(self) -> None:
         with connect(self.settings) as connection:
             store = RegistryStore(connection)
             store.register_dataset(DatasetRequest(
-                dataset_version="data-v1", source="file:///data.jsonl", schema_version="minicpm-sft-v1", sample_count=1))
+                dataset_version="data-v1", source="file:///data.jsonl", schema_version="android-sft-v1", sample_count=1))
             store.register_model(ModelVersionRequest(version="lora-v1", base_model="base-v1",
                                                      metrics={"finetuning_method": "lora"}))
         catalog = json.loads(call(self.app, "GET", "/api/v1/catalog", headers=bearer())[2])
@@ -1251,6 +1344,9 @@ class ConsoleApiTest(unittest.TestCase):
         self.assertEqual(call(self.app, "POST", "/internal/v1/nodes/gpu-1/heartbeat", beat, bearer())[0], 200)
         overview = json.loads(call(self.app, "GET", "/api/v1/overview", headers=bearer())[2])
         self.assertEqual([(n["node_id"], n["status"]) for n in overview["nodes"]], [("gpu-1", "READY")])
+        self.assertNotIn("sandboxes", overview)  # Fetched per node, only when expanded.
+        status, _, payload = call(self.app, "GET", "/api/v1/sandboxes?node_id=gpu-1", headers=bearer())
+        self.assertEqual((status, json.loads(payload)), (200, []))
         with connect(self.settings) as connection:
             connection.execute("UPDATE nodes SET last_heartbeat_at = CURRENT_TIMESTAMP - INTERVAL '1 minute'")
         overview = json.loads(call(self.app, "GET", "/api/v1/overview", headers=bearer())[2])
@@ -1510,7 +1606,7 @@ class ConsolePureTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             agent = TrainingAgent(MagicMock(), work_root=root)
-            options = train_options(config.model_dump(), "sft")  # What run_pod hands minicpm_training.train.
+            options = train_options(config.model_dump(), "sft")  # What run_pod hands policy_training.train.
             self.assertEqual(options["finetuning_method"], "lora")
             self.assertEqual(options["output_format"], "action-v1")
             self.assertEqual(options["seed"], 42)
@@ -1522,6 +1618,24 @@ class ConsolePureTest(unittest.TestCase):
             self.assertTrue(options["shuffle"])
             (root / "adapter_config.json").write_text("{}")
             self.assertEqual(agent.register({"run_id": "r", "base_model": "base"}, root, {}, "final"), "r-final")
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required to check console gestures")
+    def test_device_screen_gestures_match_model_actions(self) -> None:
+        source = Path(__file__, "../../src/alvarezgui/console/app.js").resolve().read_text()
+        start = source.index("function screenToAction")
+        end = source.index("async function deviceDetailPage", start)
+        javascript = source[start:end] + """
+const assert = require('node:assert/strict');
+const img = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 200 }) };
+assert.deepEqual(screenToAction(img, 10, 20, 10, 20, 499), { type: 'tap', x: 100, y: 100 });
+assert.deepEqual(screenToAction(img, 10, 20, 10, 20, 500),
+                 { type: 'long_press', x: 100, y: 100, duration_ms: 500 });
+assert.deepEqual(screenToAction(img, 10, 20, 10, 20, 20000),
+                 { type: 'long_press', x: 100, y: 100, duration_ms: 10000 });
+assert.deepEqual(screenToAction(img, 10, 20, 80, 180, 1000),
+                 { type: 'swipe', x1: 100, y1: 100, x2: 800, y2: 900, duration_ms: 300 });
+"""
+        subprocess.run([shutil.which("node"), "-e", javascript], check=True, capture_output=True, text=True)
 
     @unittest.skipUnless(shutil.which("node"), "Node is required to check the console form wiring")
     def test_training_form_optimizer_and_protocol_knob_wiring(self) -> None:
@@ -1675,7 +1789,7 @@ for (const algorithm of ['grpo', 'dapo', 'dr_grpo', 'gigpo']) {
         self.assertEqual(train_options({**config, "clip_epsilon_high": 0.4}, "grpo")["clip_epsilon_high"], 0.4)
         self.assertEqual(train_options({**config, "clip_epsilon_high": 0.4}, "dapo")["clip_epsilon_high"], 0.4)
 
-    def test_minicpm_service_loads_on_demand_and_evicts_lru(self) -> None:
+    def test_model_service_loads_on_demand_and_evicts_lru(self) -> None:
         loads: list[str] = []
 
         class Torch:
@@ -1693,11 +1807,11 @@ for (const algorithm of ['grpo', 'dapo', 'dr_grpo', 'gigpo']) {
                 raise ModelVersionNotFoundError(version)
             return f"/ckpt/{version}"
 
-        service = MiniCPMService(resolver, max_loaded=2, loader=loader)
+        service = PolicyModelService(resolver, max_loaded=2, loader=loader)
         service._generate = lambda model, processor, messages, request: ('{"type":"back"}', None)
 
         def infer(version: str) -> None:
-            with patch("alvarezgui.minicpm_service._read_image", return_value=object()):
+            with patch("alvarezgui.model_service._read_image", return_value=object()):
                 service.infer(InferenceRequest(request_id="r", model_version=version, instruction="go", image_uri="data:,"))
 
         for version in ("a", "b", "a", "c", "b"):
@@ -1723,7 +1837,7 @@ for (const algorithm of ['grpo', 'dapo', 'dr_grpo', 'gigpo']) {
                 "outcome": outcome, "step_records": records}
 
     def test_rollout_rows_reproduce_history_prompt_for_history_checkpoints(self) -> None:
-        from alvarezgui.minicpm_training import _validate_protocol
+        from alvarezgui.policy_training import _validate_protocol
         from alvarezgui.policy_output import policy_instruction
 
         for outcomes in (False, True):

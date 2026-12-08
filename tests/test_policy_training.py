@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from alvarezgui.model_families import MINICPM_V_4_7, QWEN3_VL
-from alvarezgui.minicpm_training import (
+from alvarezgui.policy_training import (
     DatasetValidationError, _adapter_base_model, _collate_sft, _direction_head, _direction_targets,
     _language_attention_targets, _lora_model, _masked_batch, _messages, _perception_features,
     _perception_head_features, _pool_spatial, _save_sft_epoch, _sft_checkpoints,
@@ -86,12 +86,12 @@ class MiniCPMTrainingTest(unittest.TestCase):
             row["conversations"][-1]["content"] = '{"type":"tap","x":544,980}'
             row["invalid_output"] = True
             self.assertEqual(len(load_dataset(self._dataset(directory, [row]))), 1)
-            with patch("alvarezgui.minicpm_training._imports"), \
+            with patch("alvarezgui.policy_training._imports"), \
                     self.assertRaisesRegex(DatasetValidationError, "only trainable by policy"):
                 train("sft", directory, [row], Path(directory, "out"))
 
     def test_unsupported_training_and_protocol_mismatch_fail_before_imports(self) -> None:
-        with tempfile.TemporaryDirectory() as directory, patch("alvarezgui.minicpm_training._imports") as imports:
+        with tempfile.TemporaryDirectory() as directory, patch("alvarezgui.policy_training._imports") as imports:
             cases = [
                 ("sft", {"finetuning_method": "other"}),
                 ("sft", {"output_format": "other"}),
@@ -140,7 +140,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
             batch = Batch(input_ids=torch.tensor([[1, 2, 3, 4, 5, 0]]), tgt_sizes=torch.tensor([1]))
             prompt = Batch(input_ids=torch.tensor([[1, 2, 3]]))
             with self.subTest(output_format=output_format), patch(
-                "alvarezgui.minicpm_training._prepare", side_effect=[(batch, 6), (prompt, 3)]
+                "alvarezgui.policy_training._prepare", side_effect=[(batch, 6), (prompt, 3)]
             ):
                 result, labels = _masked_batch(processor, {"output_format": output_format}, torch, family=MINICPM_V_4_7)
             self.assertEqual(labels.tolist(), [[-100, -100, -100, 4, 5, -100]])
@@ -148,7 +148,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
             self.assertIn("target_sizes", result)
             self.assertNotIn("tgt_sizes", result)
         batch = Batch(input_ids=torch.tensor([[1, 2, 3, 4]]))
-        with patch("alvarezgui.minicpm_training._prepare",
+        with patch("alvarezgui.policy_training._prepare",
                    side_effect=[(batch, 4), (Batch(input_ids=torch.tensor([[1, 9]])), 2)]), \
                 self.assertRaisesRegex(ValueError, "not a prefix"):
             _masked_batch(processor, {}, torch, family=QWEN3_VL)
@@ -170,7 +170,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 "tgt_sizes": torch.full((slices, 2), index + 1, dtype=torch.int32),
             })
             prompt = BatchFeature({"input_ids": ids[:, :prompt_length]})
-            with patch("alvarezgui.minicpm_training._prepare", side_effect=[(batch, length), (prompt, prompt_length)]):
+            with patch("alvarezgui.policy_training._prepare", side_effect=[(batch, length), (prompt, prompt_length)]):
                 samples.append(_masked_batch(processor, {}, torch, family=MINICPM_V_4_7))
         batch, labels = _collate_sft(samples, processor, torch, family=MINICPM_V_4_7)
         self.assertEqual(batch["input_ids"].tolist(), [list(range(7)), [0, 1, 2, 3, 4, 99, 99]])
@@ -260,9 +260,9 @@ class MiniCPMTrainingTest(unittest.TestCase):
             images.append(image)
             return {"input_ids": torch.zeros((1, 1), dtype=torch.long)}, 1
 
-        with patch("alvarezgui.minicpm_training._read_image", return_value=Image.new("RGB", (720, 1280))), \
-                patch("alvarezgui.minicpm_training._prepare", side_effect=prepare), \
-                patch("alvarezgui.minicpm_training._visual_features", side_effect=(
+        with patch("alvarezgui.policy_training._read_image", return_value=Image.new("RGB", (720, 1280))), \
+                patch("alvarezgui.policy_training._prepare", side_effect=prepare), \
+                patch("alvarezgui.policy_training._visual_features", side_effect=(
                     torch.ones((1, 4)), torch.ones((1, 4)) * 2
                 )):
             features = _perception_features(Mock(), Mock(), row, torch, torch.device("cpu"), multiview=True)
@@ -272,9 +272,9 @@ class MiniCPMTrainingTest(unittest.TestCase):
         torch.testing.assert_close(features, torch.tensor([[1., 1., 1., 1., 2., 2., 2., 2.]]))
 
         images.clear()
-        with patch("alvarezgui.minicpm_training._read_image", return_value=Image.new("RGB", (720, 1280))), \
-                patch("alvarezgui.minicpm_training._prepare", side_effect=prepare), \
-                patch("alvarezgui.minicpm_training._visual_features", return_value=torch.ones((1, 4)) * 2) as encode:
+        with patch("alvarezgui.policy_training._read_image", return_value=Image.new("RGB", (720, 1280))), \
+                patch("alvarezgui.policy_training._prepare", side_effect=prepare), \
+                patch("alvarezgui.policy_training._visual_features", return_value=torch.ones((1, 4)) * 2) as encode:
             routed = _perception_head_features(
                 Mock(), Mock(), row, torch, torch.device("cpu"), iter(("direction",)), task_views=True,
             )
@@ -291,7 +291,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
         full = torch.ones((1, 2))
         crop = torch.ones((1, 3))
         with patch(
-            "alvarezgui.minicpm_training._perception_feature_views",
+            "alvarezgui.policy_training._perception_feature_views",
             return_value={"full": full, "board-crop": crop},
         ):
             features = _perception_head_features(
@@ -400,8 +400,8 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 SimpleNamespace(from_pretrained=Mock(return_value=processor)),
             )
             output = Path(directory, "perception")
-            with patch("alvarezgui.minicpm_training._imports", return_value=imports), patch(
-                "alvarezgui.minicpm_training._prepare", side_effect=prepared
+            with patch("alvarezgui.policy_training._imports", return_value=imports), patch(
+                "alvarezgui.policy_training._prepare", side_effect=prepared
             ):
                 metrics = train_perception(
                     "unused-model", [row], output, epochs=1, direction=True, structured_state=True
@@ -436,6 +436,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
             for algorithm in ("grpo", "gigpo"):
                 row = self._row(image)
                 row["old_logprob"] = -1.0
+                row["old_token_logprobs"] = [-1.0]
                 with self.assertRaises(DatasetValidationError):
                     train(algorithm, "missing-model", [row], Path(directory) / algorithm)
 
@@ -546,9 +547,9 @@ class MiniCPMTrainingTest(unittest.TestCase):
                     (base_path, Path(directory, "no-checkpointing"), False))
             for source, output, checkpointing in runs:
                 rows = [self._row(Path("unused")) for _ in range(3)]
-                with patch("alvarezgui.minicpm_training._imports", return_value=imports), patch(
-                    "alvarezgui.minicpm_training._masked_batch", return_value=({"features": features}, labels)
-                ), patch("alvarezgui.minicpm_training._lora_model", side_effect=lora_model):
+                with patch("alvarezgui.policy_training._imports", return_value=imports), patch(
+                    "alvarezgui.policy_training._masked_batch", return_value=({"features": features}, labels)
+                ), patch("alvarezgui.policy_training._lora_model", side_effect=lora_model):
                     metrics = train("sft", source, rows, output, learning_rate=.01, gradient_accumulation=2,
                                     finetuning_method="lora", output_format="action-v1",
                                     gradient_checkpointing=checkpointing)
@@ -573,8 +574,9 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 self.assertEqual(_adapter_base_model(output), base_path)
                 processor.save_pretrained.assert_called_with(output)
                 self.assertEqual(json.loads(Path(output, "policy_config.json").read_text()), {
-                    "output_format": "action-v1", "max_tokens": 128,
+                    "output_format": "action-v1", "max_tokens": 128, "coordinate_space": "normalized-1000",
                     "finetuning_method": "lora", "train_merger_mlp": False, "visual_views": "full", "seed": 20261117,
+                    "history_outcomes": False,
                 })
                 restored = real_lora_model(copy.deepcopy(pristine), torch, str(output))
                 with torch.no_grad():
@@ -596,9 +598,9 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 output = Path(directory, f"grpo-round-{round_number}")
                 rows = [{"id": index, "group_id": "g", "reward": {"total": float(index)}, "advantage": index - .5,
                          "conversations": self._row(Path("unused"))["conversations"]} for index in range(2)]
-                with patch("alvarezgui.minicpm_training._imports", return_value=imports), patch(
-                    "alvarezgui.minicpm_training._masked_batch", return_value=({"features": features}, labels)
-                ), patch("alvarezgui.minicpm_training._lora_model", side_effect=lora_model):
+                with patch("alvarezgui.policy_training._imports", return_value=imports), patch(
+                    "alvarezgui.policy_training._masked_batch", return_value=({"features": features}, labels)
+                ), patch("alvarezgui.policy_training._lora_model", side_effect=lora_model):
                     metrics = train("grpo", source, rows, output, learning_rate=.01, finetuning_method="lora",
                                     compute_old_logprob=True)
                 model = saved_models[-1]
@@ -632,7 +634,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
         ])
         self.assertEqual(_top_layer_modules(None, 0), [])
         model_class, processor_class = Mock(), Mock()
-        with patch("alvarezgui.minicpm_training._imports", return_value=(
+        with patch("alvarezgui.policy_training._imports", return_value=(
             Mock(), Mock(return_value=Mock()), model_class, processor_class,
         )), patch.dict("sys.modules", {
             "accelerate.utils": SimpleNamespace(set_seed=Mock()),
@@ -646,11 +648,11 @@ class MiniCPMTrainingTest(unittest.TestCase):
         processor_class.from_pretrained.assert_not_called()
 
     def test_top_layer_cli_options_and_restrictions(self) -> None:
-        arguments = ["minicpm_training", "--algorithm", "sft", "--base-model", "base",
+        arguments = ["policy_training", "--algorithm", "sft", "--base-model", "base",
                      "--dataset", "data.jsonl", "--output-dir", "output", "--finetuning-method", "lora",
                      "--train-top-layers", "2", "--top-layer-learning-rate", "0.000002"]
-        with patch("sys.argv", arguments), patch("alvarezgui.minicpm_training.load_dataset", return_value=[]) as load, patch(
-            "alvarezgui.minicpm_training.train", return_value={}
+        with patch("sys.argv", arguments), patch("alvarezgui.policy_training.load_dataset", return_value=[]) as load, patch(
+            "alvarezgui.policy_training.train", return_value={}
         ) as trainer, patch("builtins.print"):
             main()
             self.assertEqual(trainer.call_args.kwargs["train_top_layers"], 2)
@@ -744,10 +746,10 @@ class MiniCPMTrainingTest(unittest.TestCase):
 
                     def run(name, epochs, checkpoints=None):
                         output = Path(directory, f"{name}-{merger}")
-                        with patch("alvarezgui.minicpm_training._imports", return_value=imports), patch(
+                        with patch("alvarezgui.policy_training._imports", return_value=imports), patch(
                             "transformers.AutoConfig.from_pretrained", return_value=pristine.config
-                        ), patch("alvarezgui.minicpm_training._masked_batch", return_value=({"features": features}, labels)), patch(
-                            "alvarezgui.minicpm_training._lora_model", side_effect=lora_model
+                        ), patch("alvarezgui.policy_training._masked_batch", return_value=({"features": features}, labels)), patch(
+                            "alvarezgui.policy_training._lora_model", side_effect=lora_model
                         ), patch.object(torch.optim, "AdamW", side_effect=adamw), patch("builtins.print"):
                             metrics = train("sft", base_path, rows, output, epochs=epochs, gradient_accumulation=2,
                                             finetuning_method="lora", train_top_layers=2, train_merger_mlp=merger,
@@ -817,10 +819,10 @@ class MiniCPMTrainingTest(unittest.TestCase):
                     self.assertEqual(saved_recipe["top_layer_learning_rate"], 1e-6)
 
     def test_sft_acceleration_cli_defaults_options_and_restrictions(self) -> None:
-        arguments = ["minicpm_training", "--algorithm", "sft", "--base-model", "base",
+        arguments = ["policy_training", "--algorithm", "sft", "--base-model", "base",
                      "--dataset", "data.jsonl", "--output-dir", "output"]
-        with patch("alvarezgui.minicpm_training.load_dataset", return_value=[]), patch(
-            "alvarezgui.minicpm_training.train", return_value={}
+        with patch("alvarezgui.policy_training.load_dataset", return_value=[]), patch(
+            "alvarezgui.policy_training.train", return_value={}
         ) as trainer, patch("builtins.print"):
             for options, expected in (([], (1, False, True, False)),
                                       (["--batch-size", "4", "--cache-preprocessed", "--no-gradient-checkpointing",
@@ -846,10 +848,10 @@ class MiniCPMTrainingTest(unittest.TestCase):
             self.assertEqual(trainer.call_count, 3)
 
     def test_cli_passes_checkpoint_dir_and_rejects_non_sft(self) -> None:
-        arguments = ["minicpm_training", "--algorithm", "sft", "--base-model", "base",
+        arguments = ["policy_training", "--algorithm", "sft", "--base-model", "base",
                      "--dataset", "data.jsonl", "--output-dir", "output", "--checkpoint-dir", "states"]
-        with patch("sys.argv", arguments), patch("alvarezgui.minicpm_training.load_dataset", return_value=[]) as load, patch(
-            "alvarezgui.minicpm_training.train", return_value={}
+        with patch("sys.argv", arguments), patch("alvarezgui.policy_training.load_dataset", return_value=[]) as load, patch(
+            "alvarezgui.policy_training.train", return_value={}
         ) as trainer, patch("builtins.print"):
             main()
             self.assertEqual(trainer.call_args.kwargs["checkpoint_dir"], "states")
@@ -919,7 +921,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 {"finetuning_method": "lora"}, {"multiview": True},
                 {"batch_size": 2}, {"cache_preprocessed": True}, {"gradient_checkpointing": False},
             ]
-            with patch("alvarezgui.minicpm_training._imports") as imports:
+            with patch("alvarezgui.policy_training._imports") as imports:
                 for kwargs in cases:
                     with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, "recipe or dataset"):
                         train("sft", "unused-model", rows, directory, epochs=2, checkpoint_dir=root, **kwargs)
@@ -970,7 +972,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 )
                 on_step = Mock()
                 with patch.dict("sys.modules", {"accelerate.utils": SimpleNamespace(set_seed=Mock())}), patch(
-                    "alvarezgui.minicpm_training._checkpoint"
+                    "alvarezgui.policy_training._checkpoint"
                 ) as export, patch("builtins.print") as progress:
                     metrics = train("sft", "unused-model", rows, directory, epochs=2,
                                     checkpoint_dir=root, on_step=on_step)
@@ -1031,13 +1033,13 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 model = TinyModel()
                 output = Path(directory, name)
                 output.mkdir(exist_ok=True)
-                with patch("alvarezgui.minicpm_training._imports", return_value=(
+                with patch("alvarezgui.policy_training._imports", return_value=(
                     torch, lambda **kwargs: Accelerator(cpu=True, **kwargs),
                     SimpleNamespace(from_pretrained=Mock(return_value=model)),
                     SimpleNamespace(from_pretrained=Mock(return_value=Mock())),
-                )), patch("alvarezgui.minicpm_training._masked_batch", return_value=(
+                )), patch("alvarezgui.policy_training._masked_batch", return_value=(
                     {"features": torch.tensor(1.)}, torch.tensor([[-100, 0]])
-                )), patch("alvarezgui.minicpm_training._checkpoint"), patch.object(
+                )), patch("alvarezgui.policy_training._checkpoint"), patch.object(
                     torch.optim, "AdamW", side_effect=optimizer
                 ):
                     metrics = train("sft", "unused-model", rows, output, epochs=4, learning_rate=.01,
@@ -1112,13 +1114,13 @@ class MiniCPMTrainingTest(unittest.TestCase):
             image.write_bytes(b"image")
             output = Path(directory, "run", "final")
             (output.parent / ".epoch-2.incomplete").mkdir(parents=True)  # Left by an interrupted save.
-            with patch("alvarezgui.minicpm_training._imports", return_value=(
+            with patch("alvarezgui.policy_training._imports", return_value=(
                 torch, lambda **kwargs: Accelerator(cpu=True, **kwargs),
                 SimpleNamespace(from_pretrained=Mock(return_value=TinyModel())),
                 SimpleNamespace(from_pretrained=Mock(return_value=Mock())),
-            )), patch("alvarezgui.minicpm_training._masked_batch", return_value=(
+            )), patch("alvarezgui.policy_training._masked_batch", return_value=(
                 {"features": torch.tensor(1.)}, torch.tensor([[-100, 0]])
-            )), patch("alvarezgui.minicpm_training._checkpoint", side_effect=save):
+            )), patch("alvarezgui.policy_training._checkpoint", side_effect=save):
                 train("sft", "unused-model", [self._row(image) for _ in range(3)], output, epochs=5,
                       learning_rate=.01, save_every=2)
             self.assertEqual(sorted(p.name for p in output.parent.iterdir()), ["epoch-2", "epoch-4", "final"])
@@ -1175,14 +1177,14 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 output.mkdir()
                 model = TinyModel()
                 prepared = Mock(side_effect=masked)
-                with patch("alvarezgui.minicpm_training._imports", return_value=(
+                with patch("alvarezgui.policy_training._imports", return_value=(
                     torch, lambda **kwargs: Accelerator(cpu=True, **kwargs),
                     SimpleNamespace(from_pretrained=Mock(return_value=model)),
                     SimpleNamespace(from_pretrained=Mock(return_value=SimpleNamespace(
                         tokenizer=SimpleNamespace(pad_token_id=0)
                     ))),
-                )), patch("alvarezgui.minicpm_training._masked_batch", prepared), patch(
-                    "alvarezgui.minicpm_training._checkpoint"
+                )), patch("alvarezgui.policy_training._masked_batch", prepared), patch(
+                    "alvarezgui.policy_training._checkpoint"
                 ), patch.object(torch.optim, "AdamW", side_effect=optimizer), patch("builtins.print"):
                     metrics = train("sft", "unused-model", rows, output, epochs=epochs,
                                     gradient_accumulation=2, batch_size=2, cache_preprocessed=True,
@@ -1198,7 +1200,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
             self.assertEqual(manifest["recipe"]["batch_size"], 2)
             self.assertTrue(manifest["recipe"]["cache_preprocessed"])
             self.assertFalse(manifest["recipe"]["gradient_checkpointing"])
-            with patch("alvarezgui.minicpm_training._imports") as imports:
+            with patch("alvarezgui.policy_training._imports") as imports:
                 for mismatch in ({"batch_size": 4, "gradient_accumulation": 1}, {"cache_preprocessed": False},
                                  {"gradient_checkpointing": True}):
                     options = dict(batch_size=2, gradient_accumulation=2, cache_preprocessed=True,
@@ -1252,12 +1254,12 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 output = Path(directory, name)
                 output.mkdir()
                 model = TinyModel()
-                with patch("alvarezgui.minicpm_training._imports", return_value=(
+                with patch("alvarezgui.policy_training._imports", return_value=(
                     torch, lambda **kwargs: Accelerator(cpu=True, **kwargs),
                     SimpleNamespace(from_pretrained=Mock(return_value=model)),
                     SimpleNamespace(from_pretrained=Mock(return_value=SimpleNamespace())),
-                )), patch("alvarezgui.minicpm_training._masked_batch", side_effect=masked), patch(
-                    "alvarezgui.minicpm_training._checkpoint"
+                )), patch("alvarezgui.policy_training._masked_batch", side_effect=masked), patch(
+                    "alvarezgui.policy_training._checkpoint"
                 ), patch("builtins.print"):
                     metrics = train("sft", "unused-model", rows, output, epochs=epochs, seed=seed,
                                     gradient_accumulation=2, shuffle=shuffle, checkpoint_dir=checkpoints)
@@ -1271,7 +1273,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
             self.assertEqual(run("repeat", 3), epochs)
             self.assertNotEqual(run("other-seed", 3, seed=2), epochs)
             self.assertEqual(run("first", 1, checkpoints=root), epochs[:1])
-            with patch("alvarezgui.minicpm_training._imports") as imports, \
+            with patch("alvarezgui.policy_training._imports") as imports, \
                     self.assertRaisesRegex(ValueError, "recipe or dataset"):
                 train("sft", "unused-model", rows, directory, epochs=3, seed=1, gradient_accumulation=2,
                       checkpoint_dir=root)
@@ -1352,14 +1354,14 @@ class MiniCPMTrainingTest(unittest.TestCase):
                             }, labels
 
                         callbacks = []
-                        with patch("alvarezgui.minicpm_training._imports", return_value=(
+                        with patch("alvarezgui.policy_training._imports", return_value=(
                             torch, lambda **kwargs: Accelerator(cpu=True, **kwargs),
                             SimpleNamespace(from_pretrained=Mock(return_value=model)),
                             SimpleNamespace(from_pretrained=Mock(return_value=SimpleNamespace(
                                 tokenizer=SimpleNamespace(pad_token_id=0)
                             ))),
-                        )), patch("alvarezgui.minicpm_training._masked_batch", side_effect=masked), patch(
-                            "alvarezgui.minicpm_training._checkpoint"
+                        )), patch("alvarezgui.policy_training._masked_batch", side_effect=masked), patch(
+                            "alvarezgui.policy_training._checkpoint"
                         ), patch.object(torch.optim, "AdamW", return_value=optimizer):
                             metrics = train("sft", "unused-model", rows, directory, epochs=epochs,
                                             batch_size=batch_size, gradient_accumulation=accumulation,
@@ -1415,7 +1417,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 callbacks = []
                 rows = [{"id": index, "group_id": "group", "reward": {"total": 1},
                          "conversations": self._row(Path("unused"))["conversations"],
-                         "old_logprob": -math.log(2), "advantage": 1.0}
+                         "old_logprob": -math.log(2), "old_token_logprobs": [-math.log(2)], "advantage": 1.0}
                         for index in range(count)]
 
                 def masked_batch(_processor, row, _torch, **_kwargs):
@@ -1427,12 +1429,12 @@ class MiniCPMTrainingTest(unittest.TestCase):
                     self.assertGreater(model.weight.item(), 0)
                     self.assertIsNone(model.weight.grad)
 
-                with patch("alvarezgui.minicpm_training._imports", return_value=(
+                with patch("alvarezgui.policy_training._imports", return_value=(
                     torch, lambda **kwargs: Accelerator(cpu=True, **kwargs),
                     SimpleNamespace(from_pretrained=Mock(return_value=model)),
                     SimpleNamespace(from_pretrained=Mock(return_value=processor)),
-                )), patch("alvarezgui.minicpm_training._masked_batch", side_effect=masked_batch), patch(
-                    "alvarezgui.minicpm_training._checkpoint", side_effect=checkpoint
+                )), patch("alvarezgui.policy_training._masked_batch", side_effect=masked_batch), patch(
+                    "alvarezgui.policy_training._checkpoint", side_effect=checkpoint
                 ), patch.object(torch.optim, "AdamW", return_value=optimizer):
                     metrics = train(algorithm, "unused-model", rows, directory, epochs=epochs,
                                     gradient_accumulation=4, on_step=lambda step, values: callbacks.append((step, values)))
@@ -1440,6 +1442,8 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 self.assertEqual(optimizer.step.call_count, expected_updates)
                 self.assertEqual(metrics["update_count"], expected_updates)
                 self.assertEqual(metrics["step_count"], count * epochs)
+                update_metrics = [values for _, values in callbacks if "update/samples" in values]
+                callbacks = [(step, values) for step, values in callbacks if "train/loss" in values]
                 self.assertEqual([step for step, _ in callbacks], list(range(1, count * epochs + 1)))
                 self.assertEqual(sum("train/grad_norm" in values for _, values in callbacks), expected_updates)
                 self.assertAlmostEqual(callbacks[count - 1][1]["train/grad_norm"], .5, places=6)
@@ -1447,6 +1451,8 @@ class MiniCPMTrainingTest(unittest.TestCase):
                     self.assertFalse(any("train/entropy" in values for _, values in callbacks))
                     self.assertNotIn("entropy_mean", metrics)
                 else:
+                    # update/* series are no longer emitted (removed from the console panel).
+                    self.assertEqual(update_metrics, [])
                     # Every policy step reports entropy; logits [w*x, 0] start uniform over 2 tokens (w=0).
                     self.assertTrue(all(values["train/entropy"] >= 0 for _, values in callbacks))
                     self.assertAlmostEqual(callbacks[0][1]["train/entropy"], math.log(2), places=6)
@@ -1456,8 +1462,9 @@ class MiniCPMTrainingTest(unittest.TestCase):
                     self.assertAlmostEqual(model.weight.item(), .05, places=6)
                 self.assertEqual(json.loads(Path(directory, "metrics.json").read_text()), metrics)
                 self.assertEqual(json.loads(Path(directory, "policy_config.json").read_text()), {
-                    "output_format": "action-v1", "max_tokens": 128, "finetuning_method": "full",
-                    "train_merger_mlp": False, "visual_views": "full", "seed": 20261117,
+                    "output_format": "action-v1", "max_tokens": 128, "coordinate_space": "normalized-1000",
+                    "finetuning_method": "full", "train_merger_mlp": False, "visual_views": "full", "seed": 20261117,
+                    "history_outcomes": False,
                 })
 
     def test_policy_loss_weights_and_clip_higher(self) -> None:
@@ -1476,27 +1483,29 @@ class MiniCPMTrainingTest(unittest.TestCase):
 
             def forward(self, features, use_cache=False):
                 score = self.weight * features
-                return SimpleNamespace(logits=torch.stack((score, score * 0)).repeat(1, 2, 1))
+                return SimpleNamespace(logits=torch.stack((score, score * 0), dim=-1).unsqueeze(0))
 
         def run(rows, **options):
             model = TinyModel()
             callbacks = []
-            with tempfile.TemporaryDirectory() as directory, patch("alvarezgui.minicpm_training._imports", return_value=(
+            with tempfile.TemporaryDirectory() as directory, patch("alvarezgui.policy_training._imports", return_value=(
                 torch, lambda **kwargs: Accelerator(cpu=True, **kwargs),
                 SimpleNamespace(from_pretrained=Mock(return_value=model)),
                 SimpleNamespace(from_pretrained=Mock(return_value=Mock())),
-            )), patch("alvarezgui.minicpm_training._masked_batch", side_effect=lambda _p, row, _t, **_k: (
-                {"features": torch.tensor(float(row["feature"]))}, torch.tensor([[-100, 0]]))
-            ), patch("alvarezgui.minicpm_training._checkpoint"), patch.object(
+            )), patch("alvarezgui.policy_training._masked_batch", side_effect=lambda _p, row, _t, **_k: (
+                {"features": torch.full((row.get("tokens", 1) + 1,), float(row["feature"]))},
+                torch.tensor([[-100] + [0] * row.get("tokens", 1)]))
+            ), patch("alvarezgui.policy_training._checkpoint"), patch.object(
                 torch.optim, "AdamW", side_effect=lambda params, lr: torch.optim.SGD(params, lr=lr)
             ):
                 train("dapo", "unused-model", rows, directory, learning_rate=1.0, gradient_accumulation=len(rows),
                       on_step=lambda step, values: callbacks.append(values), **options)
-            return model.weight.item(), callbacks
+            return model.weight.item(), [values for values in callbacks if "train/loss" in values]
 
-        def row(feature, advantage, weight=None, old=-math.log(2)):
-            return {"id": feature, "group_id": "g", "reward": {"total": 1}, "feature": feature,
+        def row(feature, advantage, weight=None, old=-math.log(2), tokens=1, old_tokens=None):
+            return {"id": feature, "group_id": "g", "reward": {"total": 1}, "feature": feature, "tokens": tokens,
                     "conversations": self._row(Path("unused"))["conversations"], "old_logprob": old,
+                    "old_token_logprobs": old_tokens if old_tokens is not None else [old] * tokens,
                     "advantage": advantage, **({"loss_weight": weight} if weight is not None else {})}
 
         # One accumulated update; d logprob/d w = feature / 2 at w = 0, so the step is
@@ -1513,6 +1522,12 @@ class MiniCPMTrainingTest(unittest.TestCase):
         higher, callbacks = run([row(1.0, 1.0, old=stale)], clip_epsilon_high=0.28)
         self.assertGreater(higher, 0.0)
         self.assertEqual(callbacks[0]["train/clipped"], 0.0)
+        # GRPO clips each token's ratio. exp(sum(log-ratio)) gives 0.9375 here and misses both token clips.
+        _, callbacks = run([row(0.0, 1.0, tokens=2, old_tokens=[-math.log(2) - math.log(1.25),
+                                                               -math.log(2) - math.log(.75)])])
+        self.assertAlmostEqual(callbacks[0]["train/loss"], -(1.2 + .75) / 2, places=6)
+        self.assertAlmostEqual(callbacks[0]["train/ratio"], 1.0, places=6)
+        self.assertEqual(callbacks[0]["train/clipped"], 1.0)
         with self.assertRaises(DatasetValidationError):
             run([row(1.0, 1.0, 0.0)])
         with self.assertRaises(ValueError):
@@ -1588,13 +1603,13 @@ class MiniCPMTrainingTest(unittest.TestCase):
                         return real_step(*args, **kwargs)
 
                     optimizer.step = step
-                    with patch("alvarezgui.minicpm_training._imports", return_value=(
+                    with patch("alvarezgui.policy_training._imports", return_value=(
                         torch, lambda **kwargs: Accelerator(cpu=True, **kwargs),
                         SimpleNamespace(from_pretrained=Mock(return_value=model)),
                         SimpleNamespace(from_pretrained=Mock(return_value=SimpleNamespace(
                             tokenizer=SimpleNamespace(pad_token_id=0)))),
-                    )), patch("alvarezgui.minicpm_training._masked_batch", side_effect=masked), patch(
-                        "alvarezgui.minicpm_training._checkpoint"
+                    )), patch("alvarezgui.policy_training._masked_batch", side_effect=masked), patch(
+                        "alvarezgui.policy_training._checkpoint"
                     ), patch.object(torch.optim, "AdamW", return_value=optimizer):
                         metrics = train("dr_grpo", "unused-model", rows, directory, compute_old_logprob=True,
                                         batch_size=batch_size, gradient_accumulation=accumulation,
@@ -1604,10 +1619,11 @@ class MiniCPMTrainingTest(unittest.TestCase):
                     self.assertEqual(prepared, list(range(count)) * (1 if cache else 2))
                     self.assertEqual(model.seen, list(range(count)) * 2)
                     self.assertEqual(metrics["update_count"], math.ceil(count / 4))
-                    self.assertEqual([step for step, _ in callbacks], list(range(1, count + 1)))
+                    self.assertEqual([step for step, values in callbacks if "train/loss" in values],
+                                     list(range(1, count + 1)))
                     per_row = torch.tensor([[values[key] for key in ("train/loss", "train/ratio", "train/advantage",
                                                                     "train/loss_weight", "train/entropy")]
-                                            for _, values in callbacks])
+                                            for _, values in callbacks if "train/loss" in values])
                     result = (model.weight.detach(), torch.stack(gradients), per_row,
                               torch.tensor([row["old_logprob"] for row in rows]))
                     if baseline is None:
@@ -1649,12 +1665,12 @@ class MiniCPMTrainingTest(unittest.TestCase):
                     calls.append(kwargs["multiview"])
                     return {"features": torch.tensor(1.)}, torch.tensor([[-100, 0]])
 
-                with patch("alvarezgui.minicpm_training._imports", return_value=(
+                with patch("alvarezgui.policy_training._imports", return_value=(
                     torch, lambda **kwargs: Accelerator(cpu=True, **kwargs),
                     SimpleNamespace(from_pretrained=Mock(return_value=TinyModel())),
                     SimpleNamespace(from_pretrained=Mock()),
-                )), patch("alvarezgui.minicpm_training._masked_batch", side_effect=masked_batch), patch(
-                    "alvarezgui.minicpm_training._checkpoint"
+                )), patch("alvarezgui.policy_training._masked_batch", side_effect=masked_batch), patch(
+                    "alvarezgui.policy_training._checkpoint"
                 ):
                     train("grpo", str(base), rows, output, compute_old_logprob=True, multiview=False)
                 multiview = views == "full+board-crop"
@@ -1684,21 +1700,23 @@ class MiniCPMTrainingTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 base, output = Path(directory, "base"), Path(directory, "out")
                 base.mkdir()
+                # Sampling truncation must not put a discontinuous -103 floor into PPO logprobs.
+                (base / "generation_config.json").write_text(json.dumps({"top_k": 1, "top_p": .95}))
                 output.mkdir()
                 rows = [{"id": index, "group_id": "g", "reward": {"total": index}, "advantage": index - .5,
                          "conversations": self._row(Path("unused"))["conversations"]} for index in range(2)]
-                with patch("alvarezgui.minicpm_training._imports", return_value=(
+                with patch("alvarezgui.policy_training._imports", return_value=(
                     torch, lambda **kwargs: Accelerator(cpu=True, **kwargs),
                     SimpleNamespace(from_pretrained=Mock(return_value=TinyModel())),
                     SimpleNamespace(from_pretrained=Mock()),
-                )), patch("alvarezgui.minicpm_training._masked_batch", return_value=(
-                    {"features": torch.tensor(2.)}, torch.tensor([[-100, 0]])
-                )), patch("alvarezgui.minicpm_training._checkpoint"):
+                )), patch("alvarezgui.policy_training._masked_batch", return_value=(
+                    {"features": torch.tensor(2.)}, torch.tensor([[-100, 1]])
+                )), patch("alvarezgui.policy_training._checkpoint"):
                     train("grpo", str(base), rows, output, compute_old_logprob=True, learning_rate=1e-9,
                           sampling_temperature=temperature)
                 return rows[0]["old_logprob"]
 
-        logprob = lambda t: float(torch.log_softmax(torch.tensor([2.0, 0.0]) / t, dim=-1)[0])
+        logprob = lambda t: float(torch.log_softmax(torch.tensor([2.0, 0.0]) / t, dim=-1)[1])
         for temperature, expected in ((None, logprob(1)), (0, logprob(1)), (1.0, logprob(1)), (0.5, logprob(0.5))):
             with self.subTest(temperature=temperature):
                 self.assertAlmostEqual(old_logprob(temperature), expected, places=2)  # bf16 autocast

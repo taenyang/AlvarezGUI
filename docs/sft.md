@@ -1,6 +1,6 @@
 # 监督微调（SFT）设计
 
-本文说明平台怎么把一批轨迹变成可服务的 GUI 策略：数据契约、prompt 与 loss 掩码、LoRA 配方、多卡、断点续训、产物格式，以及训练结束后的评测。实现全部在 `src/alvarezgui/minicpm_training.py`（训练）和 `src/alvarezgui/model_families.py`（架构差异），控制面只负责白名单字段和调度。
+本文说明平台怎么把一批轨迹变成可服务的 GUI 策略：数据契约、prompt 与 loss 掩码、LoRA 配方、多卡、断点续训、产物格式，以及训练结束后的评测。实现全部在 `src/alvarezgui/policy_training.py`（训练）和 `src/alvarezgui/model_families.py`（架构差异），控制面只负责白名单字段和调度。
 
 推箱子时代的实验记录保留在 [WORKLOG.md](../WORKLOG.md)，本文只描述当前 AndroidWorld 主线的通用设计。
 

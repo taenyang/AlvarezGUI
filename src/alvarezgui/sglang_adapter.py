@@ -1,5 +1,5 @@
 """H800 rollout and evaluation services on sglang: the ``/internal/v1/model/infer`` protocol of
-``MiniCPMService`` in front of supervised sglang servers, so requests are batched continuously.
+``PolicyModelService`` in front of supervised sglang servers, so requests are batched continuously.
 
 Runs with the sglang image's Python; needs only pydantic and PIL besides the standard library.
 """
@@ -27,7 +27,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from alvarezgui.h800_launcher import H800_PYTHON, SGLANG_MEMORY
-from alvarezgui.minicpm_service import (MiniCPMService, _parse_action, _read_image, _static_resolver,
+from alvarezgui.model_service import (PolicyModelService, _parse_action, _read_image, _static_resolver,
                                         check_coordinate_space, serve)
 from alvarezgui.model import InferenceRequest, InferenceResponse, InvalidActionOutputError, ModelVersionNotFoundError
 from alvarezgui.model_families import model_family
@@ -41,7 +41,7 @@ MIN_SGLANG_MEMORY = 0.1
 def topk_entropy(top_logprobs: list[list[dict[str, Any]]]) -> float | None:
     """Mean over tokens of -sum p log p across each token's top-k alternatives (nats).
 
-    ponytail: a top-k lower bound on the exact entropy MiniCPMService reports; not comparable across the switch.
+    ponytail: a top-k lower bound on the exact entropy PolicyModelService reports; not comparable across the switch.
     """
     values = [-sum(math.exp(item["logprob"]) * item["logprob"] for item in token if math.isfinite(item["logprob"]))
               for token in top_logprobs if token]
@@ -96,7 +96,7 @@ class SglangService:
         image = _read_image(request.image_uri, request.timeout_ms / 1000)
         images = [image]
         if self.visual_views == "full+board-crop":
-            from alvarezgui.minicpm_training import _board_crop_image
+            from alvarezgui.policy_training import _board_crop_image
 
             images.append(_board_crop_image(image))
         content: list[dict[str, Any]] = [{"type": "image_url", "image_url": {"url": _data_uri(value)}} for value in images]
@@ -234,13 +234,17 @@ def _start(path: str, log_path: Path, current: list[subprocess.Popen], attempts:
     """Launch sglang until it answers, appending it to ``current`` (so SIGTERM can stop it while starting);
     an exit before ready (e.g. EADDRINUSE on a host-network port) retries."""
     env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent / "sglang_patch")}
+    # Each TP rank otherwise reads every shard itself from CFS (~160 MB/s in a pod: 66 GB took 7-13 min and once
+    # missed the 900 s ready limit); prefetching splits the shards across ranks into the page cache in parallel.
+    prefetch = ("--weight-loader-prefetch-checkpoints",)
     for attempt in range(1, attempts + 1):
         port = _free_port()
         with log_path.open("ab") as log:
             offset = log.tell()
             process = subprocess.Popen(
                 [H800_PYTHON, "-m", "sglang.launch_server", "--model-path", path, "--host", "127.0.0.1",
-                 "--port", str(port), "--trust-remote-code", "--mem-fraction-static", f"{memory:.3f}", *extra],
+                 "--port", str(port), "--trust-remote-code", "--mem-fraction-static", f"{memory:.3f}",
+                 *prefetch, *extra],
                 stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
         current.append(process)
         url = f"http://127.0.0.1:{port}"
@@ -362,7 +366,7 @@ def _backends(spec: dict[str, Any], log: Path) -> dict[str, dict[str, str]]:
         entry = {"path": entry, "backend": "sglang"} if isinstance(entry, str) else dict(entry)
         merged = entry.get("merged_copy")
         if merged:
-            from alvarezgui.minicpm_service import merge_adapter
+            from alvarezgui.model_service import merge_adapter
 
             try:
                 if not Path(merged).is_dir():  # A replacement pod reuses an earlier pod's merge.
@@ -419,7 +423,7 @@ def run(work: Path) -> None:
             services[version] = SglangService(version, path, url, spec.get("output_format"))
             print(f"serving {version} from {path} via sglang at {url}", flush=True)
         if hf:
-            service = MiniCPMService(_static_resolver(hf), max_loaded=len(hf),
+            service = PolicyModelService(_static_resolver(hf), max_loaded=len(hf),
                                      output_format=spec.get("output_format"))
             for version in hf:
                 service.load(version)  # No trial should wait for a checkpoint load.

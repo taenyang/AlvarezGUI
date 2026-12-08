@@ -87,7 +87,7 @@ def parse_app_image(app_image: str) -> tuple[str, int] | None:
 _SETUP_LOCK = threading.Lock()
 
 
-def instantiate(name: str, seed: int, *, env: Any = None, expected_instruction: str = "") -> Any:
+def instantiate(name: str, seed: int, *, env: Any = None) -> Any:
     from android_world import suite_utils
 
     with _SETUP_LOCK:
@@ -98,9 +98,9 @@ def instantiate(name: str, seed: int, *, env: Any = None, expected_instruction: 
             params = {"folder_name": f"folder_{seed}", "seed": seed} if name == "MarkorCreateFolder" else None
             task = suite_utils._instantiate_task(task_registry()[name], params=params, seed=seed)
             if env is not None:
+                # InformationRetrieval may reword dates while initializing. Its resulting goal is
+                # authoritative; the caller persists it before the policy sees the first screenshot.
                 task.initialize_task(env)
-                if expected_instruction and expected_instruction != format_instruction(task.goal):
-                    raise ValueError(f"AndroidWorld instruction does not match initialized {name}:{seed}")
             return task
         finally:
             random.setstate(previous)

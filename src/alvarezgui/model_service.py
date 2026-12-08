@@ -31,7 +31,7 @@ from alvarezgui.model import (
 )
 
 
-class MiniCPMDependencyError(RuntimeError):
+class ModelServiceDependencyError(RuntimeError):
     pass
 
 
@@ -84,32 +84,41 @@ def token_entropies(torch: Any, logits: Any) -> Any:
 
 def _parse_action(raw_output: str, output_format: str = "action-v1") -> dict[str, Any]:
     decoder = json.JSONDecoder()
-    candidates = [raw_output.strip()]
-    candidates.extend(
-        raw_output[index:]
-        for index, char in enumerate(raw_output)
-        if char == "{"
-    )
-    for candidate in candidates:
-        try:
-            value, end = decoder.raw_decode(candidate)
-            if candidate[end:].strip():
-                continue
-            # Same rule as training rows (parse_policy_output): "360" or 360.0 is not an integer coordinate,
-            # so a rollout never executes an output the trainer would reject.
-            if isinstance(value, dict) and any(
-                    key in value and type(value[key]) is not int
-                    for key in ("x", "y", "x1", "y1", "x2", "y2", "duration_ms")):
-                continue
-            # One parser for both formats: it enforces the thought a thought checkpoint must emit and
-            # rejects one from an action-v1 checkpoint, so neither can silently serve the other's shape.
-            return parse_policy_output(json.dumps(value), output_format)
-        except (json.JSONDecodeError, TypeError, ValueError):
-            continue
-    raise InvalidActionOutputError(
-        "model output did not contain a valid Android action; "
-        f"raw_output_preview={raw_output[:160]!r}"
-    )
+    stripped = raw_output.strip()
+    # Exactly one JSON object may carry leading prose ("Next action: {...}"). Two or more top-level objects
+    # (a degenerate policy emitting a whole action list) are invalid: the trainer's strict parse_policy_output
+    # rejects the raw text, so serving must not rescue the last object and execute it — that step would train
+    # as a rejected row and fail the round (run_dr_grpo_…-160913 round 1, line 1139).
+    start = stripped.find("{")
+    if start < 0:
+        raise InvalidActionOutputError(
+            "model output did not contain a valid Android action; "
+            f"raw_output_preview={raw_output[:160]!r}")
+    candidate = stripped[start:]
+    try:
+        value, end = decoder.raw_decode(candidate)
+    except json.JSONDecodeError as exc:
+        raise InvalidActionOutputError(
+            "model output did not contain a valid Android action; "
+            f"raw_output_preview={raw_output[:160]!r}") from exc
+    if candidate[end:].strip():
+        raise InvalidActionOutputError(
+            "model output must be exactly one JSON object (extra data after the action); "
+            f"raw_output_preview={raw_output[:160]!r}")
+    try:
+        # Same rule as training rows (parse_policy_output): "360" or 360.0 is not an integer coordinate,
+        # so a rollout never executes an output the trainer would reject.
+        if isinstance(value, dict) and any(
+                key in value and type(value[key]) is not int
+                for key in ("x", "y", "x1", "y1", "x2", "y2", "duration_ms")):
+            raise ValueError("non-integer coordinate")
+        # One parser for both formats: it enforces the thought a thought checkpoint must emit and
+        # rejects one from an action-v1 checkpoint, so neither can silently serve the other's shape.
+        return parse_policy_output(json.dumps(value), output_format)
+    except (TypeError, ValueError) as exc:
+        raise InvalidActionOutputError(
+            "model output did not contain a valid Android action; "
+            f"raw_output_preview={raw_output[:160]!r}") from exc
 
 
 Resolver = Callable[[str], str]
@@ -126,7 +135,7 @@ def load_pretrained(model_path: str) -> tuple[Any, Any, Any]:
         import torch
         from transformers import AutoConfig, AutoModelForImageTextToText, AutoProcessor
     except ImportError as exc:
-        raise MiniCPMDependencyError(
+        raise ModelServiceDependencyError(
             "real model serving requires torch, torchvision and transformers>=5.18"
         ) from exc
     checkpoint = Path(model_path)
@@ -194,7 +203,9 @@ def merge_adapter(checkpoint: Path, output: Path) -> None:
     shutil.rmtree(pending, ignore_errors=True)
     # Processor, chat template and policy_config (output format, visual views) carry over byte for byte.
     shutil.copytree(checkpoint, pending, ignore=shutil.ignore_patterns("adapter_*", "README.md", "metrics.json"))
-    model.save_pretrained(pending, safe_serialization=True)
+    # Small shards like the official weights (~3 GB): sglang loads shards in parallel threads and a CFS stream
+    # is slow alone, so the 2 x 33 GB default took 7-13 min per pod start and per RL round (WORKLOG 12-07).
+    model.save_pretrained(pending, safe_serialization=True, max_shard_size="5GB")
     policy_path = pending / "policy_config.json"
     policy = json.loads(policy_path.read_text(encoding="utf-8")) if policy_path.is_file() else {}
     policy_path.write_text(json.dumps({**policy, "finetuning_method": "full", "merged_from": str(checkpoint)},
@@ -202,7 +213,7 @@ def merge_adapter(checkpoint: Path, output: Path) -> None:
     pending.rename(output)
 
 
-class MiniCPMService:
+class PolicyModelService:
     """Serves several checkpoints, loading on demand and evicting the least recently used."""
 
     def __init__(
@@ -234,7 +245,7 @@ class MiniCPMService:
         self.latencies: deque[int] = deque(maxlen=200)
 
     @classmethod
-    def load_checkpoint(cls, model_path: str | Path, model_version: str) -> "MiniCPMService":
+    def load_checkpoint(cls, model_path: str | Path, model_version: str) -> "PolicyModelService":
         service = cls(_static_resolver({model_version: str(model_path)}), max_loaded=1)
         with service.generation_lock:
             service._model(model_version)
@@ -300,7 +311,7 @@ class MiniCPMService:
 
     @staticmethod
     def _load_perception_heads(path: str, torch: Any) -> Any:
-        from alvarezgui.minicpm_training import load_perception_head
+        from alvarezgui.policy_training import load_perception_head
 
         return load_perception_head(path, torch)
 
@@ -319,14 +330,6 @@ class MiniCPMService:
         with self.generation_lock:
             self.disabled_versions.discard(version)
             self._model(version)
-
-    def unload(self, version: str) -> bool:
-        with self.generation_lock:
-            self.disabled_versions.add(version)
-            if version not in self.models:
-                return False
-            self._clear(version)
-            return True
 
     def unload_all(self) -> list[str]:
         with self.generation_lock:
@@ -364,7 +367,7 @@ class MiniCPMService:
             else:
                 images = [image]
                 if policy["visual_views"] == "full+board-crop":
-                    from alvarezgui.minicpm_training import _board_crop_image
+                    from alvarezgui.policy_training import _board_crop_image
 
                     images.append(_board_crop_image(image))
                 content = [{"type": "image", "image": value} for value in images]
@@ -405,7 +408,7 @@ class MiniCPMService:
         image: Any,
         request: InferenceRequest,
     ) -> str:
-        from alvarezgui.minicpm_training import DIRECTIONS, _perception_head_features
+        from alvarezgui.policy_training import DIRECTIONS, _perception_head_features
 
         row = {
             "image": "",
@@ -534,14 +537,14 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class _ModelServer(ThreadingHTTPServer):
-    service: MiniCPMService
+    service: PolicyModelService
     token: str | None = None
     # socketserver's default backlog of 5 overflows under 16+ concurrent clients (sglang adapter); with
     # SYN cookies the client's connect succeeds and its first send gets "Connection reset by peer".
     request_queue_size = 256
 
 
-def serve(service: MiniCPMService, host: str, port: int, *, token: str | None = None,
+def serve(service: PolicyModelService, host: str, port: int, *, token: str | None = None,
           ready_file: Path | None = None) -> None:
     """``token`` guards every POST (needed off loopback); ``ready_file`` receives the bound port."""
     server = _ModelServer((host, port), _Handler)

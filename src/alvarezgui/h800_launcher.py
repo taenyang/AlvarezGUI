@@ -151,7 +151,9 @@ export PYTHONPATH="{src}" PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLI
 # Without this torch starts one thread per visible CPU and image preprocessing on a busy node takes ~1.4 s.
 export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
 export HF_HOME="$root/alvarez-runtime/cache/huggingface" TRITON_CACHE_DIR="$root/alvarez-runtime/cache/triton-sglang"
-export TMPDIR="$work/tmp"
+# Container-local: sglang binds ZMQ unix sockets under TMPDIR, and sun_path caps at 107 bytes; a long model name
+# in $work overflowed it (run_sft_teacher-v8-thought_…-final-merged-s5g deployment, 12-08).
+export TMPDIR=/tmp/sglang
 """ + H800_COMPAT + """mkdir -p "$TMPDIR"
 rm -f "$work/ready.json"
 if [ ! -f "$work/FAILED" ]; then
@@ -611,20 +613,15 @@ class H800Launcher:
         return max((status.get("restartCount", 0) for pod in pods if not pod["metadata"].get("deletionTimestamp")
                     for status in pod["status"].get("containerStatuses", [])), default=0)
 
-    def check_restarts(self, run_id: str, run_dir: Path, work: Path, name: str, what: str) -> bool:
-        """False (and the run failed) once a pod restarted too often within this round."""
-        work.mkdir(parents=True, exist_ok=True)  # A round's rollout service runs before its spec exists.
-        marker = work / f"restarts-{what.replace(' ', '-')}.json"
-        count = self.restarts(name)
-        seen = json.loads(marker.read_text()) if marker.exists() else {"start": count}
-        if count < seen["start"]:  # A new pod (recreated deployment) counts from zero again.
-            seen = {"start": count}
-        marker.write_text(json.dumps(seen))
-        if count - seen["start"] > MAX_CONTAINER_RESTARTS:
-            self.fail(run_id, run_dir, f"H800 {what} restarted {count - seen['start']} times in {work.name}; "
-                                       f"see {work}/run.log and {run_dir}/worker.log")
-            return False
-        return True
+    def restart_online_pod(self, run_id: str, work: Path, name: str, what: str) -> None:
+        """Replace a failed online-RL pod; logs stay on CFS and there is deliberately no retry cap."""
+        failure = work / "FAILED"
+        message = failure.read_text(errors="replace").strip() if failure.exists() else ""
+        reason = message.splitlines()[-1][-500:] if message else "no failure detail"
+        self.agent.log(run_id, f"{what} failed ({reason}); replacing its pod")
+        failure.unlink(missing_ok=True)  # The old pod scripts also gate on this marker.
+        (work / "ready.json").unlink(missing_ok=True)
+        self.kube("delete", "pods", "-l", f"gpu-be-label={name}", "--ignore-not-found", "--wait=false")
 
     def trained_resident(self, run_id: str, run_dir: Path, work: Path) -> bool:
         """Like ``trained`` for the resident worker, which stays up for the next round."""
@@ -632,10 +629,9 @@ class H800Launcher:
         if (work / "COMPLETE").exists():
             return True
         if (work / "FAILED").exists():
-            self.fail(run_id, run_dir, "H800 training failed: " + (work / "FAILED").read_text()[-1500:])
+            self.restart_online_pod(run_id, work, self.worker_name(run_id), f"{work.name} training worker")
             return False
         self.ensure_worker(run_id, run_dir)
-        self.check_restarts(run_id, run_dir, work, self.worker_name(run_id), "training worker")
         return False
 
     def advance_online(self, run: dict[str, Any], run_dir: Path) -> bool:
@@ -655,6 +651,11 @@ class H800Launcher:
                              Path(state["policy_path"]), state["checkpoint_uri"])
             return False
         work = run_dir / f"round-{number}"
+        work.mkdir(parents=True, exist_ok=True)
+        # The resident trainer idles between rounds anyway, so start it with the first rollout service:
+        # its CFS weight load then overlaps sampling instead of sitting in the critical path afterwards.
+        if state.get("resident") and number == 0:
+            self.ensure_worker(run_id, run_dir)
         if not (work / "spec.json").exists():
             if not (work / "REQUESTED").exists():
                 if not self.rollout_service_ready(run, state, work):
@@ -763,7 +764,9 @@ class H800Launcher:
             self.agent.log(run_id, f"{work.name}: created {backend} rollout service {name} for {state['policy_version']}")
             return False
         if (serve / "FAILED").exists():
-            self.fail(run_id, work.parent, "H800 rollout service failed: " + (serve / "FAILED").read_text()[-1500:])
+            self.cp.call("PUT", f"/internal/v1/training/runs/{run_id}/model-endpoint",
+                         {"endpoint": None, "token": None})
+            self.restart_online_pod(run_id, serve, name, f"{work.name} rollout service")
             return False
         if not self.kube("get", "deployment", name, "--ignore-not-found", "-o", "name").strip():
             self.agent.log(run_id, f"{work.name}: recreated missing rollout service {name}")
@@ -810,13 +813,13 @@ class H800Launcher:
             self.agent.log(run_id, f"{work.name}: created resident sglang rollout service {name} for {wanted['version']}")
             return False
         if (serve / "FAILED").exists():
-            self.fail(run_id, run_dir, "H800 rollout service failed: " + (serve / "FAILED").read_text()[-1500:])
+            self.cp.call("PUT", f"/internal/v1/training/runs/{run_id}/model-endpoint",
+                         {"endpoint": None, "token": None})
+            self.restart_online_pod(run_id, serve, name, f"{work.name} resident rollout service")
             return False
         if not self.kube("get", "deployment", name, "--ignore-not-found", "-o", "name").strip():
             self.agent.log(run_id, f"{work.name}: recreated missing resident rollout service {name}")
             self.apply_resident_rollout(run_id, name, serve)
-        if not self.check_restarts(run_id, run_dir, work, name, "rollout service"):
-            return False
         if not (serve / "next.json").exists() or json.loads((serve / "next.json").read_text()) != wanted:
             pending = serve / "next.json.tmp"
             pending.write_text(json.dumps(wanted))
@@ -875,7 +878,7 @@ class H800Launcher:
 
     def apply_rollout_service(self, run_id: str, name: str, serve: Path) -> None:
         self.kube("apply", "-f", "-", stdin=json.dumps(deployment_manifest(
-            self.template(), name, run_id, serve / "pod.sh", cards=self._spec_cards(serve))))
+            self.template(), name, run_id, serve / "pod.sh", rollout_probes(serve), cards=self._spec_cards(serve))))
 
     def stop_rollout_service(self, run_id: str, work: Path) -> None:
         name = self.rollout_service_name(run_id, work)
@@ -1354,11 +1357,11 @@ def _uri_path(uri: str | None, what: str) -> str:
 
 
 def run_pod(run_dir: Path) -> None:
-    from alvarezgui.minicpm_training import load_dataset, train
+    from alvarezgui.policy_training import load_dataset, train
 
     spec = json.loads((run_dir / "spec.json").read_text())
     if "merge" in spec:
-        from alvarezgui.minicpm_service import merge_adapter
+        from alvarezgui.model_service import merge_adapter
 
         output = Path(spec["merge"]["output"])
         try:
@@ -1398,7 +1401,7 @@ def run_pod(run_dir: Path) -> None:
         raise
     output = Path(spec["output_dir"])
     if spec.get("merge_for_rollout") and (output / "adapter_config.json").is_file():
-        from alvarezgui.minicpm_service import merge_adapter
+        from alvarezgui.model_service import merge_adapter
 
         merged = Path(rollout_weights(str(output)))
         shutil.rmtree(merged, ignore_errors=True)  # A preempted earlier attempt.
@@ -1415,11 +1418,11 @@ def run_pod(run_dir: Path) -> None:
 
 def serve_pod(work: Path) -> None:
     """Preload an evaluation's models, then serve them on a free host-network port behind its token."""
-    from alvarezgui.minicpm_service import MiniCPMService, _static_resolver, serve
+    from alvarezgui.model_service import PolicyModelService, _static_resolver, serve
 
     spec = json.loads((work / "spec.json").read_text())
     paths = {version: entry if isinstance(entry, str) else entry["path"] for version, entry in spec["models"].items()}
-    service = MiniCPMService(_static_resolver(paths), max_loaded=len(paths))
+    service = PolicyModelService(_static_resolver(paths), max_loaded=len(paths))
     try:
         for version in spec["models"]:
             service.load(version)  # No trial should wait for a checkpoint load.

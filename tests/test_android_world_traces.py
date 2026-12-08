@@ -11,7 +11,7 @@ def test_mistakes_are_history_not_targets_and_half_trajectories_are_dropped() ->
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
     from build_teacher_dataset import build
-    from alvarezgui.minicpm_training import DatasetValidationError, _validate_protocol
+    from alvarezgui.policy_training import DatasetValidationError, _validate_protocol
 
     def step(i, action, **extra):
         return {"id": f"e:{i}", "episode_id": extra.pop("ep", "e"), "group_id": "g", "step_id": i,
@@ -45,17 +45,21 @@ def test_mistakes_are_history_not_targets_and_half_trajectories_are_dropped() ->
     # The trainer itself refuses a mistake row, so a hand-built dataset cannot smuggle one in.
     import pytest
 
-    from alvarezgui import minicpm_training
+    from alvarezgui import policy_training
 
     with pytest.raises(DatasetValidationError, match="mistake rows"):
-        minicpm_training.train("sft", "base", [{**plain[1], "mistake": True}], "out")
+        policy_training.train("sft", "base", [{**plain[1], "mistake": True}], "out")
     # Evaluation seeds are reserved for evaluation; the trainer refuses them whatever built the dataset.
     with pytest.raises(DatasetValidationError, match="evaluation seed"):
-        minicpm_training.train("sft", "base", [{**plain[1], "app_image": "android_world:SystemWifiTurnOn:1000000"}], "out")
+        policy_training.train("sft", "base", [{**plain[1], "app_image": "android_world:SystemWifiTurnOn:1000000"}], "out")
     long_thought = {**rich[1], "conversations": [rich[1]["conversations"][0], {"role": "assistant",
                     "content": json.dumps({"thought": "word " * 31, "type": "back"})}]}
     with pytest.raises(DatasetValidationError, match="exceeds 30 words"):
-        minicpm_training.train("sft", "base", [long_thought], "out", output_format="thought-action-v1")
+        policy_training.train("sft", "base", [long_thought], "out", output_format="thought-action-v1")
+    # RL rows are the policy's own executed samples (run_dr_grpo_…-122527 died on one): the limit is not theirs.
+    with pytest.raises(Exception) as rl_error:
+        policy_training.train("dr_grpo", "base", [long_thought], "out", output_format="thought-action-v1")
+    assert "exceeds 30 words" not in str(rl_error.value)
     with pytest.raises(ValueError, match="exceeds 30 words"):
         build({"e": [step(0, done, thought="word " * 31)]}, steps=8, allow_unfinished=False)
 

@@ -71,8 +71,9 @@ class TaskStore:
         task_id = f"task_{uuid.uuid4().hex}"
 
         with self.connection.transaction():
+            # Rollout/eval creators may hold this lock concurrently; model deletion's FOR UPDATE still excludes them.
             policy = self.connection.execute(
-                "SELECT status FROM model_versions WHERE version = %s FOR UPDATE",
+                "SELECT status FROM model_versions WHERE version = %s FOR SHARE",
                 (values["policy_version"],),
             ).fetchone()
             if policy is not None and policy["status"] == "RETIRED":
@@ -294,13 +295,15 @@ class TaskStore:
             return self.connection.execute(query, params).fetchone()
 
     def mark_running_env(
-        self, task_id: str, episode_id: str, sandbox_id: str, actual_runtime_backend: str = "firecracker"
+        self, task_id: str, episode_id: str, sandbox_id: str, actual_runtime_backend: str = "firecracker",
+        instruction: str | None = None,
     ) -> bool:
         with self.connection.transaction():
             updated = self.connection.execute(
                 """
                 UPDATE tasks AS t
                 SET status = 'RUNNING_ENV', sandbox_id = %s,
+                    instruction = COALESCE(%s, t.instruction),
                     started_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
                 FROM episodes AS e
                 WHERE t.task_id = %s AND e.task_id = t.task_id
@@ -310,7 +313,7 @@ class TaskStore:
                   AND t.runtime_backend = %s
                 RETURNING t.task_id
                 """,
-                (sandbox_id, task_id, episode_id, actual_runtime_backend),
+                (sandbox_id, instruction, task_id, episode_id, actual_runtime_backend),
             ).fetchone()
             if updated is None:
                 return False
