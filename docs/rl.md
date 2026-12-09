@@ -65,9 +65,11 @@ rollout 的 seed 是 `config.seed + 1000 * round`，每题 group 内每条 rollo
 
 ### reward 的形态
 
-AndroidWorld 的 reward 是二值的（`0.0` / `1.0`），没有部分分。这带来一个直接后果：**组内 reward 全相同的时候，advantage 全为 0，这一组就被跳过**。84 道题里模型现在能做对 7–15 道，所以绝大多数组的 reward 是 8 个 0，整轮经常只有 1–2 个组贡献梯度。
+AndroidWorld 的终局 reward 是二值的（`0.0` / `1.0`），没有部分分。这带来一个直接后果：**没有步级 shaping 时，组内 reward 全相同则 advantage 全为 0，这一组就被跳过**。困难任务尤其容易出现整组 8 个 0，有效梯度稀疏。
 
-这不是 bug，是二值 reward 的必然。缓解办法只有两个：换更难的题（让组内出现 0/1 混合），或者降低 `group_size` 的浪费（但组内差异会更难出现）。README 的「怎么选」里写了这一条。
+`mixed_group_resamples`（默认 0，最多 3）给零终局 reward 方差组追加一整组新 seed；原轨迹不丢弃、仍进入基线，避免只保留好结果。运行时错误尚未排除的组不补采。`RolloutRequest.slot_offset` 让补采 slot 同时使用新采样 seed 和新幂等键，launcher 重启不会重复创建。这是有限预算的整组补采，不是 DAPO 原文的持续补到满 batch。
+
+`stuck_penalty`（默认 0）是独立于终局 reward 的局部 shaping：连续 3 个模型步动作相同（忽略 thought）且 UI 文本或 screen hash 未变，从第三步起加负 advantage。成功轨迹不罚，终局 reward 与成功率不变；全失败组因此只训练有证据的卡住步，不虚构任务进度 reward。rollout 另记录 `adjacent_repeat_rate` 和 `stuck_episode_rate`，用于观察行为变化，不能代替独立成对评测。
 
 ## 3. advantage 与 loss
 
@@ -129,6 +131,7 @@ stateDiagram-v2
     WaitService --> Requested: 服务切到本轮策略
     Requested --> Waiting: 已排 rollout
     Waiting --> Building: 所有 rollout 结束
+    Building --> Waiting: 零方差组补采
     Building --> Waiting: 有组跳过（零方差），轮次 +1
     Building --> Training: 已写 train.jsonl
     Training --> Next: 训练完成，注册 r<N>
@@ -142,13 +145,13 @@ stateDiagram-v2
 - **swap 失败就停 Pod，不回退。** 服务上一轮的权重比没有服务更危险：训练会静默地用错策略算 ratio。
 - **合并副本有账本。** 每轮把 LoRA 合并成完整权重（sglang 不能直接服务 adapter），路径记在 `merged-copies.json`；只有当前在用的那份保留，其余删除，避免 CFS 无限增长。
 - **常驻 Pod 不设重启次数上限。** livenessProbe 原地重启卡死的容器；进程写出 `FAILED` 时，launcher 先撤回 endpoint，再删除 Pod 让 Deployment 重建，并清除失败标记后重试当前轮。日志持续追加到 CFS；如果故障是确定性的配置或代码错误，需要人工取消 run，不能靠重启次数兜底。
-- **全零方差会失败而不是静默成功。** 如果所有轮都没有产生过策略更新（`policy_version` 还是基座），run 标成失败，理由是「没有一轮产生策略更新」，不会给一个和基座完全一样的「训练成功」模型。
+- **所有轮都没有策略更新会失败而不是静默成功。** 如果 `policy_version` 仍是基座，run 标成失败，理由是「没有一轮产生策略更新」，不会给一个和基座完全一样的「训练成功」模型。零方差组经补采形成混合 reward，或通过 stuck shaping 产生非零步级 advantage，都可以形成有效更新。
 
 ## 5. 失败模式与排查
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| 大部分轮 `skipped_rounds` | 二值 reward，组内全同 | 换更难的题、加大 `group_size`，或降低对 RL 的期望 |
+| 大部分轮 `skipped_rounds` | 二值 reward，组内全同且没有步级 shaping | 换更难的题、加大 `group_size`、设置 `mixed_group_resamples`，或降低对 RL 的期望 |
 | `rollout/invalid_output_rate` 高 | 模型没学会动作 schema | 先做 SFT；`invalid_output_reward` 调得更负；检查服务端签发动作的解析是否和训练一致 |
 | `rollout/entropy` 单调下降 | 熵塌缩前兆 | 提高 temperature、DAPO 的 clip-higher、减少轮数 |
 | 每轮固定开销大 | 每轮重建 Pod | 确认走的是常驻 worker（`online.json` 里 `resident: true`） |
@@ -159,18 +162,17 @@ stateDiagram-v2
 
 这几条是**已知的、会挡住 AndroidWorld 在线 RL 的**缺口，不是可选项：
 
-1. **AndroidWorld 上没有实测。** 现有的算法对比（`run_a58c3b10…`、`run_39185a4e…`）都在推箱子 fixture 上，结论不能直接迁移：AndroidWorld 的步数长 2.5 倍、状态空间大得多、二值 reward 更稀疏。
-2. **没有部分分。** `is_successful` 只有 0/1，84 题里模型做对 7–15 题，能提供梯度的组很少。上游 AndroidWorld 有 progress 概念，但平台目前只读 success。
-3. **没有动态采样（DAPO 原文的补采）。** 零方差组跳过或丢弃后不补采，每轮有效样本数少于 `tasks_per_round × group_size`。
-4. **没有 KL 项。** 四种算法都没有 β。对长步数任务，策略漂移只能靠 clip 和早停控制。
-5. **常驻 Pod 的抢占恢复缺少真实故障演练。** 集群上被挪节点、重新拉镜像（约 5.5 分钟）的路径由 livenessProbe、Pod 重建和 `ensure_worker` 兜底；进程失败后无限重试有单测覆盖，但还没有主动杀 Pod 的集群演练。
+1. **没有部分分。** `is_successful` 只有 0/1，困难题的全失败组仍需要额外采样或局部 shaping 才能提供梯度。上游 AndroidWorld 有 progress 概念，但平台目前只读 success。
+2. **没有完整的 DAPO 动态采样。** `mixed_group_resamples` 只做有限次整组补采，不保证补到满 batch，也不保证最终形成混合 reward。
+3. **没有 KL 项。** 四种算法都没有 β。对长步数任务，策略漂移只能靠 clip 和早停控制。
+4. **常驻 Pod 的抢占恢复缺少真实故障演练。** 集群上被挪节点、重新拉镜像（约 5.5 分钟）的路径由 livenessProbe、Pod 重建和 `ensure_worker` 兜底；进程失败后无限重试有单测覆盖，但还没有主动杀 Pod 的集群演练。
 
 建议先用 `qwen3.6-35b-a3b` + SFT 后的 v8 checkpoint、`dr_grpo`、8 题 × group 8 × `max_steps 50` 跑 2 轮，确认能产生非零更新、ratio 稳定在 1 附近；再谈算法对比。
 
 ## 7. 设计取舍
 
 - **在线采样而不是离线复用。** 代价是每轮要真跑 8×group_size 个 episode；收益是 old_logprob 和策略严格一致，ratio 可信。
-- **二值 reward，不做 shaping。** 部分分（progress、子目标）会引入人为的、不可复现的分数，而 AndroidWorld 的 evaluator 是唯一的权威判据。代价是梯度稀疏。
+- **终局 reward 保持二值，局部 shaping 与任务评分分离。** 不用人为的 progress 或子目标分数替代 AndroidWorld evaluator；只对已确认的无进展重复步添加负 advantage，成功轨迹不罚。reward、成功率与行为指标分别记录，避免把 shaping 后的数值当成任务完成度。
 - **两 Pod 常驻而不是每轮重建。** 每轮固定开销从约 11.8 分钟降到 1–2 分钟，代价是空闲时也占卡。
 - **文件交接而不是 RPC。** launcher 在控制面主机、sglang 在 Pod 里，跨集群没有可靠的反向通道；`next.json` / `current.json` 走 CFS，天然可重放、可审计。
 - **服务失败就停，不降级。** 用错权重采样出的数据比没有数据更糟。

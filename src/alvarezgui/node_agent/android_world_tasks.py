@@ -82,28 +82,49 @@ def parse_app_image(app_image: str) -> tuple[str, int] | None:
     return match.group(1), int(match.group(2))
 
 
-# ponytail: upstream seeds process-global random during construction AND device setup.
-# Serialize these phases; move to one worker process per sandbox if setup throughput matters.
-_SETUP_LOCK = threading.Lock()
+# Upstream calls the random module from many files. Give each setup thread its own Random instance
+# instead of serializing device I/O behind a process-wide lock. ponytail: a small compatibility shim
+# avoids forking upstream; drop it if upstream accepts an explicit RNG.
+_THREAD_RANDOM = threading.local()
+_RANDOM_METHODS = (
+    "seed", "random", "getstate", "setstate", "getrandbits", "randrange", "randint", "choice",
+    "choices", "shuffle", "sample", "uniform", "randbytes", "triangular", "betavariate",
+    "expovariate", "gammavariate", "gauss", "lognormvariate", "normalvariate", "vonmisesvariate",
+    "paretovariate", "weibullvariate",
+)
+
+
+def _thread_random() -> random.Random:
+    try:
+        return _THREAD_RANDOM.value
+    except AttributeError:
+        _THREAD_RANDOM.value = random.Random()
+        return _THREAD_RANDOM.value
+
+
+if not getattr(random, "_alvarez_thread_local", False):
+    for _name in _RANDOM_METHODS:
+        setattr(random, _name,
+                lambda *args, _name=_name, **kwargs: getattr(_thread_random(), _name)(*args, **kwargs))
+    random._alvarez_thread_local = True
 
 
 def instantiate(name: str, seed: int, *, env: Any = None) -> Any:
     from android_world import suite_utils
 
-    with _SETUP_LOCK:
-        previous = random.getstate()
-        try:
-            # Upstream uses wall-clock seconds as the folder name. Supply the task parameter
-            # explicitly so the controller and worker still agree when runs are hours apart.
-            params = {"folder_name": f"folder_{seed}", "seed": seed} if name == "MarkorCreateFolder" else None
-            task = suite_utils._instantiate_task(task_registry()[name], params=params, seed=seed)
-            if env is not None:
-                # InformationRetrieval may reword dates while initializing. Its resulting goal is
-                # authoritative; the caller persists it before the policy sees the first screenshot.
-                task.initialize_task(env)
-            return task
-        finally:
-            random.setstate(previous)
+    previous = random.getstate()
+    try:
+        # Upstream uses wall-clock seconds as the folder name. Supply the task parameter
+        # explicitly so the controller and worker still agree when runs are hours apart.
+        params = {"folder_name": f"folder_{seed}", "seed": seed} if name == "MarkorCreateFolder" else None
+        task = suite_utils._instantiate_task(task_registry()[name], params=params, seed=seed)
+        if env is not None:
+            # InformationRetrieval may reword dates while initializing. Its resulting goal is
+            # authoritative; the caller persists it before the policy sees the first screenshot.
+            task.initialize_task(env)
+        return task
+    finally:
+        random.setstate(previous)
 
 
 # Goals captured from initialized sandboxes by scripts/check_android_world_eval.py at

@@ -127,6 +127,24 @@ header form { margin: 0; }
 .header-status { display: inline-flex; align-items: center; gap: 8px; color: var(--text-muted); font: 10px ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.08em; white-space: nowrap; }
 .live-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--good); }
 main { width: min(100% - 36px, 1400px); margin: 0 auto; padding: 36px 0 72px; }
+.guide-fab {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 10;
+  display: grid;
+  width: 42px;
+  height: 42px;
+  place-items: center;
+  color: var(--series-1);
+  background: var(--surface-1);
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  box-shadow: var(--shadow);
+  font-size: 20px;
+  font-weight: 700;
+}
+.guide-fab:hover { color: var(--text-primary); background: var(--surface-3); }
 
 /* common layout */
 h2 { margin: 0 0 12px; font-size: 26px; line-height: 1.2; letter-spacing: -0.025em; }
@@ -252,7 +270,34 @@ details summary { color: var(--text-secondary); cursor: pointer; }
 .devsteps li { margin: 0; }
 .devsteps pre { margin: 6px 0 0; padding: 8px; background: var(--page); border-radius: 6px; }
 
-/* guide: rendered README */
+/* guide: rendered README in a native, Esc-closable dialog */
+.guide-dialog {
+  width: min(1000px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  padding: 0;
+  color: var(--text-primary);
+  background: var(--page);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+}
+.guide-dialog::backdrop { background: rgb(0 0 0 / 0.55); }
+.guide-dialog-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 18px;
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border);
+}
+.guide-dialog-header h2 { margin: 0; font-size: 18px; }
+.guide-dialog-header form { margin: 0; }
+.guide-dialog-header button { width: 32px; height: 32px; padding: 0; font-size: 22px; }
+.guide-dialog [data-guide-content] { padding: 16px; }
+.guide-dialog .readme { margin: 0; }
 .readme { padding: 26px 30px; line-height: 1.7; overflow-wrap: anywhere; }
 .readme h1 { margin: 0 0 12px; font-size: 26px; }
 .readme h2 { margin: 34px 0 12px; padding-top: 18px; font-size: 20px; border-top: 1px solid var(--border); }

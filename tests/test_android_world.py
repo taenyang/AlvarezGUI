@@ -76,6 +76,32 @@ class AndroidWorldTest(unittest.TestCase):
             instantiate("ExpenseDeleteSingle", seed, env=object())
         self.assertEqual(random.getstate(), state)
 
+    def test_parallel_initialization_uses_thread_local_randomness(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import random
+        import threading
+        from alvarezgui.node_agent.android_world_tasks import instantiate
+
+        barrier = threading.Barrier(2)
+        values = {}
+
+        class FakeTask:
+            def __init__(self, seed):
+                self.seed = seed
+
+            def initialize_task(self, env):
+                barrier.wait(timeout=3)  # A process-wide setup lock would deadlock here.
+                values[self.seed] = random.random()
+
+        def fake_instantiate(cls, params, seed):
+            random.seed(seed)
+            return FakeTask(seed)
+
+        with patch("android_world.suite_utils._instantiate_task", side_effect=fake_instantiate):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(lambda value: instantiate("ExpenseDeleteSingle", value, env=object()), (11, 22)))
+        self.assertEqual(values, {11: random.Random(11).random(), 22: random.Random(22).random()})
+
     def test_initialized_goal_replaces_preinitialization_date_wording(self) -> None:
         from android_world.task_evals import task_eval
         from android_world.task_evals.information_retrieval import task_app_utils

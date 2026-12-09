@@ -29,6 +29,31 @@ INVALID_OUTPUT_REWARD = -0.2
 MAX_ROLLOUT_ATTEMPTS = 3
 # Parallel screenshot downloads when building a round's rows; one at a time took ~53 ms each (760 in 40 s).
 DOWNLOAD_THREADS = 16
+STUCK_REPEATS = 3
+
+
+def _bare_action(step: dict[str, Any]) -> str:
+    action = {key: value for key, value in (step.get("action") or {}).items() if key != "thought"}
+    return json.dumps(action, sort_keys=True, ensure_ascii=False)
+
+
+def _progress_state(step: dict[str, Any]) -> str | None:
+    observation = step.get("observation") or {}
+    if observation.get("ui_text") is not None:
+        return json.dumps(sorted(observation["ui_text"]), ensure_ascii=False)
+    return observation.get("screen_hash")
+
+
+def stuck_steps(rollout: dict[str, Any], repeats: int = STUCK_REPEATS) -> set[int]:
+    """Steps repeating an action from an unchanged UI/screen; missing state evidence is not a stuck step."""
+    steps = [step for step in rollout.get("step_records", []) if step.get("model_output")]
+    stuck: set[int] = set()
+    for index in range(repeats - 1, len(steps)):
+        window = steps[index - repeats + 1:index + 1]
+        states = {_progress_state(step) for step in window}
+        if len(states) == 1 and None not in states and len({_bare_action(step) for step in window}) == 1:
+            stuck.add(window[-1]["step_id"])
+    return stuck
 
 
 class RunCanceled(Exception):
@@ -191,6 +216,8 @@ def step_advantages(rollouts: list[dict[str, Any]], algorithm: str, max_steps: i
                 for key in members:
                     step_relative[key] = returns[key] - mean
     rollout_count = sum(1 for steps in trainable.values() if steps)
+    stuck_penalty = float((config or {}).get("stuck_penalty", 0.0))
+    repeated = {rollout["episode_id"]: stuck_steps(rollout) for rollout in scored} if stuck_penalty else {}
     result: dict[tuple[str, int], tuple[float, float]] = {}
     for rollout in scored:
         steps = trainable[rollout["episode_id"]]
@@ -199,8 +226,11 @@ def step_advantages(rollouts: list[dict[str, Any]], algorithm: str, max_steps: i
             weight = {"per_rollout": lambda: 1 / (len(steps) * rollout_count),
                       "batch_steps": lambda: 1 / step_count,
                       "constant": lambda: 1 / (c["loss_normalization_constant"] * rollout_count)}[c["loss_normalization"]]()
-            result[key] = (baseline[rollout["episode_id"]] + c["step_advantage_omega"] * step_relative.get(key, 0.0),
-                           weight)
+            # Never dilute a successful trajectory. In an all-failed group only the stuck steps get a
+            # nonzero advantage, so this teaches recovery without inventing a task-progress reward.
+            shaping = stuck_penalty if rollout["outcome"] != "success" and key[1] in repeated.get(key[0], ()) else 0.0
+            result[key] = (baseline[rollout["episode_id"]] + c["step_advantage_omega"] * step_relative.get(key, 0.0)
+                           + shaping, weight)
     return result
 
 
@@ -214,6 +244,11 @@ def rollout_metrics(rollouts: list[dict[str, Any]]) -> dict[str, float]:
     # Per-step sampling entropy from the model service; a collapse here precedes zero-variance groups.
     entropies = [step["model_output"]["entropy"] for rollout in scored for step in rollout.get("step_records") or []
                  if (step.get("model_output") or {}).get("entropy") is not None]
+    repeated_pairs = total_pairs = 0
+    for rollout in scored:
+        actions = [_bare_action(step) for step in rollout.get("step_records", []) if step.get("model_output")]
+        repeated_pairs += sum(left == right for left, right in zip(actions, actions[1:]))
+        total_pairs += max(0, len(actions) - 1)
     return {
         "rollout/scored": float(len(scored)),
         "rollout/reward_mean": statistics.fmean(r["reward_total"] for r in scored),
@@ -224,6 +259,8 @@ def rollout_metrics(rollouts: list[dict[str, Any]]) -> dict[str, float]:
         "rollout/zero_variance_groups": float(sum(len(set(v)) <= 1 for v in groups.values())),
         "rollout/errors": float(sum(r["outcome"] == "error" for r in rollouts)),
         "rollout/retries": float(sum(r.get("attempts", 1) - 1 for r in rollouts)),
+        "rollout/adjacent_repeat_rate": repeated_pairs / total_pairs if total_pairs else 0.0,
+        "rollout/stuck_episode_rate": sum(bool(stuck_steps(r)) for r in scored) / len(scored),
         **({"rollout/entropy": statistics.fmean(entropies)} if entropies else {}),
     }
 
@@ -339,6 +376,51 @@ class TrainingAgent:
             "groups": groups,
         })
 
+    def refill_zero_variance_groups(self, run: dict[str, Any], round_number: int,
+                                    rollouts: list[dict[str, Any]]) -> bool:
+        """Append at most N fresh group-size batches to equal-reward groups.
+
+        Originals stay in the baseline: refilling must not cherry-pick away failed trajectories. Fresh slot
+        indices produce fresh sampling seeds, and idempotency keys make a launcher restart safe.
+        """
+        config = run.get("config", {})
+        budget = config.get("mixed_group_resamples", 0)
+        if not budget:
+            return False
+        group_size = config["group_size"]
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for rollout in rollouts:
+            grouped.setdefault(rollout["group_id"], []).append(rollout)
+        refills: dict[int, list[dict[str, Any]]] = {}
+        for group_id, members in grouped.items():
+            scored = [r for r in members if r["outcome"] in SCORED_OUTCOMES]
+            generation, remainder = divmod(len(members), group_size)
+            if (remainder or not generation or generation > budget or len(scored) != len(members)
+                    or len({r["reward_total"] for r in scored}) > 1):
+                continue
+            first = members[0]
+            refills.setdefault(generation, []).append({
+                "group_id": group_id,
+                "task": {"task_type": first["task_type"], "app_image": first["app_image"],
+                         "instruction": first["instruction"]},
+            })
+        for generation, groups in refills.items():
+            self.cp.call("POST", f"/internal/v1/training/runs/{run['run_id']}/rollouts", {
+                "round": round_number,
+                "slot_offset": generation * group_size,
+                "policy_version": rollouts[0]["policy_version"],
+                "group_size": group_size,
+                "max_steps": config["max_steps"],
+                "temperature": config["temperature"],
+                "seed": config.get("seed", 0) + 1000 * round_number,
+                "groups": groups,
+            })
+        if refills:
+            self.log(run["run_id"], f"round {round_number}: refilling {sum(map(len, refills.values()))} "
+                                    f"zero-variance groups (generation {min(refills)})")
+            return True
+        return False
+
     def finished_rollouts(self, run: dict[str, Any], round_number: int) -> list[dict[str, Any]] | None:
         state = self.cp.call("GET", f"/internal/v1/training/runs/{run['run_id']}/rollouts?round={round_number}")
         if state["status"] == "CANCELED":
@@ -359,6 +441,8 @@ class TrainingAgent:
                 return None
             self.log(run["run_id"], f"round {round_number}: {errors} rollouts still failed after "
                                     f"{MAX_ROLLOUT_ATTEMPTS} attempts; excluded from training")
+        if self.refill_zero_variance_groups(run, round_number, rollouts):
+            return None
         return rollouts
 
     def rows(self, run: dict[str, Any], round_number: int, rollouts: list[dict[str, Any]],

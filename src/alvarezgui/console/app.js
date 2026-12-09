@@ -1,5 +1,5 @@
 // AlvarezGUI console. All dynamic text goes through textContent (h()), never innerHTML.
-// Exception: the guide page parses the repo README (raw HTML escaped) with DOMParser.
+// Exception: the guide dialog parses the repo README (raw HTML escaped) with DOMParser.
 
 const view = document.getElementById("view");
 let pollTimer = null;
@@ -608,7 +608,7 @@ function sandboxTable(rows) {
       ? h("img", { class: "thumb", src: `/api/v1/sandboxes/${encodeURIComponent(s.sandbox_id)}/screenshot?step=${s.latest_step}`, alt: "最新截图" })
       : h("div", { class: "thumb" })) },
     { label: "Sandbox", render: (s) => h("div", {}, h("div", { class: "mono" }, s.sandbox_id), h("div", { class: "muted" }, s.node_id || "")) },
-    { label: "VM 状态", render: (s) => h("div", {}, s.state, s.healthy ? "" : h("span", { class: "error-text" }, " 不健康")) },
+    { label: "VM 状态", render: (s) => h("div", {}, s.state, s.healthy === false ? h("span", { class: "error-text" }, " 不健康") : "") },
     { label: "任务", render: (s) => h("div", {}, badge(s.task_status), " ", h("a", { href: `#/episodes/${s.episode_id}` }, `${s.task_type} · ${s.policy_version}`),
       h("div", { class: "muted" }, s.eval_id ? `评测 ${fmt.short(s.eval_id)}` : s.run_id ? `训练 ${fmt.short(s.run_id)}` : "手动任务")) },
     { label: "步数", num: true, render: (s) => `${s.current_step} / ${s.max_steps}` },
@@ -629,7 +629,9 @@ const METRIC_LABELS = {
   "rollout/invalid_output_rate": ["每轮非法输出率", "round", fmt.pct],
   "rollout/reward_std": ["每轮 reward 标准差", "round"],
   "rollout/mean_steps": ["每轮平均步数", "round"],
-  "rollout/zero_variance_groups": ["零方差组数（无梯度）", "round"],
+  "rollout/zero_variance_groups": ["零方差组数（终局 reward 相同）", "round"],
+  "rollout/adjacent_repeat_rate": ["相邻相同动作比例", "round", fmt.pct],
+  "rollout/stuck_episode_rate": ["含无进展重复动作的轨迹比例", "round", fmt.pct],
   "rollout/entropy": ["每轮采样熵 nats/token（按采样 temperature / top-k / top-p）", "round", (v) => fmt.num(v, 3)],
   "train/loss": ["loss（样本步）", "样本步"],
   "train/entropy": ["策略熵 nats/token（样本步）", "样本步", (v) => fmt.num(v, 3)],
@@ -650,11 +652,12 @@ function algorithmLabel(algorithm) {
 const SHARED_KNOBS = ["learning_rate", "epochs", "gradient_accumulation", "max_grad_norm", "batch_size", "cache_preprocessed", "gradient_checkpointing", "max_steps", "checkpoint_every", "eval_trials", "seed"];
 // Policy-algorithm components (training_agent.ALGORITHM_PRESETS); blank keeps the algorithm's preset.
 const COMPONENT_KNOBS = ["advantage_std", "drop_zero_variance_groups", "clip_epsilon_high", "overlong", "overlong_penalty",
-  "loss_normalization", "loss_normalization_constant", "step_advantage_omega", "step_advantage_gamma", "invalid_output_reward"];
+  "loss_normalization", "loss_normalization_constant", "step_advantage_omega", "step_advantage_gamma", "invalid_output_reward",
+  "stuck_penalty"];
 const ALGORITHM_KNOBS = {
   // RL inherits output_format from the sampling checkpoint and keeps rollout order; neither is a free RL knob.
   sft: ["finetuning_method", "output_format", "shuffle", "train_merger_mlp", "multiview", ...SHARED_KNOBS],
-  grpo: ["finetuning_method", "rounds", "tasks_per_round", "group_size", "temperature", "clip_epsilon", ...SHARED_KNOBS, ...COMPONENT_KNOBS],
+  grpo: ["finetuning_method", "rounds", "tasks_per_round", "group_size", "mixed_group_resamples", "temperature", "clip_epsilon", ...SHARED_KNOBS, ...COMPONENT_KNOBS],
 };
 ALGORITHM_KNOBS.dapo = ALGORITHM_KNOBS.dr_grpo = ALGORITHM_KNOBS.gigpo = ALGORITHM_KNOBS.grpo;
 // Shown next to each component: what blank means for the chosen algorithm. Mirrors ALGORITHM_PRESETS.
@@ -768,6 +771,7 @@ function runForm(catalog) {
     rounds: h("input", { type: "number", min: 1, max: 100, value: 20 }),
     tasks_per_round: h("input", { type: "number", min: 1, max: 16, value: 8 }),
     group_size: h("input", { type: "number", min: 2, max: 16, value: 8 }),
+    mixed_group_resamples: h("input", { type: "number", min: 0, max: 3, value: 0 }),
     temperature: h("input", { type: "number", min: 0, max: 2, step: 0.1, value: 1.0 }),
     max_steps: h("input", { type: "number", min: 1, max: 50, value: 50 }),
     learning_rate: h("input", { type: "number", min: 1e-9, max: 1e-3, step: "any", value: 1e-6 }),
@@ -788,6 +792,7 @@ function runForm(catalog) {
     step_advantage_omega: h("input", { type: "number", min: 0, max: 10, step: 0.1, placeholder: "按算法默认" }),
     step_advantage_gamma: h("input", { type: "number", min: 0.01, max: 1, step: 0.01, placeholder: "默认 0.95" }),
     invalid_output_reward: h("input", { type: "number", min: -1, max: 0, step: 0.05, value: -0.2 }),
+    stuck_penalty: h("input", { type: "number", min: -1, max: 0, step: 0.05, value: 0 }),
     eval_trials: h("input", { type: "number", min: 0, max: 50, value: 1 }),
     checkpoint_every: h("input", { type: "number", min: 1, max: 100, value: 5, placeholder: "只保留正式模型" }),
     seed: h("input", { type: "number", value: 0 }),
@@ -811,7 +816,8 @@ function runForm(catalog) {
       component("loss_normalization_constant", "归一化常数", "仅在“长度归一化 = 常数”时生效，留空 = 每条 rollout 最大步数"),
       component("step_advantage_omega", "步级优势权重 ω", "GiGPO 的 A_E + ω · A_S：同组里相同棋盘的步按折扣回报比较。0 关闭；其它算法也可以打开"),
       component("step_advantage_gamma", "步级折扣 γ", "GiGPO 的回报 γ^(T−t) · R，留空 0.95"),
-      component("invalid_output_reward", "无效输出 reward", "JSON 不合法或点到按钮以外的轨迹的 reward，−1 到 0，默认 −0.2；只影响训练，评测成功率不变")));
+      component("invalid_output_reward", "无效输出 reward", "JSON 不合法或点到按钮以外的轨迹的 reward，−1 到 0，默认 −0.2；只影响训练，评测成功率不变"),
+      knob("stuck_penalty", "无进展重复动作惩罚", "连续 3 次相同动作且 UI/画面未变化时，给该步额外负 advantage；成功轨迹不罚。默认 0，只影响训练，评测 reward 不变")));
   const submit = h("button", { class: "primary", type: "submit", disabled: !models.length }, "创建实验");
   const form = h("form", { class: "form", onsubmit: async (event) => {
     event.preventDefault();
@@ -857,6 +863,7 @@ function runForm(catalog) {
   knob("rounds", "轮数", "每轮：用上一轮的策略采样、再训练一次，最多 100 轮。每道题练到的次数 = 轮数 × 每轮题目数 ÷ 题目集大小，默认 20 × 8 ÷ 84 ≈ 1.9 次；想多练同一批题就缩小题目集或加轮数。实际耗时随题目和步数变化，AndroidWorld 的一轮远慢于推箱子 fixture"),
   knob("tasks_per_round", "每轮题目数", "按 seed 洗牌后依次取题，题目集做完一遍才会重复，最多 16。每轮 rollout 数 = 题目数 × group size，默认 8 × 8 = 64。题少则每次更新只来自几道题、噪声大；题多则每轮更慢、两次采样之间策略改得更多"),
   knob("group_size", "每组 rollout 数 (group size)", "同一道题采样几次，advantage 在组内比较。组内 reward 全相同时这组不参与训练；8 比 4 更容易出现成功和失败混在一组"),
+  knob("mixed_group_resamples", "零方差组补采次数", "终局 reward 全相同的组追加一整组新 seed，原轨迹仍留在基线中，避免只保留好结果。0 关闭，最多 3 次；有运行时错误的组不补采"),
   knob("temperature", "采样 temperature", "rollout 的采样温度。组内需要 reward 差异，建议 ≥ 0.7；训练时 logprob 也按这个温度计算"),
   knob("max_steps", "每条 rollout 最大步数", "到步数还没完成记为失败。AndroidWorld 的操作题常见 10–40 步，50 给模型留出试错的余地"),
   knob("learning_rate", "学习率", "全参数默认 1e-6：1e-7 时 BF16 几乎舍掉全部更新（12 轮后与基础模型逐关结果相同），1e-5 曾破坏输出格式"),
@@ -1704,7 +1711,7 @@ function pageHeading(kicker, title, description) {
 }
 
 // The guide is the repository README (served by /console/readme), so the two stay in sync.
-// marked and mermaid are vendored under vendor/ and loaded only on this page.
+// marked and mermaid are vendored under vendor/ and loaded only when the dialog opens.
 let guideLibs = null;
 function loadScript(src) {
   return new Promise((resolve, reject) => {
@@ -1733,46 +1740,51 @@ function rewriteReadmeLinks(root) {
   }
 }
 
-async function guidePage() {
-  const token = routeToken;
-  const [markdown] = await Promise.all([
-    fetch("/console/readme", { credentials: "same-origin", cache: "no-store" }).then((r) => {
-      if (!r.ok) throw new Error(`README 加载失败（${r.status}）`);
-      return r.text();
-    }),
-    guideLibs ||= Promise.all([loadScript("/console/static/vendor/marked.min.js"), loadScript("/console/static/vendor/mermaid.min.js")]),
-  ]);
-  if (token !== routeToken) return;
-  // README is repo-controlled, but still escape raw HTML so only Markdown-generated tags reach the DOM.
-  const slugs = new Map();
-  const escape = (text) => text.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
-  const md = new window.marked.Marked({ gfm: true, renderer: {
-    html: ({ text }) => escape(text),
-    heading({ tokens, depth, text }) {
-      let slug = text.toLowerCase().trim().replace(/[^\p{L}\p{N}\s-]/gu, "").replace(/\s+/g, "-");
-      const seen = slugs.get(slug) || 0;
-      slugs.set(slug, seen + 1);
-      if (seen) slug += `-${seen}`;
-      return `<h${depth} id="${slug}">${this.parser.parseInline(tokens)}</h${depth}>`;
-    },
-    code: ({ text, lang }) => lang === "mermaid" ? `<div class="mermaid">${escape(text)}</div>` : false,
-  } });
-  const doc = new DOMParser().parseFromString(md.parse(markdown), "text/html");
-  const article = h("article", { class: "readme card" }, ...doc.body.childNodes);
-  rewriteReadmeLinks(article);
-  view.replaceChildren(
-    pageHeading("PLAYBOOK / 06", "使用教程", "本页内容即仓库根目录 README.md，修改 README 后刷新即可同步。"),
-    article);
-  const dark = document.documentElement.dataset.theme !== "light";
-  window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: dark ? "dark" : "default" });
-  await window.mermaid.run({ nodes: article.querySelectorAll(".mermaid") });
+async function openGuide() {
+  const dialog = document.querySelector("[data-guide-dialog]");
+  const content = dialog.querySelector("[data-guide-content]");
+  if (!dialog.open) dialog.showModal();
+  content.replaceChildren(h("p", { class: "muted" }, "加载中…"));
+  try {
+    const [markdown] = await Promise.all([
+      fetch("/console/readme", { credentials: "same-origin", cache: "no-store" }).then((r) => {
+        if (!r.ok) throw new Error(`README 加载失败（${r.status}）`);
+        return r.text();
+      }),
+      guideLibs ||= Promise.all([loadScript("/console/static/vendor/marked.min.js"), loadScript("/console/static/vendor/mermaid.min.js")]),
+    ]);
+    // README is repo-controlled, but still escape raw HTML so only Markdown-generated tags reach the DOM.
+    const slugs = new Map();
+    const escape = (text) => text.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+    const md = new window.marked.Marked({ gfm: true, renderer: {
+      html: ({ text }) => escape(text),
+      heading({ tokens, depth, text }) {
+        let slug = text.toLowerCase().trim().replace(/[^\p{L}\p{N}\s-]/gu, "").replace(/\s+/g, "-");
+        const seen = slugs.get(slug) || 0;
+        slugs.set(slug, seen + 1);
+        if (seen) slug += `-${seen}`;
+        return `<h${depth} id="${slug}">${this.parser.parseInline(tokens)}</h${depth}>`;
+      },
+      code: ({ text, lang }) => lang === "mermaid" ? `<div class="mermaid">${escape(text)}</div>` : false,
+    } });
+    const doc = new DOMParser().parseFromString(md.parse(markdown), "text/html");
+    const article = h("article", { class: "readme card" }, ...doc.body.childNodes);
+    rewriteReadmeLinks(article);
+    content.replaceChildren(article);
+    const dark = document.documentElement.dataset.theme !== "light";
+    window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: dark ? "dark" : "default" });
+    await window.mermaid.run({ nodes: article.querySelectorAll(".mermaid") });
+  } catch (error) {
+    content.replaceChildren(h("p", { class: "error-text" }, error.message));
+  }
 }
+
+document.querySelector("[data-guide-open]").addEventListener("click", openGuide);
 
 // ---------------------------------------------------------------- router
 
 const routes = [
   [/^#\/resources$/, resourcesPage, "resources"],
-  [/^#\/guide$/, guidePage, "guide"],
   [/^#\/data$/, dataPage, "data"],
   [/^#\/runs$/, runsPage, "runs"],
   [/^#\/runs\/([\w-]+)$/, runDetailPage, "runs"],
