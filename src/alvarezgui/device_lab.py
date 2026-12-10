@@ -11,17 +11,22 @@ runtime handle; acceptable for a lab, and destroy refuses nothing on an already-
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
+import io
 import json
 import re
+import shlex
 import threading
 import time
 import uuid
+import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, File, Header, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field
 
 from alvarezgui.action import validate_action
@@ -37,6 +42,7 @@ from alvarezgui.model import (
     ModelUnavailableError,
     ModelVersionNotFoundError,
 )
+from alvarezgui.node_agent.android import AndroidRuntime
 from alvarezgui.node_agent.runtime import InvalidStateError, Runtime, RuntimeOperationError
 from alvarezgui.policy_output import MAX_HISTORY, retry_hint
 
@@ -47,6 +53,10 @@ AGENT_STEP_INTERVAL = 1.5  # let the UI settle before the next screenshot, as th
 UI_SETTLE_SECONDS = 0.8  # short settle so the frame sent back shows the action's result
 INVALID_OUTPUT_RETRIES = 2
 UNAVAILABLE_WAIT_SECONDS = 10.0  # a preempted serving pod comes back; a missing one does not
+PHONE_PACKAGE = "com.alvarezgui.phone"
+PHONE_COMPONENT = f"{PHONE_PACKAGE}/{PHONE_PACKAGE}.AgentAccessibilityService"
+PHONE_AGENT_APK = Path(__file__).resolve().parents[2] / "android-agent/app/build/outputs/apk/debug/app-debug.apk"
+MAX_APK_BYTES = 50 * 1024 * 1024
 
 
 @dataclass
@@ -61,6 +71,7 @@ class DeviceSession:
     max_steps: int = 30
     # idle | running | stopped | error
     status: str = "idle"
+    phone_agent_active: bool = False
     done: bool = False
     error: str | None = None
     history: list[dict[str, Any]] = field(default_factory=list)  # executed actions, oldest first
@@ -95,6 +106,7 @@ class DeviceSession:
                 "screen_hash": self.screen_hash,
                 "screen": {"width": self.screen[0], "height": self.screen[1]},
                 "max_steps": self.max_steps,
+                "phone_agent_active": self.phone_agent_active,
                 "step_count": len(self.history),
                 "saved_to": self.saved_to,
             }
@@ -230,6 +242,8 @@ class DeviceLab:
         checkpoints get the same history lines they were served during training; the runtime never
         sees it. A free session has no oracle, so the runtime rejects terminate; end it here instead.
         """
+        if source == "user" and session.phone_agent_active:
+            raise HTTPException(status_code=409, detail="APK Agent is running; stop it before manual control")
         thought = action.get("thought") if isinstance(action, dict) else None
         clean = validate_action({key: value for key, value in action.items() if key != "thought"})
         frame = None
@@ -354,6 +368,8 @@ class DeviceLab:
         with session.lock:
             if session.status == "running":
                 raise HTTPException(status_code=409, detail="agent loop is already running")
+            if session.phone_agent_active:
+                raise HTTPException(status_code=409, detail="APK Agent is running; stop it first")
             if instruction.strip():
                 session.instruction = instruction.strip()
             elif not session.instruction:
@@ -370,6 +386,147 @@ class DeviceLab:
             session.status = "running"
         threading.Thread(target=self._agent_loop, args=(session,),
                          name=f"device-lab-{sandbox_id}", daemon=True).start()
+        return session
+
+    def _phone_base_url(self, session: DeviceSession) -> str:
+        if session.runtime_backend not in {"firecracker", "docker"}:
+            raise HTTPException(status_code=409, detail="APK Agent currently supports firecracker and docker Device Lab")
+        if session.runtime_backend == "firecracker" and not self.require_runtime().config.network_enabled:
+            raise HTTPException(status_code=409, detail="APK Agent requires sandbox networking")
+        host = self.require_runtime().phone_agent_host(session.sandbox_id)
+        return f"http://{host}:{self.settings.console_port}"
+
+    def _require_online_model(self, version: str) -> None:
+        if self.model_service is not None:
+            return  # Explicit test injection uses the same in-process service as /phone/infer.
+        with connect(self.settings) as connection:
+            online = connection.execute(
+                "SELECT 1 FROM model_deployments WHERE model_version = %s AND endpoint IS NOT NULL",
+                (version,),
+            ).fetchone()
+        if online is None:
+            raise HTTPException(status_code=503, detail="model is not online on H800")
+
+    def start_phone_agent(self, sandbox_id: str, model_version: str,
+                          instruction: str, max_steps: int) -> DeviceSession:
+        session = self.get(sandbox_id)
+        runtime = self.require_runtime()
+        if not isinstance(runtime, AndroidRuntime):
+            raise HTTPException(status_code=409, detail="APK Agent requires an Android runtime")
+        with session.lock:
+            if session.status == "running":
+                raise HTTPException(status_code=409, detail="console agent loop is running; stop it first")
+            if session.phone_agent_active:
+                raise HTTPException(status_code=409, detail="APK Agent is already running")
+            if instruction.strip():
+                session.instruction = instruction.strip()
+            elif not session.instruction:
+                raise HTTPException(status_code=422, detail="instruction is required")
+            instruction = session.instruction
+        token = self.settings.phone_api_token
+        if token is None:
+            raise HTTPException(status_code=503, detail="phone API token is not configured")
+        self._require_online_model(model_version)
+        if not PHONE_AGENT_APK.is_file():
+            raise HTTPException(status_code=503, detail="build android-agent debug APK first")
+        payload = PHONE_AGENT_APK.read_bytes()
+        if len(payload) > 20 * 1024 * 1024:
+            raise HTTPException(status_code=503, detail="phone Agent APK exceeds 20 MiB")
+        base_url = self._phone_base_url(session)
+        try:
+            runtime.install_apk(sandbox_id, payload, package_name=PHONE_PACKAGE)
+            try:
+                runtime.shell(sandbox_id, "appops", "set", PHONE_PACKAGE, "ACCESS_RESTRICTED_SETTINGS", "allow")
+            except RuntimeOperationError:
+                pass  # Android 11/12 do not have Android 13's restricted-settings appop.
+            current = runtime.shell(
+                sandbox_id, "settings", "get", "secure", "enabled_accessibility_services"
+            ).decode().strip()
+            services = PHONE_COMPONENT if current in {"", "null"} else current + ":" + PHONE_COMPONENT
+            runtime.shell(sandbox_id, "settings", "put", "secure", "enabled_accessibility_services", services)
+            runtime.shell(sandbox_id, "settings", "put", "secure", "accessibility_enabled", "1")
+            quote = lambda value: shlex.quote(str(value))
+            runtime.shell(
+                sandbox_id, "am", "start", "-W", "-n", f"{PHONE_PACKAGE}/.MainActivity",
+                "--ez", "phone_provisioned", "true",
+                "--ez", "phone_start", "true",
+                "--es", "phone_base_url", quote(base_url),
+                "--es", "phone_action_url", quote(
+                    f"{base_url}/api/v1/devices/{sandbox_id}/phone-agent/action"
+                ),
+                "--es", "phone_token", quote(token.get_secret_value()),
+                "--es", "phone_model", quote(model_version),
+                "--es", "phone_instruction", quote(instruction),
+                "--ei", "phone_max_steps", str(max_steps),
+                timeout=30,
+            )
+        except RuntimeOperationError as exc:
+            raise HTTPException(status_code=503, detail=f"phone Agent provisioning failed: {exc}") from None
+        with session.lock:
+            session.model_version = model_version
+            session.max_steps = max_steps
+            session.phone_agent_active = True
+            session.error = None
+            session.touch()
+        return session
+
+    def install_device_apk(self, sandbox_id: str, filename: str, payload: bytes) -> dict[str, Any]:
+        session = self.get(sandbox_id)
+        if session.status == "running" or session.phone_agent_active:
+            raise HTTPException(status_code=409, detail="stop the active agent before installing an APK")
+        if not filename or len(filename) > 255 or not filename.lower().endswith(".apk"):
+            raise HTTPException(status_code=422, detail="choose an .apk file")
+        if not payload:
+            raise HTTPException(status_code=422, detail="APK file is empty")
+        try:
+            with zipfile.ZipFile(io.BytesIO(payload)) as package:
+                if "AndroidManifest.xml" not in package.namelist():
+                    raise HTTPException(status_code=422, detail="APK has no AndroidManifest.xml")
+        except zipfile.BadZipFile:
+            raise HTTPException(status_code=422, detail="file is not a valid APK/ZIP package") from None
+        runtime = self.require_runtime()
+        if not isinstance(runtime, AndroidRuntime):
+            raise HTTPException(status_code=409, detail="APK installation requires an Android runtime")
+        try:
+            runtime.install_apk(sandbox_id, payload)
+        except RuntimeOperationError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from None
+        return {
+            "sandbox_id": sandbox_id,
+            "filename": filename,
+            "installed": True,
+            "size_bytes": len(payload),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+
+    def execute_phone_action(self, sandbox_id: str, action: dict[str, Any]) -> dict[str, Any]:
+        """Redroid cannot inject accessibility gestures; APK actions use the existing ADB runtime."""
+        session = self.get(sandbox_id)
+        if not session.phone_agent_active:
+            raise HTTPException(status_code=409, detail="APK Agent is not running")
+        clean = validate_action({key: value for key, value in action.items() if key != "thought"})
+        if clean["type"] == "terminate":
+            return {"done": True, "reward": {"total": 0.0, "success": False}}
+        try:
+            return self.require_runtime().execute(sandbox_id, clean)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except RuntimeOperationError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    def stop_phone_agent(self, sandbox_id: str) -> DeviceSession:
+        session = self.get(sandbox_id)
+        if session.phone_agent_active:
+            try:
+                self.require_runtime().shell(
+                    sandbox_id, "am", "start", "-W", "-n", f"{PHONE_PACKAGE}/.MainActivity",
+                    "--ez", "phone_stop", "true", timeout=30,
+                )
+            except RuntimeOperationError as exc:
+                raise HTTPException(status_code=503, detail=f"could not stop APK Agent: {exc}") from None
+            with session.lock:
+                session.phone_agent_active = False
+                session.touch()
         return session
 
     def stop_agent(self, sandbox_id: str) -> DeviceSession:
@@ -537,7 +694,13 @@ def add_device_routes(app: FastAPI, lab: DeviceLab) -> None:
 
     @app.get("/api/v1/devices/{sandbox_id}")
     def get_device(sandbox_id: str) -> dict[str, Any]:
-        return lab.get(sandbox_id).snapshot()
+        session = lab.get(sandbox_id)
+        if session.phone_agent_active:
+            try:
+                lab.refresh(session)
+            except (RuntimeOperationError, InvalidStateError):
+                pass  # Keep the last good frame during transient ADB/screencap failures.
+        return session.snapshot()
 
     @app.post("/api/v1/devices/{sandbox_id}/refresh")
     def refresh_device(sandbox_id: str) -> dict[str, Any]:
@@ -587,6 +750,40 @@ def add_device_routes(app: FastAPI, lab: DeviceLab) -> None:
     @app.post("/api/v1/devices/{sandbox_id}/recording")
     def save_recording(sandbox_id: str) -> dict[str, Any]:
         return lab.save_recording(sandbox_id)
+
+    @app.post("/api/v1/devices/{sandbox_id}/apk")
+    def install_device_apk(sandbox_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
+        payload = bytearray()
+        try:
+            while chunk := file.file.read(1024 * 1024):
+                if len(payload) + len(chunk) > MAX_APK_BYTES:
+                    raise HTTPException(status_code=413, detail="APK exceeds 50 MiB")
+                payload.extend(chunk)
+        finally:
+            file.file.close()
+        return lab.install_device_apk(sandbox_id, file.filename or "", bytes(payload))
+
+    @app.post("/api/v1/devices/{sandbox_id}/phone-agent")
+    def start_phone_agent(sandbox_id: str, request: DeviceAgentRequest) -> dict[str, Any]:
+        return lab.start_phone_agent(
+            sandbox_id, request.model_version, request.instruction, request.max_steps
+        ).snapshot()
+
+    @app.post("/api/v1/devices/{sandbox_id}/phone-agent/action")
+    def execute_phone_action(
+        sandbox_id: str, request: DeviceActionRequest, authorization: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        token = lab.settings.phone_api_token
+        if token is None:
+            raise HTTPException(status_code=503, detail="phone API token is not configured")
+        expected = f"Bearer {token.get_secret_value()}"
+        if authorization is None or not hmac.compare_digest(authorization, expected):
+            raise HTTPException(status_code=401, detail="invalid phone API token")
+        return lab.execute_phone_action(sandbox_id, request.action)
+
+    @app.post("/api/v1/devices/{sandbox_id}/phone-agent/stop")
+    def stop_phone_agent(sandbox_id: str) -> dict[str, Any]:
+        return lab.stop_phone_agent(sandbox_id).snapshot()
 
     @app.post("/api/v1/devices/{sandbox_id}/agent")
     def start_agent(sandbox_id: str, request: DeviceAgentRequest) -> dict[str, Any]:

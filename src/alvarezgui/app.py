@@ -1,4 +1,5 @@
 import functools
+import hmac
 import json
 import time
 import uuid
@@ -18,7 +19,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 from typing import Any, Literal
 from starlette.background import BackgroundTask
 
@@ -56,6 +57,7 @@ from alvarezgui.model import (
     ModelUnavailableError,
     ModelVersionNotFoundError,
 )
+from alvarezgui.model_http import HttpModelService
 from alvarezgui.node_agent.runtime import (
     InvalidStateError,
     Runtime,
@@ -78,7 +80,7 @@ from alvarezgui.registry import (
     TrainingRunRequest,
     VersionNotFoundError,
 )
-from alvarezgui.db import get_db
+from alvarezgui.db import connect, get_db
 from alvarezgui.device_lab import DeviceLab, add_device_routes
 from alvarezgui.h800_launcher import CFS_ROOT, MERGE_TARGET, cfs_checkpoint, cfs_staged_copy, serving_file
 from alvarezgui.policy_training import DatasetValidationError, _validate_row, validate_rows
@@ -113,6 +115,34 @@ class LogsRequest(BaseModel):
     lines: list[str] = Field(min_length=1, max_length=500)
 
 
+class PhoneInferenceRequest(BaseModel):
+    """Bounded, data-image-only subset of InferenceRequest exposed to phones."""
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str = Field(min_length=1, max_length=128)
+    model_version: str = Field(min_length=1, max_length=200)
+    instruction: str = Field(min_length=1, max_length=4000)
+    image_uri: str = Field(min_length=1, max_length=12 * 1024 * 1024)
+    history: list[dict[str, Any]] = Field(default_factory=list, max_length=16)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    seed: int | None = None
+    timeout_ms: int = Field(default=120_000, ge=1, le=300_000)
+
+    @field_validator("image_uri")
+    @classmethod
+    def data_image_only(cls, value: str) -> str:
+        if not value.startswith(("data:image/png;base64,", "data:image/jpeg;base64,")):
+            raise ValueError("phone screenshots must be inline PNG or JPEG data URIs")
+        return value
+
+    @field_validator("history")
+    @classmethod
+    def bounded_history(cls, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if len(json.dumps(value, ensure_ascii=False)) > 65_536:
+            raise ValueError("history exceeds 64 KiB")
+        return value
+
+
 class FinishRequest(BaseModel):
     succeeded: bool
     metrics: dict[str, Any] = Field(default_factory=dict)
@@ -127,7 +157,8 @@ class MergeRequest(BaseModel):
 CONSOLE_DIR = Path(__file__).parent / "console"
 REPO_DIR = Path(__file__).resolve().parents[2]
 DOC_IMAGES_DIR = REPO_DIR / "docs" / "images"
-PUBLIC_PATHS = {"/console/login"}
+PHONE_INFER_PATH = "/api/v1/phone/infer"
+PUBLIC_PATHS = {"/console/login", PHONE_INFER_PATH}
 MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
 # Uploaded datasets land here; PATH_MAP mirrors it to CFS alvarez-data, so H800 staging syncs the images.
 DATASET_ROOT = Path("/home/alvarez-datasets")
@@ -204,7 +235,10 @@ def create_app(
 
     @app.middleware("http")
     async def require_login(request: Request, call_next: Any) -> Response:
-        if auth is None or request.url.path in PUBLIC_PATHS:
+        if auth is None or request.url.path in PUBLIC_PATHS or (
+            request.url.path.startswith("/api/v1/devices/")
+            and request.url.path.endswith("/phone-agent/action")
+        ):
             return await call_next(request)
         if auth.bearer_ok(request.headers.get("authorization")) or auth.session_ok(
             request.cookies.get(SESSION_COOKIE)
@@ -326,6 +360,44 @@ def create_app(
             raise HTTPException(status_code=404, detail="task not found") from None
         except TaskStateConflictError:
             raise HTTPException(status_code=409, detail="task cannot be canceled") from None
+
+    @app.post(PHONE_INFER_PATH)
+    def phone_infer(
+        request: PhoneInferenceRequest,
+        http_response: Response,
+        authorization: str | None = Header(default=None),
+    ) -> dict:
+        token = current_settings.phone_api_token
+        if token is None:
+            raise HTTPException(status_code=503, detail="phone API is not configured")
+        expected = f"Bearer {token.get_secret_value()}"
+        if authorization is None or not hmac.compare_digest(authorization, expected):
+            raise HTTPException(status_code=401, detail="invalid phone API token")
+        service = model_service
+        if service is None:
+            with connect(current_settings) as connection:
+                row = connection.execute(
+                    "SELECT endpoint, token FROM model_deployments "
+                    "WHERE model_version = %s AND endpoint IS NOT NULL",
+                    (request.model_version,),
+                ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=503, detail="model is not online on H800")
+            service = HttpModelService(
+                row["endpoint"], current_settings.model_request_timeout_seconds, row["token"]
+            )
+        try:
+            result = service.infer(InferenceRequest(**request.model_dump(mode="json")))
+        except ModelVersionNotFoundError:
+            raise HTTPException(status_code=404, detail="model version not found") from None
+        except ModelUnavailableError:
+            raise HTTPException(status_code=503, detail="model unavailable") from None
+        except InferenceTimeoutError:
+            raise HTTPException(status_code=504, detail="inference timeout") from None
+        except InvalidActionOutputError:
+            raise HTTPException(status_code=422, detail="invalid action output") from None
+        http_response.headers["Cache-Control"] = "no-store"
+        return result.model_dump(mode="json")
 
     @app.post("/internal/v1/model/infer")
     def infer_model(request: InferenceRequest) -> dict:
@@ -599,7 +671,7 @@ def create_app(
         # Destroy goes through task cancellation so the lease owner (the consumer) tears the VM down.
         with connection.transaction():
             row = connection.execute(
-                "SELECT task_id FROM tasks WHERE sandbox_id = %s AND runtime_backend IN ('firecracker', 'docker')",
+                "SELECT task_id FROM tasks WHERE sandbox_id = %s AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator')",
                 (sandbox_id,),
             ).fetchone()
         if row is None:
@@ -956,9 +1028,8 @@ def create_app(
                 cascade_training_runs=cascade_training_runs,
                 checkpoint_cleanup=cleanup_cfs if original is not None else None,
             )
-            # Launcher checkpoints and merges live on CFS, outside the managed checkpoint root.
-            if original is not None and original.is_dir():
-                shutil.rmtree(original)
+            # The registry owns checkpoint cleanup and deliberately preserves shared checkpoints.
+            # Do not remove ``original`` here as well: aliases may point at another version's weights.
             # A copy staged for H800 evaluations must not outlive the model: a later model at the
             # same path would otherwise be served from the stale copy.
             staged = cfs_staged_copy(model["checkpoint_uri"]) if model else None
@@ -1125,7 +1196,7 @@ def create_app(
     ) -> dict[str, Any]:
         if require_live_run(RegistryStore(connection), run_id) != "RUNNING":
             raise HTTPException(status_code=409, detail="training run is not running")
-        return {"tasks": ConsoleStore(connection).retry_rollouts(run_id, request)}
+        return ConsoleStore(connection).retry_rollouts(run_id, request)
 
     @app.get("/internal/v1/training/runs/{run_id}/rollouts")
     def get_training_rollouts(

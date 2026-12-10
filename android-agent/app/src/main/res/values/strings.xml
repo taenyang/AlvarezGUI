@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Alvarez Agent</string>
+    <string name="service_description">在用户启动任务后截取屏幕，并通过 H800 模型返回的动作操作手机。可随时在应用内停止。</string>
+</resources>

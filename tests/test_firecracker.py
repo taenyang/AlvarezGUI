@@ -369,9 +369,13 @@ class FirecrackerTest(unittest.TestCase):
                  "-j", "DNAT", "--to-destination", "192.168.250.2:8080"],
                 [*inside, *nat, "POSTROUTING", "-o", "alvtap0", "-j", "SNAT", "--to-source", "192.168.250.1"],
                 [*inside, *nat, "POSTROUTING", "-o", "veth0", "-j", "SNAT", "--to-source", "192.168.100.2"],
-                # The guest may answer, and open connections only to the fixture server.
+                # The guest may answer, and open connections only to the control plane and fixtures.
                 [*inside, "iptables", "-w", "-A", "FORWARD", "-i", "alvtap0", "-m", "conntrack",
                  "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
+                [*inside, *nat, "PREROUTING", "-i", "alvtap0", "-d", "192.168.250.1", "-p", "tcp", "--dport",
+                 "8600", "-j", "DNAT", "--to-destination", "192.168.100.1:8600"],
+                [*inside, "iptables", "-w", "-A", "FORWARD", "-i", "alvtap0", "-d", "192.168.100.1", "-p", "tcp",
+                 "--dport", "8600", "-j", "ACCEPT"],
                 [*inside, *nat, "PREROUTING", "-i", "alvtap0", "-d", "192.168.250.1", "-p", "tcp", "--dport",
                  "18090", "-j", "DNAT", "--to-destination", "192.168.100.1:18090"],
                 [*inside, "iptables", "-w", "-A", "FORWARD", "-i", "alvtap0", "-d", "192.168.100.1", "-p", "tcp",
@@ -857,7 +861,8 @@ class FirecrackerTest(unittest.TestCase):
                 runtime._screen_bridge_request.call_args_list,
                 [
                     call("GET", "/screen", sandbox_id="sandbox-1"),
-                    call("POST", "/input", {"action": "tap", "x": 360, "y": 640}, sandbox_id="sandbox-1"),
+                    call("POST", "/input", {"action": "swipe", "x1": 360, "y1": 640,
+                                            "x2": 360, "y2": 640, "duration": 100}, sandbox_id="sandbox-1"),
                 ],
             )
 

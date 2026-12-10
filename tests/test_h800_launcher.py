@@ -594,6 +594,29 @@ class H800LauncherTest(unittest.TestCase):
             self.assertEqual(sorted(launcher.deployments),
                              sorted([f"alvarez-eval-a-m{index}" for index in range(6)] + ["alvarez-eval-b-m0"]))
 
+    def test_finished_model_pod_is_deleted_and_recreated_for_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory, "cfs")
+            evaluation = {"eval_id": "eval_a", "model_versions": ["m0", "m1"], "model_endpoints": {},
+                          "model_endpoint": None}
+            cp = MagicMock()
+            launcher = FakeLauncher(root, Path(directory, "gpu"), cp)
+            launcher.serving_model = lambda version: Path(directory, version)
+            launcher.start_serving(evaluation)
+            self.assertEqual(len(launcher.deployments), 2)
+
+            evaluation.update(active_versions=["m1"], model_endpoints={"m0": "http://10.0.0.1:20000"})
+            launcher.advance_serving(evaluation, root / "alvarez-serving/eval_a")
+            self.assertNotIn("alvarez-eval-a-m0", launcher.deployments)
+            self.assertIn("alvarez-eval-a-m1", launcher.deployments)
+            withdraw = next(call for call in cp.call.call_args_list
+                            if call.args[0] == "PUT" and call.args[1].endswith("/version-endpoint"))
+            self.assertEqual(withdraw.args[2], {"model_version": "m0", "endpoint": None, "token": None})
+
+            evaluation.update(active_versions=["m0", "m1"], model_endpoints={})
+            launcher.advance_serving(evaluation, root / "alvarez-serving/eval_a")
+            self.assertIn("alvarez-eval-a-m0", launcher.deployments)  # An error retry reactivates the model.
+
     def test_model_pod_restart_cap_fails_the_evaluation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory, "cfs")

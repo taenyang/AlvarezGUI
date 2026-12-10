@@ -12,7 +12,7 @@ from alvarezgui.policy_training import (
     DatasetValidationError, _adapter_base_model, _collate_sft, _direction_head, _direction_targets,
     _language_attention_targets, _lora_model, _masked_batch, _messages, _perception_features,
     _perception_head_features, _pool_spatial, _save_sft_epoch, _sft_checkpoints,
-    _sft_dataset_digest, _structured_targets, _top_layer_modules,
+    _sft_dataset_digest, _sft_sample_losses, _structured_targets, _top_layer_modules,
     _visual_features, group_advantages,
     load_dataset, load_perception_head, main,
     train, train_perception,
@@ -428,6 +428,38 @@ class MiniCPMTrainingTest(unittest.TestCase):
             rows = [self._row(image, 0.0), self._row(image, 2.0)]
             rows[1]["id"] = "episode-1/step-1"
         self.assertEqual(group_advantages(rows), [-1.0, 1.0])
+
+    def test_sft_loss_matches_full_ce_without_materializing_prompt_logits(self) -> None:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("requires torch")
+        torch.manual_seed(7)
+        logits = torch.randn(2, 7, 11, requires_grad=True)
+        labels = torch.tensor([[-100, -100, -100, 3, 4, -100, 5],
+                               [-100, -100, -100, -100, 7, 8, -100]])
+        reference_logits = logits.detach().clone().requires_grad_()
+        shifted_labels = labels[..., 1:]
+        mask = shifted_labels != -100
+        reference_tokens = torch.nn.functional.cross_entropy(
+            reference_logits[..., :-1, :].reshape(-1, 11), shifted_labels.reshape(-1),
+            ignore_index=-100, reduction="none",
+        ).view_as(shifted_labels)
+        reference = reference_tokens.sum(dim=-1) / mask.sum(dim=-1)
+        reference.sum().backward()
+
+        original_ce = torch.nn.functional.cross_entropy
+
+        def checked_ce(inputs, targets, **kwargs):
+            self.assertEqual(inputs.shape, (5, 11))
+            self.assertEqual(targets.tolist(), [3, 4, 5, 7, 8])
+            return original_ce(inputs, targets, **kwargs)
+
+        with patch("torch.nn.functional.cross_entropy", side_effect=checked_ce):
+            actual = _sft_sample_losses(torch, logits, labels)
+        actual.sum().backward()
+        torch.testing.assert_close(actual, reference)
+        torch.testing.assert_close(logits.grad, reference_logits.grad)
 
     def test_policy_algorithms_reject_incomplete_group_before_loading_model(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

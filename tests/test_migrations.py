@@ -81,9 +81,11 @@ class MigrationContractTest(unittest.TestCase):
                 "UPDATE episodes SET status = 'CANCELED', actual_runtime_backend = 'fake' WHERE task_id = %s",
                 (created["task_id"],),
             )
-            connection.execute((migrations / "009_docker_runtime.sql").read_text())
+            for migration in ("009_docker_runtime.sql", "020_docker_emulator_runtime.sql"):
+                connection.execute((migrations / migration).read_text())
+            connection.execute((migrations / "020_docker_emulator_runtime.sql").read_text())
             self.assertEqual(TaskStore(connection).get_task(created["task_id"])["runtime_backend"], "fake")
-            for backend in ("docker", "firecracker"):
+            for backend in ("docker", "docker_emulator", "firecracker"):
                 connection.execute("UPDATE tasks SET runtime_backend = %s, status = 'QUEUED' WHERE task_id = %s",
                                    (backend, created["task_id"]))
                 connection.execute("UPDATE episodes SET actual_runtime_backend = %s, status = 'QUEUED' WHERE task_id = %s",

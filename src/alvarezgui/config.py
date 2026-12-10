@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     minio_bucket: str = "alvarez"
     runtime_backend: str = Field(
         default="firecracker",
-        pattern="^(firecracker|docker)$",
+        pattern="^(firecracker|docker|docker_emulator)$",
         validation_alias=AliasChoices("ALVAREZ_RUNTIME_BACKEND", "RUNTIME_BACKEND"),
     )
     server_mode: Literal["all", "control_plane", "worker"] = Field(
@@ -53,6 +53,15 @@ class Settings(BaseSettings):
     docker_image: str = Field(
         default="",
         validation_alias=AliasChoices("ALVAREZ_DOCKER_IMAGE", "DOCKER_ANDROID_IMAGE"),
+    )
+    docker_emulator_container: str = Field(
+        default="androidworld-official", validation_alias="ALVAREZ_DOCKER_EMULATOR_CONTAINER"
+    )
+    docker_emulator_url: str = Field(
+        default="http://127.0.0.1:5000", validation_alias="ALVAREZ_DOCKER_EMULATOR_URL"
+    )
+    docker_emulator_slots: str = Field(
+        default="", validation_alias="ALVAREZ_DOCKER_EMULATOR_SLOTS"
     )
     docker_container_prefix: str = Field(
         default="alvarez-android",
@@ -108,6 +117,9 @@ class Settings(BaseSettings):
     lifecycle_command_ttl_seconds: int = Field(default=300, ge=1, le=3600)
     artifact_retention_days: int = Field(default=30, ge=1, le=3650)
     console_password: SecretStr | None = None
+    phone_api_token: SecretStr | None = Field(
+        default=None, min_length=32, validation_alias="ALVAREZ_PHONE_API_TOKEN"
+    )
     console_host: str = "0.0.0.0"
     console_port: int = Field(default=8600, ge=1, le=65535)
     node_id: str = "node-local"
@@ -123,8 +135,8 @@ class Settings(BaseSettings):
             if backend.strip()
         )
         backends = configured or (self.runtime_backend,)
-        if any(backend not in {"firecracker", "docker"} for backend in backends):
-            raise ValueError("ALVAREZ_SCHEDULER_BACKENDS must contain firecracker and/or docker")
+        if any(backend not in {"firecracker", "docker", "docker_emulator"} for backend in backends):
+            raise ValueError("ALVAREZ_SCHEDULER_BACKENDS must contain firecracker, docker and/or docker_emulator")
         return tuple(dict.fromkeys(backends))
 
     @property

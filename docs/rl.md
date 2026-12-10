@@ -54,7 +54,8 @@ rollout 的 seed 是 `config.seed + 1000 * round`，每题 group 内每条 rollo
 | 判定 | 任务自带 `is_successful`（AndroidWorld 直接调上游 evaluator；fixture 用前台包或页面文字） |
 | 结果 | `success` / `unsuccessful` / `max_steps` / `invalid_output` / `error` |
 
-`error` 是运行时错误（沙箱、ADB、截图上传），**与策略无关**，所以用同一个 seed 重跑最多 3 次。3 次都失败才从训练里排除，并且只排除这一条，不污染组内基线。
+`error` 是运行时错误（沙箱、ADB、截图上传），**与策略无关**，所以用同一个 seed 重跑，最多 6 次总尝试。自动重试按 30 秒、1、2、4、5、5 分钟指数退避（±20% jitter），每 15 秒最多放行 5 个；最近 2 分钟有 20 个以上基础设施 error 时全局熔断，暂停新重试，避免相关故障期间集体耗尽次数。退避或熔断的 slot 会让本轮继续等待，不会被误当成次数耗尽；6 次都失败才从训练里排除，并且只排除这一条，不污染组内基线。没有额外增加轮次级硬截止时间。
+
 
 `invalid_output` 是指模型输出了不合 schema 的 JSON，或动作字段非法。它是策略的错，所以：
 
@@ -62,6 +63,8 @@ rollout 的 seed 是 `config.seed + 1000 * round`，每题 group 内每条 rollo
 - 整条 rollout 的 reward 设成 `invalid_output_reward`（默认 −0.2），比「没完成」（0）更差，比「成功」（1）差得多。
 
 这个 −0.2 是硬编码在 `training_agent.INVALID_OUTPUT_REWARD` 的默认值，可以通过训练配置改。它只影响训练，评测里的成功率和 reward 不变。
+
+组内是否混合、是否补采用 `max(0, reward)` 判断；`reward_total <= 0` 的最终 advantage 不允许为正。否则全无成功组里普通失败的 0 分会因非法输出的 −0.2 而得到正 advantage，强化提前错误终止。部分复合任务的分数大于 0 时不受此限制。
 
 ### reward 的形态
 
@@ -85,6 +88,8 @@ AndroidWorld 的终局 reward 是二值的（`0.0` / `1.0`），没有部分分�
 | `step_advantage_omega` | GiGPO 的步级项权重；0 关闭 |
 
 GiGPO 的步级 advantage 需要同一组内「动作前页面状态相同」的步骤做比较。anchor 是动作前页面的无障碍控件文本，不是截图哈希——状态栏时钟每步都在变，同一页面的截图哈希必然不同。AndroidWorld 里同一 App 的列表页、详情页会反复出现，这是 GiGPO 比推箱子更有发挥空间的地方。
+
+`credit_assignment="local"` 使用局部信用分配：成功轨迹中已确认的重复步不训练；失败轨迹的普通前缀置零，只训练非法输出、错误 `terminate` 和已确认卡住步。`overlong="mask"` 时，max_steps 轨迹只保留卡住步。局部负步骤不会因全失败组的零方差过滤而被丢弃。默认 `null` 保持原来的终局 advantage 分配。
 
 只出现一次的状态没有可比对象，A_S 为 0。
 

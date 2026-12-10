@@ -74,6 +74,13 @@ class SchedulerTest(unittest.TestCase):
             wait_mode=wait_mode,
         )
 
+    def test_evaluation_retry_sweep_is_rate_limited(self) -> None:
+        scheduler = self.scheduler()
+        with patch("alvarezgui.scheduler.ConsoleStore.retry_errored_trials", return_value=[]) as retry:
+            scheduler.run_once()
+            scheduler.run_once()
+        self.assertEqual(retry.call_count, 1)
+
     def test_consumer_processes_batch_concurrently(self) -> None:
         consumer = self.consumer(worker_count=2)
         barrier = threading.Barrier(3)
@@ -301,6 +308,35 @@ class SchedulerTest(unittest.TestCase):
                 self.assertEqual(TaskStore(connection).count_active("firecracker"), 3)
                 self.assertEqual(connection.execute(
                     "SELECT count(*) AS n FROM tasks WHERE status = 'QUEUED'").fetchone()["n"], 2)
+        finally:
+            with connect(self.settings) as connection:
+                connection.execute("TRUNCATE nodes")
+
+    def test_capacity_is_scoped_to_the_exact_runtime_backend(self) -> None:
+        with connect(self.settings) as connection:
+            connection.execute("TRUNCATE nodes")
+            store = TaskStore(connection)
+            for _ in range(3):
+                store.create_task(TaskCreateRequest(
+                    task_type="shopping", instruction="buy", app_image="android-shop-v1",
+                    policy_version="policy-v1", max_steps=2, runtime_backend="docker_emulator",
+                ), uuid.uuid4().hex)
+            ConsoleStore(connection).heartbeat_node("redroid", NodeHeartbeat(
+                role="docker", capacity={"sandboxes": 7}, resources={"runtime_backend": "docker"},
+            ))
+            for index in (1, 2):
+                ConsoleStore(connection).heartbeat_node(f"emulator-{index}", NodeHeartbeat(
+                    role="docker", capacity={"sandboxes": 1},
+                    resources={"runtime_backend": "docker_emulator"},
+                ))
+        scheduler = Scheduler(self.settings, self.redis, stream=self.stream, group=self.group,
+                              runtime_backends=("docker_emulator",), use_node_capacity=True)
+        try:
+            self.assertEqual(scheduler.run_until_idle(), 2)
+            with connect(self.settings) as connection:
+                self.assertEqual(TaskStore(connection).count_active("docker_emulator"), 2)
+                self.assertEqual(connection.execute(
+                    "SELECT count(*) AS n FROM tasks WHERE status = 'QUEUED'").fetchone()["n"], 1)
         finally:
             with connect(self.settings) as connection:
                 connection.execute("TRUNCATE nodes")

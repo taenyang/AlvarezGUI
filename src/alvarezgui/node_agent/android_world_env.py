@@ -9,15 +9,23 @@ shells out to our adb and keep every AdbRequest translation from upstream.
 from __future__ import annotations
 
 import base64
+import dataclasses
+import logging
 import os
 import subprocess
 import time
+import xml.etree.ElementTree as ET
 from typing import Any, Callable
 
 import numpy as np
 from android_env.components import adb_call_parser
 from android_env.proto import adb_pb2
-from android_world.env import adb_utils, android_world_controller, device_constants, interface, representation_utils
+from android_world.env import actuation, adb_utils, android_world_controller, device_constants, interface, representation_utils
+from android_world.env.setup_device import apps
+from android_world.task_evals.single import browser as browser_tasks
+from android_world.task_evals.single import clock as clock_tasks
+from android_world.task_evals.single import contacts as contacts_tasks
+from android_world.task_evals.single import system as system_tasks
 import imageio_ffmpeg
 import pydub
 
@@ -29,6 +37,194 @@ pydub.AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
 # case-sensitive, so they were two: tasks seeded notes the app never showed, and work the app saved
 # never graded. Point the constant at the name the app itself uses, before any task setup runs.
 device_constants.MARKOR_DATA = "/storage/emulated/0/Documents/markor"
+
+# The image ships AOSP apps, not the Google packages hard-coded upstream. Change both launch and
+# oracle mappings; OpenApp's parameter generator uses the latter, so dropping the absent dialer
+# also keeps every generated goal solvable on this image.
+adb_utils._PATTERN_TO_ACTIVITY = {
+    **adb_utils._PATTERN_TO_ACTIVITY,
+    "clock": "com.android.deskclock/.DeskClock",
+    "contacts": "com.android.contacts/.activities.PeopleActivity",
+    "files": "com.android.documentsui/.LauncherActivity",
+}
+system_tasks._APP_NAME_TO_PACKAGE_NAME = {
+    "camera": "com.android.camera2",
+    "clock": "com.android.deskclock",
+    "contacts": "com.android.contacts",
+    "settings": "com.android.settings",
+}
+_original_bluetooth_off_success = system_tasks.SystemBluetoothTurnOff.is_successful
+
+
+def _bluetooth_off_success(self, env):
+    result = adb_utils.issue_generic_request(
+        ["shell", "settings", "get", "global", "bluetooth_on"], env.controller)
+    logging.warning("bluetooth_off debug: bluetooth_on=%s", result.generic.output.decode().strip())
+    return _original_bluetooth_off_success(self, env)
+
+
+system_tasks.SystemBluetoothTurnOff.is_successful = _bluetooth_off_success
+# AndroidRuntime normally opens app_names[0]. OpenApp must instead begin on the current screen;
+# auto-opening the first candidate would satisfy camera goals before the policy acts.
+system_tasks.OpenAppTaskEval.app_names = ()
+
+# AOSP Clock opens Alarm after data is cleared, while this official no-op task expects an already
+# paused stopwatch on screen. Select that tab during setup rather than making the policy do it.
+clock_tasks.ClockStopWatchPausedVerify.app_names = ()
+_original_clock_paused_initialize = clock_tasks.ClockStopWatchPausedVerify.initialize_task
+
+
+def _clock_paused_initialize(self, env):
+    _original_clock_paused_initialize(self, env)
+    adb_utils.launch_app("clock", env.controller)
+    actuation.find_and_click_element("Stopwatch", env.controller)
+    time.sleep(1)
+
+
+clock_tasks.ClockStopWatchPausedVerify.initialize_task = _clock_paused_initialize
+
+# AOSP exposes the tab as description "Stopwatch" plus text "STOPWATCH"; upstream counts two
+# case-sensitive matches. Normalize only the text case and retain its Start + Stopwatch oracle.
+_original_stopwatch_paused = clock_tasks._is_stopwatch_paused
+
+
+def _stopwatch_paused(ui_elements, current_activity):
+    normalized = [dataclasses.replace(element, text="Stopwatch")
+                  if (element.text or "").upper() == "STOPWATCH" else element
+                  for element in ui_elements]
+    return _original_stopwatch_paused(normalized, current_activity)
+
+
+clock_tasks._is_stopwatch_paused = _stopwatch_paused
+
+# AOSP also exposes Pause/Lap as visible text, sometimes uppercase, instead of the exact
+# content descriptions expected upstream. Normalize labels without changing the running oracle.
+_original_stopwatch_running = clock_tasks._is_stopwatch_running
+
+
+def _stopwatch_running(ui_elements, current_activity):
+    normalized = []
+    for element in ui_elements:
+        label = element.content_description or element.text or ""
+        if label.upper() in {"PAUSE", "LAP"}:
+            element = dataclasses.replace(element, content_description=label.title())
+        normalized.append(element)
+    return _original_stopwatch_running(normalized, current_activity)
+
+
+clock_tasks._is_stopwatch_running = _stopwatch_running
+
+# uiautomator cannot dump AOSP's continuously updating stopwatch and may return the previous page.
+# The fragment schedules this runnable only while its stopwatch is running; use that live state first.
+_original_clock_running_success = clock_tasks.ClockStopWatchRunning.is_successful
+
+
+def _clock_running_success(self, env):
+    super(clock_tasks.ClockStopWatchRunning, self).is_successful(env)
+    current_activity = adb_utils.get_current_activity(env.controller)[0]
+    if "DeskClock" in current_activity:
+        output = adb_utils.issue_generic_request(
+            "shell dumpsys activity com.android.deskclock", env.controller._env).generic.output
+        if b"StopwatchFragment$TimeUpdateRunnable" in output:
+            return 1.0
+    return _original_clock_running_success(self, env)
+
+
+clock_tasks.ClockStopWatchRunning.is_successful = _clock_running_success
+
+# Chromium's snapshot APK is ARM-only; the x86_64 image already has WebView Shell. Preserve the
+# HTML puzzle and its Success! oracle, changing only the browser used to render it. WebView Shell
+# has no file:// intent filter, so open the seeded file explicitly instead of going through Files.
+_BROWSER_ACTIVITY = "org.chromium.webview_shell/.WebViewBrowserActivity"
+_BROWSER_PACKAGE = adb_utils.extract_package_name(_BROWSER_ACTIVITY)
+adb_utils._PATTERN_TO_ACTIVITY["google chrome|chrome"] = _BROWSER_ACTIVITY
+browser_tasks.BrowserTask.app_names = ()
+browser_tasks.BrowserTask.preamble = "task.html is open in WebView Shell."
+_original_browser_initialize = browser_tasks.BrowserTask.initialize_task
+
+
+def _browser_initialize(self, env):
+    _original_browser_initialize(self, env)
+    for permission in ("READ_EXTERNAL_STORAGE", "READ_MEDIA_IMAGES", "READ_MEDIA_VIDEO", "READ_MEDIA_AUDIO"):
+        adb_utils.grant_permissions(_BROWSER_PACKAGE, f"android.permission.{permission}", env.controller)
+    source = f"{device_constants.DOWNLOAD_DATA}/task.html"
+    target = f"/data/data/{_BROWSER_PACKAGE}/files/task.html"
+    # Media permissions do not let this UID read the shared Download HTML. Keep the seeded bytes
+    # unchanged but open an app-owned copy; clear_app_data during teardown removes it automatically.
+    adb_utils.issue_generic_request(["shell",
+        f"mkdir -p /data/data/{_BROWSER_PACKAGE}/files && cp {source} {target} && "
+        f"chown -R $(stat -c %u:%g /data/data/{_BROWSER_PACKAGE}) /data/data/{_BROWSER_PACKAGE}/files && "
+        f"chmod 700 /data/data/{_BROWSER_PACKAGE}/files && chmod 600 {target}"], env.controller)
+    adb_utils.issue_generic_request([
+        "shell", "am", "start", "-W", "-n", _BROWSER_ACTIVITY, "-d", f"file://{target}",
+    ], env.controller)
+
+
+browser_tasks.BrowserTask.initialize_task = _browser_initialize
+
+
+def _browser_is_successful(self, env):
+    super(browser_tasks.BrowserTask, self).is_successful(env)
+    current_package = adb_utils.extract_package_name(adb_utils.get_current_activity(env.controller)[0])
+    expected_package = adb_utils.extract_package_name(_BROWSER_ACTIVITY)
+    if current_package != expected_package:
+        return 0.0
+    # Submission changes only the DOM. A failed dump can leave the pre-submit page in window_dump.xml,
+    # so force a fresh dump instead of grading that stale page; the static puzzle dumps normally.
+    adb_utils.issue_generic_request("shell rm -f /sdcard/window_dump.xml", env.controller._env)
+    deadline = time.monotonic() + 5
+    while True:
+        elements = env.get_state().ui_elements
+        if any(element.text == "Success!" for element in elements):
+            return 1.0
+        if time.monotonic() >= deadline:
+            return 0.0
+        time.sleep(0.5)
+
+
+browser_tasks.BrowserTask.is_successful = _browser_is_successful
+
+# On this image Clipper's legacy-target warning only has Continue; upstream then insists on an OK
+# button that does not exist. The app is nevertheless initialized and clipboard set/get works.
+_original_clipper_setup = apps.ClipperApp.setup
+
+
+def _clipper_setup(cls, env):
+    try:
+        _original_clipper_setup(env)
+    except ValueError as exc:
+        if str(exc) != 'Target text "OK" not found.':
+            raise
+
+
+apps.ClipperApp.setup = classmethod(_clipper_setup)
+
+# UIAutomator includes EditText hints but upstream's XML conversion drops them, and this task's
+# upstream oracle requires an accessibility forest that our ADB-only environment does not have.
+# Feed the same UI elements through the unchanged field-matching validator instead.
+_original_xml_to_elements = representation_utils.xml_dump_to_ui_elements
+
+
+def _xml_to_elements(xml):
+    elements = _original_xml_to_elements(xml)
+    for element, node in zip(elements, ET.fromstring(xml).iter("node")):
+        element.hint_text = node.get("hint") or None
+    return elements
+
+
+representation_utils.xml_dump_to_ui_elements = _xml_to_elements
+
+
+def _contact_draft_is_successful(self, env):
+    super(contacts_tasks.ContactsNewContactDraft, self).is_successful(env)
+    return float(contacts_tasks._contact_info_is_entered(
+        ui_elements=env.get_state().ui_elements,
+        first=self.params["first"], last=self.params["last"],
+        phone=self.params["phone"], phone_label=self.params["phone_label"],
+    ))
+
+
+contacts_tasks.ContactsNewContactDraft.is_successful = _contact_draft_is_successful
 
 # Shell arguments over adb's shell channel close at 64 KB; stay well under it.
 _SHELL_CHUNK = 30 * 1024
@@ -216,6 +412,15 @@ class AdbAsyncEnv(interface.AsyncAndroidEnv):
 
 def make_env(run: Callable[..., subprocess.CompletedProcess[bytes]], timeout: float,
              reconnect: Callable[[], object] | None = None) -> AdbAsyncEnv:
-    env = AdbAsyncEnv(AdbController(AdbAndroidEnv(AdbCommand(run, timeout, reconnect))))
+    def run_with_reconnect(args, timeout=None, input=None):
+        completed = run(args, timeout=timeout, input=input)
+        if reconnect is not None and completed.returncode != 0:
+            output = completed.stdout + completed.stderr
+            if b"offline" in output or b"not found" in output:
+                reconnect()
+                completed = run(args, timeout=timeout, input=input)
+        return completed
+
+    env = AdbAsyncEnv(AdbController(AdbAndroidEnv(AdbCommand(run_with_reconnect, timeout, reconnect))))
     adb_utils.set_root_if_needed(env.controller)
     return env

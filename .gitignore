@@ -18,6 +18,10 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
+# Android phone client
+android-agent/.gradle/
+android-agent/local.properties/
+
 # Internal project planning
 WORKLOG.md
 IMPLEMENTATION_PLAN.md

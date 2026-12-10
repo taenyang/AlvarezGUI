@@ -302,7 +302,7 @@ function describeAction(action) {
 async function resourcesPage() {
   const root = h("div");
   nodeUi.expanded.clear();  // Entering the page loads no sandboxes until a node is clicked.
-  view.replaceChildren(pageHeading("SYSTEM OVERVIEW / 01", "资源总览", "实时查看节点心跳、GPU / KVM 能力；点节点 Sandbox 数量展开已启动 sandbox。"), root);
+  view.replaceChildren(pageHeading("SYSTEM OVERVIEW / 01", "资源总览", "节点按角色与 Runtime 折叠；展开分组后点 Sandbox 数量查看实例。"), root);
   const render = async () => {
     if (root.contains(document.activeElement) && ["SELECT", "INPUT"].includes(document.activeElement.tagName)) return;
     const [data, catalog, sandboxes] = await Promise.all([
@@ -493,13 +493,27 @@ async function mergeModel(m) {
 }
 
 // Nodes whose started-sandbox list is open; module-level so it survives the 5 s re-render.
-const nodeUi = { expanded: new Set(), errors: new Map() };
+const nodeUi = { expanded: new Set(), groups: new Set(), errors: new Map() };
+
+function nodeRoleLabel(role) {
+  return { gpu: "GPU 训练/推理", microvm: "Android microVM", docker: "Android Docker" }[role] || role;
+}
+
+function nodeGroups(nodes) {
+  const groups = new Map();
+  for (const node of nodes) {
+    const key = `${node.role}:${node.resources.runtime_backend || "unknown"}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(node);
+  }
+  return groups;
+}
 
 // `refresh` re-renders with the expanded nodes' sandboxes, which are fetched only once a node is opened.
 function nodesTable(nodes, sandboxes = [], refresh = null) {
-  return table([
+  const columns = [
     { label: "节点", render: (n) => h("div", {}, h("div", {}, n.node_id), h("div", { class: "muted" }, n.address || "")) },
-    { label: "角色", render: (n) => (n.role === "gpu" ? "GPU 训练/推理" : "Android microVM") },
+    { label: "角色", render: (n) => nodeRoleLabel(n.role) },
     { label: "状态", render: (n) => badge(n.status) },
     { label: "资源", render: (n) => (n.role === "gpu" ? gpuCell(n.resources) : hostCell(n.resources)) },
     { label: "Sandbox", num: true, render: (n) => (n.role === "gpu" ? (n.resources.active_run ? fmt.short(n.resources.active_run) : "空闲") : h("button", { class: "link-count", title: "点击查看该节点已启动的 sandbox", onclick: (event) => {
@@ -514,9 +528,20 @@ function nodesTable(nodes, sandboxes = [], refresh = null) {
     } }, `${n.active_sandboxes} / ${n.capacity.sandboxes ?? "?"}`)) },
     { label: "并发设置", render: concurrencyCell },
     { label: "最近心跳", render: (n) => fmt.time(n.last_heartbeat_at) },
-  ], nodes, null, (n) => (!nodeUi.expanded.has(n.node_id) ? null
+  ];
+  const nodeTable = (rows) => table(columns, rows, null, (n) => (!nodeUi.expanded.has(n.node_id) ? null
     : nodeUi.errors.has(n.node_id) ? h("div", { class: "error-text" }, `加载 sandbox 失败：${nodeUi.errors.get(n.node_id)}`)
       : sandboxTable(sandboxes.filter((s) => s.node_id === n.node_id))));
+  if (!nodes.length) return nodeTable(nodes);
+  return h("div", {}, [...nodeGroups(nodes)].map(([key, rows]) => {
+    const first = rows[0], runtime = first.resources.runtime_backend;
+    const title = `${nodeRoleLabel(first.role)}${first.role === "gpu" && !runtime ? "" : ` · ${runtime || "unknown"}`}`;
+    return h("details", { class: "node-group", open: nodeUi.groups.has(key), ontoggle: (event) => {
+      if (event.currentTarget.open) nodeUi.groups.add(key); else nodeUi.groups.delete(key);
+    } },
+    h("summary", {}, `${title} · ${rows.length} 个节点 · ${rows.filter((n) => n.status === "READY").length} 在线`),
+    nodeTable(rows));
+  }));
 }
 
 const CONCURRENCY = { sandboxes: "Sandbox", training_runs: "训练", evaluations: "评测推理（每个模型一个 Pod）" };
@@ -732,7 +757,11 @@ function field(label, input, hint) {
 }
 
 function runtimeLabel(backend) {
-  return backend === "docker" ? "Docker · Android container" : "Firecracker · Android microVM";
+  return {
+    firecracker: "Firecracker · Android microVM",
+    docker: "Docker · redroid container",
+    docker_emulator: "Docker Emulator · Camera/SMS",
+  }[backend] || backend;
 }
 
 function runForm(catalog) {
@@ -1218,8 +1247,10 @@ function evalForm(catalog) {
   const boxes = (rows) => h("div", { class: "checks" }, rows.map((m) => h("label", {}, modelBoxes[models.indexOf(m)], modelLabel(m))));
   const checkpoints = models.filter((m) => m.kind === "checkpoint");
   const evalSets = catalog.task_sets.filter((s) => s.purpose === "eval");
+  const defaultTaskSet = defaultBackend === "docker_emulator"
+    ? "android_world-docker-emulator-eval" : "android_world-eval";
   const taskSelect = h("select", {}, evalSets.map((s) => h(
-    "option", { value: s.name, selected: s.name === "android_world-eval" }, taskSetLabel(s))));
+    "option", { value: s.name, selected: s.name === defaultTaskSet }, taskSetLabel(s))));
   const selectedTasks = () => evalSets.find((s) => s.name === taskSelect.value).tasks;
   const instruction = h("textarea", {});
   const updateInstruction = () => {
@@ -1230,6 +1261,14 @@ function evalForm(catalog) {
   };
   updateInstruction();
   taskSelect.addEventListener("change", updateInstruction);
+  runtimeBackend.addEventListener("change", () => {
+    if (runtimeBackend.value === "docker_emulator") {
+      taskSelect.value = "android_world-docker-emulator-eval";
+    } else if (taskSelect.value === "android_world-docker-emulator-eval") {
+      taskSelect.value = "android_world-eval";
+    }
+    updateInstruction();
+  });
   const trials = h("input", { type: "number", min: 1, max: 50, value: 1 });
   const maxSteps = h("input", { type: "number", min: 1, max: 50, value: 50 });
   const temperature = h("input", { type: "number", min: 0, max: 2, step: 0.1, value: 0 });
@@ -1259,8 +1298,8 @@ function evalForm(catalog) {
     boxes(formal),
     checkpoints.length ? h("details", {}, h("summary", { class: "secondary" }, `Checkpoint（${checkpoints.length} 个）`), boxes(checkpoints)) : null),
   field("评测名称", name, "可选，不填时自动生成"),
-  field("Runtime", runtimeBackend, "Firecracker：Android microVM，约 1 秒就绪。Docker：Redroid 容器。两者截图不完全相同，成功率只在同一种 runtime 之间比"),
-  field("题目集", taskSelect, "只能选评测题目集，每题都会跑。默认 android_world-eval（84 题，评测专用）。题数不设上限"),
+  field("Runtime", runtimeBackend, "Firecracker：Android microVM；Docker：Redroid；Docker Emulator：官方 Emulator，Camera/SMS 9 题，每实例串行，可多实例扩展。不同 runtime 的截图和成功率不能直接比"),
+  field("题目集", taskSelect, "只能选评测题目集，每题都会跑。选择 Docker Emulator 时自动切到 Camera/SMS 9 题；切回 Firecracker 时恢复原 100 题"),
   field("每题 trial 次数", trials, "temperature 0 时同一题重复结果基本相同，默认 1；要更多样本就换更大的题目集。temperature > 0 时才值得重复，对比成功率建议每模型总 trial ≥ 20"),
   field("最大步数", maxSteps, "到步数还没完成记为失败。AndroidWorld 的操作题常见 10–40 步，默认 50 与训练后自动评测一致"),
   field("temperature", temperature, "0 为贪心解码，结果可复现，模型之间可以直接比较；> 0 时按采样评估，需要多次 trial"),
@@ -1534,7 +1573,7 @@ function screenToAction(img, x1, y1, x2, y2, durationMs = 0) {
     const x = nx(x1), y = ny(y1);
     return durationMs >= 500
       ? { type: "long_press", x, y, duration_ms: Math.min(10000, Math.round(durationMs)) }
-      : { type: "tap", x, y };
+      : { type: "swipe", x1: x, y1: y, x2: x, y2: y, duration_ms: 100 };
   }
   return { type: "swipe", x1: nx(x1), y1: ny(y1), x2: nx(x2), y2: ny(y2), duration_ms: 300 };
 }
@@ -1544,7 +1583,7 @@ async function deviceDetailPage(sandboxId) {
   const frame = h("div", { class: "device-frame" });  // img + action overlay, swapped only on new frames
   const stepsBox = h("div");
   const message = h("div");
-  let lastHash = null, dragFrom = null, running = false, replaying = false;
+  let lastHash = null, dragFrom = null, running = false, replaying = false, phoneStarting = false, apkInstalling = false;
 
   const post = async (path, body) => {
     message.replaceChildren();
@@ -1558,7 +1597,7 @@ async function deviceDetailPage(sandboxId) {
 
   const sendAction = async (action, fromReplay = false) => {
     if (running || (replaying && !fromReplay)) {
-      message.replaceChildren(h("p", { class: "error-text" }, running ? "模型正在操作，先停止再接管" : "正在重放轨迹，请等待完成"));
+      message.replaceChildren(h("p", { class: "error-text" }, running ? "Agent正在操作，先停止对应模式再接管" : "正在重放轨迹，请等待完成"));
       return null;
     }
     frame.querySelector(".device-overlay")?.replaceChildren(actionOverlay(action));  // show where the tap landed
@@ -1648,13 +1687,61 @@ async function deviceDetailPage(sandboxId) {
       model_version: modelSelect.value, instruction: prompt.value.trim(),
       max_steps: Number(maxSteps.value), temperature: Number(temperature.value) })) lastHash = "";
   } }, "让模型操作");
-  const stop = h("button", { class: "danger", onclick: () => post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/agent/stop`) }, "停止");
+  const stop = h("button", { class: "danger", onclick: () => post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/agent/stop`) }, "停止 Console 模型");
+  const phoneStart = h("button", { class: "primary", disabled: !models.length, onclick: async () => {
+    if (replaying || running || phoneStarting) return;
+    phoneStarting = true;
+    phoneStart.disabled = true;
+    phoneStart.textContent = "安装启动中…";
+    const result = await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/phone-agent`, {
+      model_version: modelSelect.value, instruction: prompt.value.trim(), max_steps: Number(maxSteps.value)
+    });
+    phoneStarting = false;
+    phoneStart.textContent = "安装并启动手机 Agent";
+    phoneStart.disabled = false;
+    if (result) {
+      lastHash = "";
+      message.replaceChildren(h("p", {}, "APK Agent 已安装并启动；Console 仅观察，停止手机 Agent 后才能手动操作"));
+    }
+  } }, "安装并启动手机 Agent");
+  const phoneStop = h("button", { class: "danger", disabled: true, onclick: async () => {
+    if (await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/phone-agent/stop`)) lastHash = "";
+  } }, "停止手机 Agent");
+  const apkFile = h("input", { type: "file", accept: ".apk,application/vnd.android.package-archive" });
+  const apkInstall = h("button", { onclick: async () => {
+    const file = apkFile.files[0];
+    if (!file) { message.replaceChildren(h("p", { class: "error-text" }, "先选择要安装的 APK 文件")); return; }
+    if (running || replaying || apkInstalling) return;
+    apkInstalling = true;
+    apkInstall.disabled = true;
+    apkInstall.textContent = "安装中…";
+    try {
+      const form = new FormData();
+      form.append("file", file, file.name);
+      const response = await fetch(`/api/v1/devices/${encodeURIComponent(sandboxId)}/apk`, {
+        method: "POST", body: form, credentials: "same-origin",
+      });
+      const result = await response.json().catch(() => ({ detail: "安装接口返回异常" }));
+      if (!response.ok) throw new Error(result.detail || `HTTP ${response.status}`);
+      message.replaceChildren(h("p", {}, `APK 安装成功：${result.filename}（仅安装，未启动）`));
+      apkFile.value = "";
+      lastHash = "";
+    } catch (error) {
+      message.replaceChildren(h("p", { class: "error-text" }, error.message));
+    } finally {
+      apkInstalling = false;
+      apkInstall.textContent = "安装 APK（仅安装）";
+      apkInstall.disabled = false;
+    }
+  } }, "安装 APK（仅安装）");
   const agentCard = h("div", { class: "card" }, h("h3", {}, "模型操作"),
     h("div", { class: "form" },
       field("模型", modelSelect, models.length ? "从模型服务里选已上线的版本；LoRA / Checkpoint 在对应分组里" : "模型服务里还没有可用版本，先到资源页上线"),
       field("最大步数", maxSteps, "到步数自动停止"), field("temperature", temperature, "0 贪心，结果可复现"),
       h("label", { class: "wide" }, "Prompt（默认是当前任务指令，可改；改了就和评测数据不一致）", prompt),
-      h("div", { class: "wide row" }, start, stop, message)));
+      h("div", { class: "wide row" }, start, stop, phoneStart, phoneStop, message),
+      h("div", { class: "wide row" }, apkFile, apkInstall),
+      h("div", { class: "wide hint" }, "通用 APK 上传仅安装、不启动，最大 50 MiB；与 Agent 运行互斥。手机 Agent 模式由服务端安装 APK、启用无障碍并注入 token；token 不经过浏览器，也不写入执行记录。两种 Agent 模式互斥。")));
 
   view.replaceChildren(
     h("div", { class: "row" }, h("a", { href: "#/devices" }, "← 真机实测"), h("h2", {}, `设备 ${sandboxId}`), h("div", { class: "spacer" }),
@@ -1666,8 +1753,10 @@ async function deviceDetailPage(sandboxId) {
 
   await poll(async () => {
     const d = await api(`/api/v1/devices/${encodeURIComponent(sandboxId)}`);
-    running = d.status === "running";
+    const phoneActive = d.phone_agent_active === true;
+    running = d.status === "running" || phoneActive;
     statusLine.replaceChildren(deviceBadge(d.status),
+      phoneActive ? h("span", { class: "badge warning" }, "APK Agent 运行中") : null,
       h("span", { class: "muted" }, `${d.runtime_backend} · ${d.screen.width}×${d.screen.height} · 第 ${d.step_count} / ${d.max_steps} 步 · ${d.task_kind === "free" ? "自由模式" : d.task_kind}`),
       d.error ? h("span", { class: "error-text" }, d.error) : null);
     // Swap the <img> only when the frame changed: re-creating it every tick would flash and kill drags.
@@ -1694,9 +1783,12 @@ async function deviceDetailPage(sandboxId) {
         s.raw_output ? h("details", {}, h("summary", { class: "muted" }, "模型原文"), h("pre", { style: "white-space:pre-wrap" }, s.raw_output)) : null))))
     : h("div", { class: "card muted" }, "还没有执行步骤；点屏幕或让模型操作"));
     if (!promptTouched && !prompt.value && d.instruction) { prompt.value = d.instruction; }
-    start.disabled = running || replaying || !models.length;
+    start.disabled = running || phoneStarting || replaying || !models.length;
+    phoneStart.disabled = running || phoneStarting || replaying || !models.length;
+    phoneStop.disabled = !phoneActive;
+    apkInstall.disabled = running || apkInstalling || replaying;
     replayButton.disabled = traceSelect.disabled = running || replaying;
-    stop.disabled = !running;
+    stop.disabled = d.status !== "running";
   }, 1500);
 }
 

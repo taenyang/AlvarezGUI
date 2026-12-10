@@ -4,6 +4,7 @@ import hashlib
 import json
 import statistics
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -30,8 +31,23 @@ class RuntimeBackendRetiredError(Exception):
 
 EVAL_PRIORITY = 4  # Below ROLLOUT_PRIORITY: online RL must not starve behind a large eval queue.
 # Automatic attempts per evaluation slot (model, task, seed) after infrastructure errors.
-# An explicit console retry may exceed this limit.
-MAX_TRIAL_ATTEMPTS = 3
+# An explicit console retry may exceed this limit. Backoff spans ~17.5 minutes before jitter.
+MAX_TRIAL_ATTEMPTS = 6
+AUTOMATIC_RETRY_BATCH = 5
+CIRCUIT_ERROR_COUNT = 20
+
+
+def _retry_delay_seconds(attempts: int, slot: tuple[Any, ...]) -> float:
+    """Deterministic exponential backoff with jitter; a restart replays the same schedule."""
+    base = min(300, 30 * 2 ** (attempts - 1))
+    digest = hashlib.sha256(repr(slot).encode()).digest()
+    jitter = 0.8 + int.from_bytes(digest[:8]) / 2**64 * 0.4
+    return base * jitter
+
+
+def _retry_due(row: dict[str, Any], attempts: int, slot: tuple[Any, ...]) -> bool:
+    delay = _retry_delay_seconds(attempts, slot)
+    return datetime.now(timezone.utc) >= row["updated_at"] + timedelta(seconds=delay)
 # An H800 evaluation's model is ready once its own pod published an endpoint, or the console put that
 # version online on H800 as a resident deployment (its pod serves every evaluation of the version).
 READY_MODELS_SQL = """ARRAY(
@@ -71,7 +87,7 @@ class EvaluationRequest(BaseModel):
     max_steps: int = Field(default=5, ge=1, le=80)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     seed: int = 0
-    runtime_backend: Literal["firecracker", "docker"] = "firecracker"
+    runtime_backend: Literal["firecracker", "docker", "docker_emulator"] = "firecracker"
     # The H800 launcher deploys the models for this evaluation; older evaluations may record "4090".
     accelerator: Literal["h800"] = "h800"
     # None: each model serves the format it was trained on (a base model defaults to action-v1).
@@ -82,12 +98,18 @@ class EvaluationRequest(BaseModel):
 
     @model_validator(mode="after")
     def _bounded(self) -> "EvaluationRequest":
-        from alvarezgui.node_agent.android_world_tasks import is_formal_eval_image
+        from alvarezgui.node_agent.android_world_tasks import (
+            DOCKER_TASKS, is_formal_eval_image, parse_app_image,
+        )
 
         for spec in self.tasks:
             if spec.task_type == "android_world":
-                if self.runtime_backend != "firecracker" or not is_formal_eval_image(spec.app_image):
-                    raise ValueError("AndroidWorld evaluations require a preflighted Firecracker task and seed")
+                parsed = parse_app_image(spec.app_image)
+                required_backend = (
+                    "docker_emulator" if parsed is not None and parsed[0] in DOCKER_TASKS else "firecracker"
+                )
+                if self.runtime_backend != required_backend or not is_formal_eval_image(spec.app_image):
+                    raise ValueError("AndroidWorld task/runtime mismatch or non-preflighted seed")
                 if spec.instruction is not None:
                     raise ValueError("AndroidWorld evaluations use the frozen task instruction")
         return self
@@ -278,7 +300,7 @@ class ConsoleStore:
                        (SELECT count(*) FROM sandbox_leases l
                         JOIN tasks t ON t.task_id = l.task_id
                         WHERE l.node_id = n.node_id
-                          AND t.runtime_backend IN ('firecracker', 'docker')
+                          AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator')
                           AND l.expires_at > CURRENT_TIMESTAMP) AS active_sandboxes
                 FROM nodes AS n ORDER BY n.role DESC, n.node_id
                 """
@@ -301,7 +323,7 @@ class ConsoleStore:
                 JOIN episodes AS e ON e.task_id = t.task_id
                 LEFT JOIN sandbox_leases AS l ON l.task_id = t.task_id
                 WHERE t.sandbox_id IS NOT NULL
-                  AND t.runtime_backend IN ('firecracker', 'docker')
+                  AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator')
                 ORDER BY t.started_at NULLS LAST
                 """
             ).fetchall()
@@ -708,15 +730,26 @@ class ConsoleStore:
             attempts[slot] = attempts.get(slot, 0) + 1
         return [{**trial, "attempts": attempts[slot]} for slot, trial in latest.items()]
 
-    def retry_rollouts(self, run_id: str, request: RolloutRetryRequest) -> list[dict[str, Any]]:
-        """Rerun, with the same seed, each slot whose latest attempt hit a runtime error; policy
-        outcomes (failure, max steps, invalid output) stay as they are."""
+    def _infrastructure_circuit_open(self) -> bool:
+        """Stop retry storms during a shared outage; two quiet minutes close the circuit."""
+        rows = self.connection.execute(
+            """
+            SELECT t.status, e.result FROM tasks AS t JOIN episodes AS e ON e.task_id = t.task_id
+            WHERE t.status = 'FAILED' AND (t.eval_id IS NOT NULL OR t.run_id IS NOT NULL)
+              AND t.updated_at > CURRENT_TIMESTAMP - interval '2 minutes'
+            """
+        ).fetchall()
+        return sum(trial_outcome(row["status"], row["result"]) == "error" for row in rows) >= CIRCUIT_ERROR_COUNT
+
+    def retry_rollouts(self, run_id: str, request: RolloutRetryRequest) -> dict[str, Any]:
+        """Rerun infrastructure errors with bounded backoff; deferred slots must keep the round waiting."""
         created = []
+        deferred = 0
         with self.connection.transaction():
             rows = self.connection.execute(
                 """
                 SELECT t.task_type, t.instruction, t.app_image, t.policy_version, t.max_steps, t.temperature,
-                       t.seed, t.group_id, t.runtime_backend, t.status, e.result
+                       t.seed, t.group_id, t.runtime_backend, t.status, t.updated_at, e.result
                 FROM tasks AS t JOIN episodes AS e ON e.task_id = t.task_id
                 WHERE t.run_id = %s AND t.round = %s
                 ORDER BY t.group_id, t.seed, t.created_at
@@ -730,9 +763,14 @@ class ConsoleStore:
                 slot = (row["group_id"], row["seed"])
                 latest[slot] = row
                 attempts[slot] = attempts.get(slot, 0) + 1
+            circuit_open = self._infrastructure_circuit_open()
             tasks = TaskStore(self.connection)
             for slot, row in latest.items():
                 if attempts[slot] >= request.max_attempts or trial_outcome(row["status"], row["result"]) != "error":
+                    continue
+                if (circuit_open or len(created) >= AUTOMATIC_RETRY_BATCH
+                        or not _retry_due(row, attempts[slot], (run_id, request.round, *slot))):
+                    deferred += 1
                     continue
                 result, _ = tasks.create_task(
                     TaskCreateRequest(
@@ -744,22 +782,25 @@ class ConsoleStore:
                     {"run_id": run_id, "round": request.round, "group_id": row["group_id"]},
                 )
                 created.append(result)
-        return created
+        return {"tasks": created, "deferred": deferred}
 
     def retry_errored_trials(self, eval_id: str | None = None) -> list[dict[str, Any]]:
         """Requeue, with the same seed, each evaluation slot whose latest attempt hit an infrastructure
         error (outcome "error"); policy outcomes stay. Without eval_id (the scheduler's sweep) only
-        evaluations with an error in the last 10 minutes are scanned, up to MAX_TRIAL_ATTEMPTS.
-        An explicit eval_id is a manual retry and may exceed that automatic limit."""
+        evaluations with an error in the last 30 minutes are scanned, up to MAX_TRIAL_ATTEMPTS.
+        An explicit eval_id bypasses the automatic cap, backoff, batch limit and circuit breaker."""
+        automatic = eval_id is None
         scope = ("t.eval_id = %s", (eval_id,)) if eval_id else (
             """t.eval_id IN (SELECT eval_id FROM tasks WHERE eval_id IS NOT NULL AND status = 'FAILED'
-                             AND updated_at > CURRENT_TIMESTAMP - interval '10 minutes')""", ())
+                             AND updated_at > CURRENT_TIMESTAMP - interval '30 minutes')""", ())
         created = []
         with self.connection.transaction():
+            if automatic and self._infrastructure_circuit_open():
+                return []
             rows = self.connection.execute(
                 f"""
                 SELECT t.eval_id, t.task_type, t.instruction, t.app_image, t.policy_version, t.max_steps,
-                       t.temperature, t.seed, t.runtime_backend, t.status, e.result
+                       t.temperature, t.seed, t.runtime_backend, t.status, t.updated_at, e.result
                 FROM tasks AS t JOIN episodes AS e ON e.task_id = t.task_id
                 WHERE {scope[0]}
                 ORDER BY t.created_at
@@ -775,8 +816,11 @@ class ConsoleStore:
                 attempts[slot] = attempts.get(slot, 0) + 1
             tasks = TaskStore(self.connection)
             for slot, row in latest.items():
-                if ((eval_id is None and attempts[slot] >= MAX_TRIAL_ATTEMPTS)
-                        or trial_outcome(row["status"], row["result"]) != "error"):
+                if trial_outcome(row["status"], row["result"]) != "error":
+                    continue
+                if automatic and (
+                        attempts[slot] >= MAX_TRIAL_ATTEMPTS or len(created) >= AUTOMATIC_RETRY_BATCH
+                        or not _retry_due(row, attempts[slot], slot)):
                     continue
                 result, _ = tasks.create_task(
                     TaskCreateRequest(

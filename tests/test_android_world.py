@@ -19,7 +19,7 @@ class AndroidWorldTest(unittest.TestCase):
 
         task = resolve_android_task("android_world", "android_world:ExpenseDeleteSingle:7")
         self.assertEqual(task.android_world, ("ExpenseDeleteSingle", 7))
-        for bad in ("android_world:SimpleSmsSend:1", "android_world:NoSuchTask:1", "android_world:ExpenseDeleteSingle:x"):
+        for bad in ("android_world:NoSuchTask:1", "android_world:ExpenseDeleteSingle:x"):
             with self.assertRaises(UnsupportedAndroidTask):
                 resolve_android_task("android_world", bad)
 
@@ -32,20 +32,26 @@ class AndroidWorldTest(unittest.TestCase):
         train = [t["app_image"] for t in TASK_SETS["android_world-train"]["tasks"]]
         evaluation = [t["app_image"] for t in TASK_SETS["android_world-eval"]["tasks"]]
         names = lambda images: sorted(image.split(":")[1] for image in images)
-        from alvarezgui.node_agent.android_world_tasks import DEGENERATE_TASKS, EASY_TASKS, EVAL_GOALS
-        # Both splits carry every preflighted task; the degenerate ones are in neither.
-        # System{Wifi,Bluetooth}TurnOff are 0/46 all-time with progress 0.00 while their "on" mirrors
-        # score 17/17 and 7/16, and a captured final screen shows the toggle already off -- the check
-        # cannot be satisfied, so those trials are constant-zero reward, not hard examples.
-        self.assertEqual(names(train), sorted(set(EVAL_GOALS) - DEGENERATE_TASKS))
-        self.assertEqual(names(evaluation), sorted(set(EVAL_GOALS) - DEGENERATE_TASKS))
-        self.assertFalse(DEGENERATE_TASKS & EASY_TASKS)  # an easy set may not promise an impossible task
-        from alvarezgui.node_agent.android_world_tasks import EASY_TASKS
+        from alvarezgui.node_agent.android_world_tasks import EASY_TASKS, EVAL_GOALS, NOOP_EVAL_TASKS, DOCKER_TASKS
+        # Operation splits exclude no-op and device-backed tasks; each has an independent set.
+        operation_tasks = sorted(set(EVAL_GOALS) - NOOP_EVAL_TASKS - DOCKER_TASKS)
+        self.assertEqual(names(train), operation_tasks)
+        self.assertEqual(names(evaluation), operation_tasks)
+        self.assertEqual(len(evaluation), 100)
+        docker_train = [t["app_image"] for t in TASK_SETS["android_world-docker-emulator-train"]["tasks"]]
+        docker_eval = [t["app_image"] for t in TASK_SETS["android_world-docker-emulator-eval"]["tasks"]]
+        self.assertEqual(names(docker_train), sorted(DOCKER_TASKS))
+        self.assertEqual(names(docker_eval), sorted(DOCKER_TASKS))
+        self.assertEqual(len(docker_eval), 9)
+        self.assertFalse(set(docker_train) & set(docker_eval))
+        noop = [t["app_image"] for t in TASK_SETS["android_world-eval-noop"]["tasks"]]
+        self.assertEqual(names(noop), sorted(NOOP_EVAL_TASKS))
+        self.assertFalse(set(noop) & set(train))
         easy = [t["app_image"] for t in TASK_SETS["android_world-eval-easy"]["tasks"]]
         self.assertEqual(names(easy), sorted(EASY_TASKS))  # every easy task is preflighted
         self.assertTrue(set(easy) < set(evaluation))  # same seed: scores compare with the full set
-        self.assertTrue(set(EVAL_GOALS) < set(SUPPORTED_TASKS))
-        self.assertFalse([n for n in EVAL_GOALS if n.endswith("Verify")])
+        self.assertEqual(set(EVAL_GOALS), set(SUPPORTED_TASKS))
+        self.assertEqual({n for n in EVAL_GOALS if n.endswith("Verify")}, NOOP_EVAL_TASKS)
         self.assertFalse(set(train) & set(evaluation))
         config = TrainingConfig(train_set="android_world-train", eval_set="android_world-eval", tasks_per_round=8)
         TrainingConfig(**config.model_dump())
@@ -57,6 +63,161 @@ class AndroidWorldTest(unittest.TestCase):
         self.assertEqual(first, default_instruction("android_world", "android_world:ExpenseDeleteSingle:1"))
         self.assertTrue(first.startswith("Delete the following expenses"))
         self.assertIn('"answer"', first)
+
+    def test_docker_instruction_matches_official_suite_seed(self) -> None:
+        from android_world import suite_utils
+        from alvarezgui.node_agent.android_world_tasks import format_instruction, instruction, task_registry
+
+        suite = suite_utils.create_suite(task_registry(), n_task_combinations=1, seed=42)
+        self.assertEqual(instruction("SimpleSmsSend", 42), format_instruction(suite["SimpleSmsSend"][0].goal))
+
+    def test_non_emulator_rejects_device_backed_task(self) -> None:
+        from alvarezgui.node_agent.android import AndroidRuntime
+        from alvarezgui.node_agent.android_tasks import resolve_android_task
+        from alvarezgui.node_agent.runtime import InvalidStateError
+
+        runtime = AndroidRuntime(SimpleNamespace(api_timeout=1, android_world_emulator=False))
+        task = resolve_android_task("android_world", "android_world:SimpleSmsSend:42")
+        with self.assertRaisesRegex(InvalidStateError, "requires Docker/Emulator"):
+            runtime._initialize_android_world("s", task)
+
+    def test_aosp_package_mapping_covers_launch_and_open_app_oracle(self) -> None:
+        from android_world.env import adb_utils
+        from android_world.task_evals.single import system
+        from alvarezgui.node_agent import android_world_env  # noqa: F401
+
+        self.assertEqual(adb_utils.get_adb_activity("clock"), "com.android.deskclock/.DeskClock")
+        self.assertEqual(adb_utils.get_adb_activity("contacts"), "com.android.contacts/.activities.PeopleActivity")
+        self.assertEqual(adb_utils.get_adb_activity("files"), "com.android.documentsui/.LauncherActivity")
+        self.assertEqual(adb_utils.get_adb_activity("chrome"),
+                         "org.chromium.webview_shell/.WebViewBrowserActivity")
+        self.assertEqual(set(system._APP_NAME_TO_PACKAGE_NAME), {"camera", "clock", "contacts", "settings"})
+        self.assertEqual(system.OpenAppTaskEval.app_names, ())
+
+    def test_clock_paused_setup_opens_the_stopwatch_tab(self) -> None:
+        from android_world.task_evals.single import clock
+        from alvarezgui.node_agent import android_world_env
+
+        task = clock.ClockStopWatchPausedVerify({})
+        env = SimpleNamespace(controller=object())
+        with patch.object(android_world_env, "_original_clock_paused_initialize") as initialize, \
+             patch("android_world.env.adb_utils.launch_app") as launch, \
+             patch("android_world.env.actuation.find_and_click_element") as click, \
+             patch("alvarezgui.node_agent.android_world_env.time.sleep"):
+            task.initialize_task(env)
+        initialize.assert_called_once_with(task, env)
+        launch.assert_called_once_with("clock", env.controller)
+        click.assert_called_once_with("Stopwatch", env.controller)
+        self.assertEqual(clock.ClockStopWatchPausedVerify.app_names, ())
+        from android_world.env.representation_utils import UIElement
+        elements = [UIElement(content_description="Start"), UIElement(text="STOPWATCH"),
+                    UIElement(content_description="Stopwatch")]
+        self.assertTrue(clock._is_stopwatch_paused(elements, "com.android.deskclock/.DeskClock"))
+        self.assertFalse(clock._is_stopwatch_paused(elements[:2], "com.android.deskclock/.DeskClock"))
+
+    def test_clock_running_accepts_aosp_text_labels(self) -> None:
+        from android_world.env.representation_utils import UIElement
+        from android_world.task_evals.single import clock
+        from alvarezgui.node_agent import android_world_env  # noqa: F401
+
+        elements = [UIElement(content_description="Pause"), UIElement(text="LAP")]
+        self.assertTrue(clock._is_stopwatch_running(elements, "com.android.deskclock/.DeskClock"))
+        self.assertFalse(clock._is_stopwatch_running(elements[:1], "com.android.deskclock/.DeskClock"))
+
+    def test_clock_running_uses_aosp_live_runnable_when_ui_dump_is_stale(self) -> None:
+        from android_world.task_evals.single import clock
+        from alvarezgui.node_agent import android_world_env
+
+        task = clock.ClockStopWatchRunning({})
+        task.initialized = True
+        env = SimpleNamespace(controller=SimpleNamespace(_env=object()))
+        response = SimpleNamespace(generic=SimpleNamespace(output=b"StopwatchFragment$TimeUpdateRunnable"))
+        with patch("android_world.env.adb_utils.get_current_activity",
+                   return_value=("com.android.deskclock/.DeskClock", "")), \
+             patch.object(android_world_env.adb_utils, "issue_generic_request", return_value=response), \
+             patch.object(android_world_env, "_original_clock_running_success", return_value=0.0) as original:
+            self.assertEqual(task.is_successful(env), 1.0)
+            original.assert_not_called()
+
+    def test_webview_browser_opens_an_app_owned_copy_of_the_seeded_html(self) -> None:
+        from android_world.task_evals.single import browser
+        from alvarezgui.node_agent import android_world_env
+
+        task = browser.BrowserMaze({"browser_task_seed": 1})
+        env = SimpleNamespace(controller=object())
+        with patch.object(android_world_env, "_original_browser_initialize") as initialize, \
+             patch.object(android_world_env.adb_utils, "grant_permissions") as grant, \
+             patch.object(android_world_env.adb_utils, "issue_generic_request") as request:
+            task.initialize_task(env)
+        initialize.assert_called_once_with(task, env)
+        self.assertIn("android.permission.READ_EXTERNAL_STORAGE",
+                      [call.args[1] for call in grant.call_args_list])
+        script = request.call_args_list[0].args[0][1]
+        self.assertIn("cp /storage/emulated/0/Download/task.html", script)
+        self.assertIn("chown -R $(stat -c %u:%g", script)
+        self.assertEqual(request.call_args_list[-1].args[0][-1],
+                         "file:///data/data/org.chromium.webview_shell/files/task.html")
+
+    def test_webview_browser_preserves_the_success_oracle(self) -> None:
+        from android_world.task_evals.single import browser
+        from alvarezgui.node_agent import android_world_env
+
+        task = browser.BrowserMaze({"browser_task_seed": 1})
+        task.initialized = True
+        states = iter([SimpleNamespace(ui_elements=[SimpleNamespace(text="")]),
+                       SimpleNamespace(ui_elements=[SimpleNamespace(text="Success!")])])
+        env = SimpleNamespace(controller=SimpleNamespace(_env=object()), get_state=lambda: next(states))
+        with patch("android_world.env.adb_utils.get_current_activity",
+                   return_value=("org.chromium.webview_shell/.WebViewBrowserActivity", "")), \
+             patch.object(android_world_env.adb_utils, "issue_generic_request") as refresh, \
+             patch.object(android_world_env.time, "sleep"):
+            self.assertEqual(task.is_successful(env), 1.0)
+            env.get_state = lambda: SimpleNamespace(ui_elements=[SimpleNamespace(text="Try again")])
+            with patch.object(android_world_env.time, "monotonic", side_effect=[0, 6]), \
+                 patch.object(android_world_env.time, "sleep"):
+                self.assertEqual(task.is_successful(env), 0.0)
+        self.assertEqual(refresh.call_args_list[0].args[0],
+                         "shell rm -f /sdcard/window_dump.xml")
+
+    def test_clipper_setup_only_tolerates_the_absent_ok_button(self) -> None:
+        from android_world.env.setup_device import apps
+        from alvarezgui.node_agent import android_world_env
+
+        with patch.object(android_world_env, "_original_clipper_setup",
+                          side_effect=ValueError('Target text "OK" not found.')):
+            apps.ClipperApp.setup(object())
+        with patch.object(android_world_env, "_original_clipper_setup", side_effect=ValueError("broken")):
+            with self.assertRaisesRegex(ValueError, "broken"):
+                apps.ClipperApp.setup(object())
+
+    def test_contact_draft_oracle_uses_uiautomator_fields_and_hints(self) -> None:
+        from android_world.env import representation_utils
+        from android_world.task_evals.single import contacts
+        from alvarezgui.node_agent import android_world_env  # noqa: F401
+
+        xml = ("<hierarchy><node><node resource-id='first' text='Bob' hint='First name' "
+               "bounds='[0,0][1,1]'/></node></hierarchy>")
+        self.assertEqual(representation_utils.xml_dump_to_ui_elements(xml)[1].hint_text, "First name")
+        task = contacts.ContactsNewContactDraft({"first": "Bob", "last": "Brown",
+                                                 "phone": "143-229-6711", "phone_label": "Home"})
+        task.initialized = True
+        elements = [
+            SimpleNamespace(text="Bob", hint_text="First name", content_description=None),
+            SimpleNamespace(text="Brown", hint_text="Last name", content_description=None),
+            SimpleNamespace(text="143-229-6711", hint_text="Phone", content_description=None),
+            SimpleNamespace(text="Home", hint_text=None, content_description="Home Phone"),
+        ]
+        env = SimpleNamespace(get_state=lambda: SimpleNamespace(ui_elements=elements))
+        self.assertEqual(task.is_successful(env), 1.0)
+        elements[1].text = "Wrong"
+        self.assertEqual(task.is_successful(env), 0.0)
+
+    def test_constrained_recipe_always_has_a_target(self) -> None:
+        from alvarezgui.node_agent.android_world_tasks import EVAL_SEEDS, instantiate
+
+        task = instantiate("RecipeDeleteMultipleRecipesWithConstraint", EVAL_SEEDS.start)
+        self.assertTrue(task.params["row_objects"])
+        self.assertEqual(task.goal, instantiate("RecipeDeleteMultipleRecipesWithConstraint", EVAL_SEEDS.start).goal)
 
     def test_seeded_setup_matches_parallel_prompts_and_restores_random(self) -> None:
         from concurrent.futures import ThreadPoolExecutor
@@ -186,6 +347,22 @@ class AndroidWorldTest(unittest.TestCase):
             AdbCommand(run, 5, reconnect=lambda: reconnects.append(1)).execute_command(["root"])
         self.assertEqual(calls, [["root"], ["shell", "whoami"], ["reconnect"], ["shell", "whoami"]])
         self.assertEqual(reconnects, [1])  # full disconnect + connect alongside `adb reconnect`
+
+    def test_make_env_retries_an_offline_adb_transport(self) -> None:
+        from alvarezgui.node_agent import android_world_env
+
+        calls = []
+        def run(args, timeout=None, input=None):
+            calls.append(args)
+            output = b"error: device offline" if len(calls) == 1 else b"root"
+            return subprocess.CompletedProcess(args, 1 if len(calls) == 1 else 0, output, b"")
+
+        reconnects = []
+        with patch("android_world.env.adb_utils.set_root_if_needed"):
+            env = android_world_env.make_env(run, 5, reconnect=lambda: reconnects.append(1))
+        self.assertEqual(env.controller._env._adb.execute_command(["shell", "whoami"]), b"root")
+        self.assertEqual(calls, [["shell", "whoami"]] * 2)
+        self.assertEqual(reconnects, [1])
 
     def test_ui_dump_waits_out_an_empty_hierarchy_then_fails_clearly(self) -> None:
         from alvarezgui.node_agent import android_world_env

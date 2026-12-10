@@ -158,12 +158,15 @@ class AndroidTaskTest(unittest.TestCase):
         runtime._adb, runtime._screen_bridge_request = Mock(), Mock()
         runtime._screen_sizes["test"] = (1080, 2400)
         runtime.execute("test", {"type": "tap", "x": 500, "y": 500})
-        runtime._adb.assert_called_once_with("test", "shell", "input", "tap", "540", "1200")
+        runtime._adb.assert_called_once_with(
+            "test", "shell", "input", "swipe", "540", "1200", "540", "1200", "100"
+        )
         runtime._screen_bridge_request.assert_not_called()
         runtime._screen_sizes["test"] = (720, 1280)
         runtime.execute("test", {"type": "tap", "x": 500, "y": 500})
         runtime._screen_bridge_request.assert_called_once_with(
-            "POST", "/input", {"action": "tap", "x": 360, "y": 640}, sandbox_id="test")
+            "POST", "/input", {"action": "swipe", "x1": 360, "y1": 640,
+                               "x2": 360, "y2": 640, "duration": 100}, sandbox_id="test")
 
     def test_runtime_checks_model_canvas_before_scaling_without_guessing_offsets(self) -> None:
         runtime = AndroidRuntime(SimpleNamespace(network_enabled=False, api_timeout=0))
@@ -176,7 +179,7 @@ class AndroidTaskTest(unittest.TestCase):
                 runtime._screen_sizes["test"] = (width, height)
                 result = runtime.execute("test", ACTIONS["left"])
                 self.assertFalse(result["reward"]["invalid_action"])
-                runtime._adb.assert_called_with("test", "shell", "input", "tap", x, y)
+                runtime._adb.assert_called_with("test", "shell", "input", "swipe", x, y, x, y, "100")
                 runtime._adb.reset_mock()
                 result = runtime.execute("test", {"type": "tap", "x": 500, "y": 502})
                 self.assertTrue(result["reward"]["invalid_action"])

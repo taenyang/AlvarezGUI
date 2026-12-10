@@ -348,7 +348,8 @@ class DockerAndroidRuntimeTest(unittest.TestCase):
 
             for action, expected in (
                 # Normalized 0..999 coordinates mapped onto the 720x1280 screenshot.
-                ({"type": "tap", "x": 500, "y": 500}, ("shell", "input", "tap", "360", "640")),
+                ({"type": "tap", "x": 500, "y": 500},
+                 ("shell", "input", "swipe", "360", "640", "360", "640", "100")),
                 (
                     {"type": "swipe", "x1": 0, "y1": 250, "x2": 500, "y2": 750, "duration_ms": 5},
                     ("shell", "input", "swipe", "0", "320", "360", "960", "5"),

@@ -5,6 +5,30 @@ from alvarezgui.node_agent.runtime import Runtime
 
 
 def runtime_from_settings(settings: Settings) -> Runtime:
+    if settings.runtime_backend == "docker_emulator":
+        from alvarezgui.node_agent.docker_emulator import (
+            DockerEmulatorConfig, DockerEmulatorRuntime, DockerEmulatorSlot,
+        )
+
+        slots = []
+        for raw in settings.docker_emulator_slots.split(","):
+            if raw.strip():
+                container, separator, url = raw.strip().partition("=")
+                if not separator or not container or not url:
+                    raise ValueError("Emulator slots must look like container=http://127.0.0.1:5000")
+                slots.append(DockerEmulatorSlot(container, url))
+        return DockerEmulatorRuntime(
+            DockerEmulatorConfig(
+                binary=settings.docker_binary,
+                state_dir=settings.data_dir,
+                container_name=settings.docker_emulator_container,
+                base_url=settings.docker_emulator_url,
+                slots=tuple(slots),
+                api_timeout=settings.lifecycle_timeout_seconds,
+                guest_ready_timeout=settings.docker_startup_timeout_seconds,
+                android_world_screen=settings.android_world_screen,
+            )
+        )
     if settings.runtime_backend == "docker":
         from alvarezgui.node_agent.docker import DockerAndroidRuntime, DockerConfig
 
@@ -47,6 +71,7 @@ def runtime_from_settings(settings: Settings) -> Runtime:
             ip_binary=settings.firecracker_ip_binary,
             guest_adb_port=settings.guest_adb_port,
             guest_screen_bridge_port=settings.guest_screen_bridge_port,
+            console_port=settings.console_port,
             shopping_fixture_url=settings.shopping_fixture_url,
             sokoban_fixture_url=settings.sokoban_fixture_url,
             adb_binary=settings.adb_binary,

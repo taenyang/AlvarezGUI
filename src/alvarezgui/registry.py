@@ -136,6 +136,7 @@ class TrainingConfig(BaseModel):
     loss_normalization_constant: int | None = Field(default=None, ge=1, le=1000)  # None: max_steps
     step_advantage_omega: float | None = Field(default=None, ge=0, le=10)  # GiGPO step term; 0 turns it off
     step_advantage_gamma: float | None = Field(default=None, gt=0, le=1)
+    credit_assignment: Literal["local"] | None = None  # local step penalties; None preserves terminal-return credit
     invalid_output_reward: float = Field(default=-0.2, ge=-1, le=0)
     # Extra group-size samples for an all-equal group; zero preserves the original one-shot rollout.
     mixed_group_resamples: int = Field(default=0, ge=0, le=3)
@@ -184,7 +185,7 @@ class TrainingRunRequest(BaseModel):
     dataset_version: str | None = Field(default=None, min_length=1)
     environment_version: str = Field(min_length=1)
     reward_version: str = Field(min_length=1)
-    runtime_backend: Literal["firecracker", "docker"] = "firecracker"
+    runtime_backend: Literal["firecracker", "docker", "docker_emulator"] = "firecracker"
     config: TrainingConfig = Field(default_factory=TrainingConfig)
 
     @model_validator(mode="after")
@@ -201,7 +202,8 @@ class TrainingRunRequest(BaseModel):
         if self.config.train_merger_mlp and self.config.finetuning_method != "lora":
             raise ValueError("train_merger_mlp requires LoRA")
         components = ("advantage_std", "drop_zero_variance_groups", "overlong", "loss_normalization",
-                      "loss_normalization_constant", "step_advantage_omega", "step_advantage_gamma")
+                      "loss_normalization_constant", "step_advantage_omega", "step_advantage_gamma",
+                      "credit_assignment")
         if self.algorithm == "sft" and any(getattr(self.config, name) is not None for name in components):
             raise ValueError("policy-algorithm components apply only to grpo, dapo, dr_grpo and gigpo")
         if self.algorithm == "sft" and (self.config.mixed_group_resamples or self.config.stuck_penalty):
@@ -401,7 +403,7 @@ class RegistryStore:
                        (SELECT source FROM datasets d WHERE d.dataset_version = training_runs.dataset_version)
                            AS dataset_source
                 FROM training_runs
-                WHERE status = 'QUEUED' AND runtime_backend IN ('firecracker', 'docker')
+                WHERE status = 'QUEUED' AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator')
                   AND config->>'accelerator' = 'h800'
                 ORDER BY created_at, run_id
                 FOR UPDATE SKIP LOCKED
@@ -444,7 +446,7 @@ class RegistryStore:
                 UPDATE training_runs
                 SET status = %s, metrics = %s, checkpoint_uri = %s,
                     updated_at = CURRENT_TIMESTAMP
-                WHERE run_id = %s AND runtime_backend IN ('firecracker', 'docker') AND status = 'RUNNING'
+                WHERE run_id = %s AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator') AND status = 'RUNNING'
                 """,
                 (status, Json(metrics), checkpoint_uri, run_id),
             )
@@ -470,7 +472,7 @@ class RegistryStore:
             row = self.connection.execute(
                 """
                 UPDATE training_runs SET status = 'CANCELED', updated_at = CURRENT_TIMESTAMP
-                WHERE run_id = %s AND runtime_backend IN ('firecracker', 'docker')
+                WHERE run_id = %s AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator')
                   AND status IN ('QUEUED', 'RUNNING')
                 RETURNING status
                 """,
@@ -580,9 +582,10 @@ class RegistryStore:
             training_run_ids = self._model_training_run_ids(version, model["checkpoint_uri"])
             evaluation_ids = self._model_evaluation_ids(version)
             references = self._model_references(version, model["checkpoint_uri"])
-            if references:
+            blocking = {name: count for name, count in references.items() if name != "shared_checkpoint"}
+            if blocking:
                 cascadeable = {"training_runs", "evaluations", "tasks"}
-                if not cascade_training_runs or not set(references) <= cascadeable:
+                if not cascade_training_runs or not set(blocking) <= cascadeable:
                     raise ModelInUseError(references, training_run_ids, evaluation_ids)
                 self._delete_model_evaluations(version, evaluation_ids, training_run_ids)
                 self._delete_model_tasks(version, training_run_ids, evaluation_ids)
@@ -599,15 +602,17 @@ class RegistryStore:
                         )
                     self._delete_training_run(run_id)
                 references = self._model_references(version, model["checkpoint_uri"])
-                if references:
+                blocking = {name: count for name, count in references.items() if name != "shared_checkpoint"}
+                if blocking:
                     raise ModelInUseError(
                         references,
                         self._model_training_run_ids(version, model["checkpoint_uri"]),
                         self._model_evaluation_ids(version),
                     )
+            shared_checkpoint = bool(references.get("shared_checkpoint"))
             checkpoint = (
                 None
-                if checkpoint_cleanup is not None
+                if checkpoint_cleanup is not None or shared_checkpoint
                 else _managed_checkpoint_path(model["checkpoint_uri"], checkpoint_root)
             )
             if model["status"] != "RETIRED":
@@ -618,7 +623,7 @@ class RegistryStore:
 
         try:
             checkpoint_deleted = False
-            if checkpoint_cleanup is not None and model["checkpoint_uri"] is not None:
+            if checkpoint_cleanup is not None and model["checkpoint_uri"] is not None and not shared_checkpoint:
                 checkpoint_deleted = checkpoint_cleanup(version)
             elif checkpoint is not None and checkpoint.exists():
                 if checkpoint.is_dir():
@@ -644,7 +649,8 @@ class RegistryStore:
             if current["status"] != "RETIRED":
                 raise ModelInUseError({"model_version": 1})
             references = self._model_references(version, current["checkpoint_uri"])
-            if references:
+            blocking = {name: count for name, count in references.items() if name != "shared_checkpoint"}
+            if blocking:
                 raise ModelInUseError(references)
             self.connection.execute("DELETE FROM model_versions WHERE version = %s", (version,))
         return {"version": version, "deleted": True, "checkpoint_deleted": checkpoint_deleted}

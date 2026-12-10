@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import re
 import shlex
@@ -138,6 +139,9 @@ class AndroidRuntime:
 
         self._tasks.pop(sandbox_id, None)
         self._android_world.pop(sandbox_id, None)
+        if (task.android_world[0] in android_world_tasks.DOCKER_TASKS
+                and not getattr(self.config, "android_world_emulator", False)):
+            raise InvalidStateError(f"task requires Docker/Emulator: {task.android_world[0]}")
         env = android_world_env.make_env(
             lambda args, timeout=None, input=None: self._adb_run(sandbox_id, args, timeout, input),
             self.config.api_timeout,
@@ -282,7 +286,10 @@ class AndroidRuntime:
         if action_type in {"tap", "swipe", "text", "back"} and use_bridge:
             bridge_action: dict[str, Any]
             if action_type == "tap":
-                bridge_action = {"action": "tap", "x": action["x"], "y": action["y"]}
+                bridge_action = {
+                    "action": "swipe", "x1": action["x"], "y1": action["y"],
+                    "x2": action["x"], "y2": action["y"], "duration": 100,
+                }
             elif action_type == "swipe":
                 bridge_action = {
                     "action": "swipe",
@@ -306,7 +313,9 @@ class AndroidRuntime:
                     reward["reward_version"] = "android-world-v1"
                 return {"done": False, "reward": reward}
         elif action_type == "tap":
-            self._adb(sandbox_id, "shell", "input", "tap", str(action["x"]), str(action["y"]))
+            # Redroid can drop zero-duration `input tap`; a 100 ms stationary swipe is a reliable tap.
+            x, y = str(action["x"]), str(action["y"])
+            self._adb(sandbox_id, "shell", "input", "swipe", x, y, x, y, "100")
         elif action_type == "swipe":
             self._adb(
                 sandbox_id,
@@ -373,6 +382,63 @@ class AndroidRuntime:
         if action_type == "terminate":
             raise RuntimeOperationError("Android task was not initialized")
         return {"done": False, "reward": _reward(0.0, False)}
+
+    def phone_agent_host(self, sandbox_id: str) -> str:
+        """Host name the guest can use for the control plane (Docker default)."""
+        del sandbox_id
+        if hasattr(self.config, "fixture_host"):
+            return self.config.fixture_host
+        return self.config.network_host_ip
+
+    def shell(self, sandbox_id: str, *args: str, timeout: float | None = None) -> bytes:
+        """Run a trusted control-plane ADB command (Device Lab APK provisioning)."""
+        return self._adb(sandbox_id, "shell", *args, timeout=timeout)
+
+    def install_apk(self, sandbox_id: str, payload: bytes, package_name: str | None = None) -> None:
+        """Stream an APK to pm; the adb client container cannot see host-local files."""
+        if not payload:
+            raise ValueError("APK payload must not be empty")
+        remote = "/data/local/tmp/alvarez-phone-agent.apk"
+
+        def run(args: list[str], data: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+            return self._adb_run(sandbox_id, args, timeout=120, input=data)
+
+        try:
+            written = run(["shell", f"cat > {remote}"], payload)
+            size = run(["shell", f"wc -c < {remote}"])
+            if written.returncode or size.returncode or size.stdout.strip() != str(len(payload)).encode():
+                # The Firecracker adb wrapper uses docker exec without -i; stream small chunks instead.
+                encoded = base64.b64encode(payload).decode()
+                staging = remote + ".b64"
+                if run(["shell", f"rm -f {staging}"]).returncode:
+                    raise RuntimeOperationError("APK upload failed")
+                for start in range(0, len(encoded), 30000):
+                    chunk = encoded[start:start + 30000]
+                    if run(["shell", f"echo -n {chunk} >> {staging}"]).returncode:
+                        raise RuntimeOperationError("APK upload failed")
+                if run(["shell", f"base64 -d {staging} > {remote} && rm {staging}"]).returncode:
+                    raise RuntimeOperationError("APK upload failed")
+                size = run(["shell", f"wc -c < {remote}"])
+                if size.returncode:
+                    raise RuntimeOperationError("APK upload failed")
+            if size.stdout.strip() != str(len(payload)).encode():
+                raise RuntimeOperationError("APK upload size mismatch")
+            installed = run(["shell", "pm", "install", "-r", remote])
+            output = installed.stdout + installed.stderr
+            if b"INSTALL_FAILED_UPDATE_INCOMPATIBLE" in output and package_name is not None:
+                # Rebuilt debug APKs can have a new key; Device Lab injects all required state again.
+                uninstalled = run(["shell", "pm", "uninstall", package_name])
+                if uninstalled.returncode:
+                    raise RuntimeOperationError("APK signature changed and old package could not be removed")
+                installed = run(["shell", "pm", "install", "-r", remote])
+                output = installed.stdout + installed.stderr
+            if installed.returncode or b"Success" not in output:
+                detail = output.decode(errors="replace").strip()[:300]
+                raise RuntimeOperationError(f"APK install failed: {detail}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeOperationError("APK install command failed") from exc
+        finally:
+            run(["shell", "rm", "-f", remote])
 
     def _task_state(
         self, sandbox_id: str, task: AndroidTask

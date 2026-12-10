@@ -1213,9 +1213,20 @@ class H800Launcher:
             return self.advance_single_pod(evaluation, work)
         eval_id = evaluation["eval_id"]
         published = evaluation.get("model_endpoints") or {}
+        active_versions = set(evaluation.get("active_versions") or evaluation["model_versions"])
         for model_work in self.model_dirs(work):
             spec = json.loads((model_work / "spec.json").read_text())
             version, name = spec["model_version"], self.model_pod_name(eval_id, spec["index"])
+            if version not in active_versions:
+                # A model can finish while other models still run. Release only the pod this evaluation started;
+                # a later infrastructure retry makes the version active again and recreates it below.
+                if published.get(version):
+                    self._ignore_missing("PUT", f"/internal/v1/evaluations/{eval_id}/version-endpoint",
+                                         {"model_version": version, "endpoint": None, "token": None})
+                if self.kube("get", "deployment", name, "--ignore-not-found", "-o", "name").strip():
+                    self.kube("delete", "deployment", name, "--ignore-not-found")
+                    log.info("evaluation %s: %s has no trial left; model pod deleted", eval_id, version)
+                continue
             if (model_work / "FAILED").exists():
                 # ponytail: one model's failure fails the whole evaluation, as before; per-model cancellation
                 # would need the control plane to cancel only that version's trials.

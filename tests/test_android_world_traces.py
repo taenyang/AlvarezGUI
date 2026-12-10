@@ -124,6 +124,7 @@ def test_thought_punctuation_is_folded_but_typed_text_is_not():
     from build_teacher_dataset import build, fold
 
     assert fold("I’ll tap “Save” – café → done") == "I'll tap \"Save\" - cafe -> done"
+    assert fold("Success with 3×2×9") == "Success with 3x2x9"
     row = {
         "id": "T:1:0", "episode_id": "T:1", "step_id": 0, "image": "x.png",
         "thought": "I’ll type the café note",

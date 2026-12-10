@@ -1314,18 +1314,8 @@ def train(
                     outputs = model(**batch, use_cache=False)
                     labels = labels.to(outputs.logits.device)  # The last layers' card when the model is split.
                     if algorithm == "sft":
-                        if len(indices) == 1:
-                            # Preserve the original batch-one reduction/numerical path.
-                            shift_logits = outputs.logits[..., :-1, :].contiguous()
-                            shift_labels = labels[..., 1:].contiguous()
-                            loss = torch.nn.functional.cross_entropy(
-                                shift_logits.view(-1, shift_logits.size(-1)),
-                                shift_labels.view(-1), ignore_index=-100,
-                            )
-                            sample_losses = loss.unsqueeze(0)
-                        else:
-                            sample_losses = _sft_sample_losses(torch, outputs.logits, labels)
-                            loss = sample_losses.mean()
+                        sample_losses = _sft_sample_losses(torch, outputs.logits, labels)
+                        loss = sample_losses.mean()
                     else:
                         completion = labels[..., 1:] != -100
                         token_rows = completion.nonzero()[:, 0]
@@ -1473,14 +1463,17 @@ def train(
 def _sft_sample_losses(torch: Any, logits: Any, labels: Any) -> Any:
     """Average assistant-token loss independently for each sample, ignoring padding."""
     shifted_labels = labels[..., 1:].contiguous()
-    counts = (shifted_labels != -100).sum(dim=-1)
+    mask = shifted_labels != -100
+    counts = mask.sum(dim=-1)
     if (counts == 0).any():
         raise DatasetValidationError("each SFT sample must contain an unmasked assistant token")
+    # Do not materialize full-sequence CE activations: screenshot prompts x the 248k vocabulary
+    # cost GBs even though only a few assistant tokens contribute to the loss.
     token_losses = torch.nn.functional.cross_entropy(
-        logits[..., :-1, :].contiguous().view(-1, logits.size(-1)),
-        shifted_labels.view(-1), ignore_index=-100, reduction="none",
-    ).view_as(shifted_labels)
-    return token_losses.sum(dim=-1) / counts
+        logits[..., :-1, :][mask], shifted_labels[mask], reduction="none",
+    )
+    per_sample = torch.zeros(len(counts), device=logits.device, dtype=token_losses.dtype)
+    return per_sample.index_add(0, mask.nonzero()[:, 0], token_losses) / counts
 
 
 def _sample_token_logprobs(torch: Any, logits: Any, labels: Any, temperature: float = 1.0) -> Any:

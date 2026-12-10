@@ -27,6 +27,7 @@ class Scheduler:
         use_node_capacity: bool = False,
     ) -> None:
         self.settings = settings or Settings()
+        self._next_retry_sweep = 0.0
         self.redis = redis_client or client(self.settings)
         self.stream = stream
         self.group = group
@@ -35,9 +36,9 @@ class Scheduler:
         self.use_node_capacity = use_node_capacity
         self.runtime_backends = runtime_backends or (self.settings.runtime_backend,)
         if not self.runtime_backends or any(
-            backend not in {"firecracker", "docker"} for backend in self.runtime_backends
+            backend not in {"firecracker", "docker", "docker_emulator"} for backend in self.runtime_backends
         ):
-            raise ValueError("runtime_backends must contain firecracker and/or docker")
+            raise ValueError("runtime_backends must contain firecracker, docker and/or docker_emulator")
 
     def run_once(self) -> dict[str, Any] | None:
         if self.stream is not None:
@@ -46,16 +47,21 @@ class Scheduler:
             store = TaskStore(connection)
             store.requeue_expired_leases()
             store.requeue_stale_allocating(self.stale_after)
-            ConsoleStore(connection).retry_errored_trials()  # Evaluation trials lost to infrastructure errors.
+            now = time.monotonic()
+            if now >= self._next_retry_sweep:
+                ConsoleStore(connection).retry_errored_trials()
+                self._next_retry_sweep = now + 15  # The per-call batch cap must survive run_until_idle's tight loop.
             nodes = ConsoleStore(connection).list_nodes() if self.use_node_capacity else []
         for backend in self.runtime_backends:
             capacity = self.max_active
             if self.use_node_capacity:
                 role = "microvm" if backend == "firecracker" else "docker"
+                # Redroid and the official Emulator share the docker role but not capacity.
                 capacity = sum(
                     node["capacity"]["sandboxes"]
                     for node in nodes
                     if node["role"] == role and node["status"] == "READY"
+                    and node["resources"].get("runtime_backend", backend) == backend
                     and type(node["capacity"].get("sandboxes")) is int
                     and node["capacity"]["sandboxes"] > 0
                 )

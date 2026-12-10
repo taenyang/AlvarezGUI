@@ -26,7 +26,7 @@ INVALID_OUTPUT_REWARD = -0.2
 # Runtime errors (sandbox, ADB, artifact storage) say nothing about the policy, so a slot is rerun
 # with its seed instead of being dropped from the group baseline.
 # ponytail: fixed attempt count, make it a TrainingConfig knob if runs need different budgets.
-MAX_ROLLOUT_ATTEMPTS = 3
+MAX_ROLLOUT_ATTEMPTS = 6
 # Parallel screenshot downloads when building a round's rows; one at a time took ~53 ms each (760 in 40 s).
 DOWNLOAD_THREADS = 16
 STUCK_REPEATS = 3
@@ -178,22 +178,46 @@ def step_advantages(rollouts: list[dict[str, Any]], algorithm: str, max_steps: i
     each algorithm's normalization. Steps without model output (fixture setup) are not trainable.
     ``config`` overrides the algorithm's components (see ALGORITHM_PRESETS)."""
     c = policy_components(algorithm, {"max_steps": max_steps, **(config or {})})
+    local = (config or {}).get("credit_assignment") == "local"
     scored = [r for r in rollouts if r["outcome"] in SCORED_OUTCOMES]
     if c["overlong"] == "penalty":
         scored = [{**r, "reward_total": c["overlong_penalty"]} if r["outcome"] == "max_steps" else r for r in scored]
-    if c["drop_zero_variance_groups"]:
+    if c["drop_zero_variance_groups"] and not local:
         # An equal-reward group has zero advantage; drop it before the step count so its steps do not
         # dilute the normalization of the rest (without this, rows() still skips its zero-advantage steps).
         rewards: dict[str, set[float]] = {}
         for rollout in scored:
-            rewards.setdefault(rollout["group_id"], set()).add(rollout["reward_total"])
+            # Invalid-output shaping must not turn a wholly unsuccessful group into a "mixed" one.
+            rewards.setdefault(rollout["group_id"], set()).add(max(0.0, rollout["reward_total"]))
         scored = [r for r in scored if len(rewards[r["group_id"]]) > 1]
     baseline = episode_advantages(scored, std=c["advantage_std"])
-    if c["overlong"] == "mask":
+    if c["overlong"] == "mask" and not local:
         # Overlong filtering: a rollout cut off at max_steps is not trained, but it stays in the baseline
         # above (its reward is a real observation of the policy).
         scored = [r for r in scored if r["outcome"] != "max_steps"]
     trainable = {r["episode_id"]: [s for s in r.get("step_records", []) if s.get("model_output")] for r in scored}
+    stuck_penalty = float((config or {}).get("stuck_penalty", 0.0))
+    repeated = {rollout["episode_id"]: stuck_steps(rollout) for rollout in scored} if stuck_penalty or local else {}
+    if local:
+        # Keep only causally local steps: successes minus verified loops, or failure's invalid/terminate/stuck steps.
+        # Empty groups therefore cost no forward pass and do not dilute batch-step normalization.
+        for rollout in scored:
+            steps = trainable[rollout["episode_id"]]
+            if rollout["reward_total"] > 0:
+                trainable[rollout["episode_id"]] = [
+                    step for step in steps if step["step_id"] not in repeated[rollout["episode_id"]]]
+                continue
+            local_steps = []
+            for position, step in enumerate(steps):
+                wrong_terminate = (rollout["outcome"] == "unsuccessful" and position == len(steps) - 1
+                                   and (step.get("action") or {}).get("type") == "terminate")
+                stuck = step["step_id"] in repeated[rollout["episode_id"]]
+                invalid = bool((step.get("model_output") or {}).get("invalid"))
+                if c["overlong"] == "mask" and rollout["outcome"] == "max_steps":
+                    wrong_terminate = invalid = False
+                if wrong_terminate or stuck or invalid:
+                    local_steps.append(step)
+            trainable[rollout["episode_id"]] = local_steps
     step_count = sum(len(steps) for steps in trainable.values())
     if not step_count:
         return {}
@@ -216,8 +240,7 @@ def step_advantages(rollouts: list[dict[str, Any]], algorithm: str, max_steps: i
                 for key in members:
                     step_relative[key] = returns[key] - mean
     rollout_count = sum(1 for steps in trainable.values() if steps)
-    stuck_penalty = float((config or {}).get("stuck_penalty", 0.0))
-    repeated = {rollout["episode_id"]: stuck_steps(rollout) for rollout in scored} if stuck_penalty else {}
+    invalid_reward = float((config or {}).get("invalid_output_reward", INVALID_OUTPUT_REWARD))
     result: dict[tuple[str, int], tuple[float, float]] = {}
     for rollout in scored:
         steps = trainable[rollout["episode_id"]]
@@ -226,11 +249,24 @@ def step_advantages(rollouts: list[dict[str, Any]], algorithm: str, max_steps: i
             weight = {"per_rollout": lambda: 1 / (len(steps) * rollout_count),
                       "batch_steps": lambda: 1 / step_count,
                       "constant": lambda: 1 / (c["loss_normalization_constant"] * rollout_count)}[c["loss_normalization"]]()
-            # Never dilute a successful trajectory. In an all-failed group only the stuck steps get a
-            # nonzero advantage, so this teaches recovery without inventing a task-progress reward.
-            shaping = stuck_penalty if rollout["outcome"] != "success" and key[1] in repeated.get(key[0], ()) else 0.0
-            result[key] = (baseline[rollout["episode_id"]] + c["step_advantage_omega"] * step_relative.get(key, 0.0)
-                           + shaping, weight)
+            if local and rollout["reward_total"] <= 0:
+                wrong_terminate = (rollout["outcome"] == "unsuccessful" and step["step_id"] == steps[-1]["step_id"]
+                                   and (step.get("action") or {}).get("type") == "terminate")
+                invalid = bool((step.get("model_output") or {}).get("invalid"))
+                advantage = ((invalid_reward if wrong_terminate or invalid else 0.0)
+                             + (stuck_penalty if key[1] in repeated.get(key[0], ()) else 0.0))
+            else:
+                # Never dilute a successful trajectory. In an all-failed group only the stuck steps get a
+                # nonzero advantage, so this teaches recovery without inventing a task-progress reward.
+                shaping = (stuck_penalty if not local and rollout["outcome"] != "success"
+                           and key[1] in repeated.get(key[0], ()) else 0.0)
+                advantage = (baseline[rollout["episode_id"]]
+                             + c["step_advantage_omega"] * step_relative.get(key, 0.0) + shaping)
+            # A penalty for invalid output can make ordinary failure look relatively good when nobody succeeded.
+            # Never reinforce a wholly failed trajectory; partial composite credit (> 0) remains eligible.
+            if rollout["reward_total"] <= 0:
+                advantage = min(0.0, advantage)
+            result[key] = (advantage, weight)
     return result
 
 
@@ -396,7 +432,7 @@ class TrainingAgent:
             scored = [r for r in members if r["outcome"] in SCORED_OUTCOMES]
             generation, remainder = divmod(len(members), group_size)
             if (remainder or not generation or generation > budget or len(scored) != len(members)
-                    or len({r["reward_total"] for r in scored}) > 1):
+                    or len({max(0.0, r["reward_total"]) for r in scored}) > 1):
                 continue
             first = members[0]
             refills.setdefault(generation, []).append({
@@ -433,12 +469,14 @@ class TrainingAgent:
                 rollout["reward_total"] = run.get("config", {}).get("invalid_output_reward", INVALID_OUTPUT_REWARD)
         errors = sum(r["outcome"] == "error" for r in rollouts)
         if errors:
-            retried = self.cp.call("POST", f"/internal/v1/training/runs/{run['run_id']}/rollouts/retry",
-                                   {"round": round_number, "max_attempts": MAX_ROLLOUT_ATTEMPTS})["tasks"]
+            retry = self.cp.call("POST", f"/internal/v1/training/runs/{run['run_id']}/rollouts/retry",
+                                 {"round": round_number, "max_attempts": MAX_ROLLOUT_ATTEMPTS})
+            retried, deferred = retry["tasks"], retry.get("deferred", 0)
             if retried:
                 self.log(run["run_id"], f"round {round_number}: retrying {len(retried)} of {errors} "
                                         "rollouts that hit runtime errors")
-                return None
+            if retried or deferred:
+                return None  # Backoff/circuit breaker: wait, never mistake a delayed retry for an exhausted one.
             self.log(run["run_id"], f"round {round_number}: {errors} rollouts still failed after "
                                     f"{MAX_ROLLOUT_ATTEMPTS} attempts; excluded from training")
         if self.refill_zero_variance_groups(run, round_number, rollouts):

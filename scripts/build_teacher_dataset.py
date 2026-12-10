@@ -36,7 +36,7 @@ from alvarezgui.policy_output import MAX_HISTORY, THOUGHT_MAX_WORDS, parse_polic
 # Typographic punctuation mapped before the NFKD fold below: U+2019 and friends have no decomposition,
 # so "ignore" would delete them outright and turn "I’ll" into "Ill".
 _PUNCTUATION = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"',
-                              "–": "-", "—": "-", "…": "...", "→": "->", "≈": "~"})
+                              "–": "-", "—": "-", "…": "...", "→": "->", "≈": "~", "×": "x"})
 
 
 def fold(thought: str) -> str:

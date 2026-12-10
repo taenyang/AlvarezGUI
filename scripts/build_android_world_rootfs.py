@@ -32,6 +32,9 @@ def required_apps() -> list:
     names = {app for task in supported_tasks() for app in getattr(task_registry()[task], "app_names", ()) or ()}
     # Information-retrieval tasks declare their apps on the proto, not the class.
     names |= {"joplin", "open tracks sports tracker", "tasks", "simple calendar pro"}
+    # These AOSP apps are already in the base image and need no onboarding for their tasks; the
+    # upstream setup clicks Google-only dialogs that AOSP does not show.
+    names -= {"clock", "contacts", "files"}
     apps = [setup.get_app_mapping(name) for name in sorted(names)]
     missing = sorted(name for name, app in zip(sorted(names), apps) if app is None)
     if missing:
@@ -59,7 +62,8 @@ def main(args) -> None:
     try:
         timings["boot_seconds"] = round(time.monotonic() - start, 1)
         env = android_world_env.make_env(
-            lambda a, timeout=None, input=None: runtime._adb_run(SANDBOX, a, timeout, input), 600
+            lambda a, timeout=None, input=None: runtime._adb_run(SANDBOX, a, timeout, input), 600,
+            reconnect=lambda: runtime._adb_reconnect(SANDBOX),
         )
         start = time.monotonic()
         setup.setup_apps(env, tuple(apps))

@@ -74,6 +74,7 @@ class FirecrackerConfig:
     ip_binary: str = "ip"
     guest_adb_port: int = 5555
     guest_screen_bridge_port: int = 8080
+    console_port: int = 8600
     api_timeout: float = 10.0
     guest_ready_timeout: float = 120.0
     snapshot_timeout: float = 120.0
@@ -479,6 +480,10 @@ class FirecrackerAndroidRuntime(AndroidRuntime):
     def capabilities(self) -> Capabilities:
         return Capabilities()
 
+    def phone_agent_host(self, sandbox_id: str) -> str:
+        del sandbox_id
+        return _GUEST_GATEWAY if self.config.network_enabled else self.config.network_host_ip
+
     def _adb_target(self, sandbox_id: str) -> str:
         if self.config.network_enabled:
             port = self._adb_ports.get(sandbox_id, self.config.guest_adb_port)
@@ -616,7 +621,8 @@ class FirecrackerAndroidRuntime(AndroidRuntime):
         gateway, guest = _GUEST_GATEWAY, _GUEST_IP
         adb, bridge = self.config.guest_adb_port, self.config.guest_screen_bridge_port
         fixtures = sorted({urlsplit(url).port or 80
-                           for url in (self.config.shopping_fixture_url, self.config.sokoban_fixture_url)})
+                           for url in (self.config.shopping_fixture_url, self.config.sokoban_fixture_url)}
+                          | {self.config.console_port})
 
         ip = self.config.ip_binary
 

@@ -23,7 +23,7 @@ class TaskCreateRequest(BaseModel):
     priority: int = 5
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     seed: int | None = None
-    runtime_backend: Literal["firecracker", "docker"] = "firecracker"
+    runtime_backend: Literal["firecracker", "docker", "docker_emulator"] = "firecracker"
 
 
 TASK_LINK_FIELDS = ("run_id", "round", "group_id", "eval_id")
@@ -173,7 +173,7 @@ class TaskStore:
             FROM tasks AS t
             JOIN episodes AS e ON e.task_id = t.task_id
             WHERE t.status = 'QUEUED' AND e.status = 'QUEUED'
-              AND t.runtime_backend IN ('firecracker', 'docker')
+              AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator')
               AND NOT EXISTS (
                   -- A trial waits until its model is served: its own evaluation pod, or a
                   -- resident H800 deployment the console put online for this version.
@@ -228,7 +228,7 @@ class TaskStore:
     def count_active(self, runtime_backend: str | None = None) -> int:
         query = (
             "SELECT count(*) AS count FROM tasks "
-            "WHERE runtime_backend IN ('firecracker', 'docker') "
+            "WHERE runtime_backend IN ('firecracker', 'docker', 'docker_emulator') "
             "AND status IN ('ALLOCATING', 'RUNNING_ENV', 'WAITING_MODEL')"
         )
         params: tuple[Any, ...] = ()
@@ -258,7 +258,7 @@ class TaskStore:
                     JOIN episodes AS e ON e.task_id = t.task_id
                     WHERE t.status = 'ALLOCATING'
                       AND e.status = 'ALLOCATING'
-                      AND t.runtime_backend IN ('firecracker', 'docker')
+                      AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator')
                       AND t.sandbox_id IS NULL
                       AND t.updated_at < CURRENT_TIMESTAMP - (%s * INTERVAL '1 second')
                     FOR UPDATE OF t, e
@@ -447,7 +447,7 @@ class TaskStore:
                     FROM tasks AS t
                     JOIN episodes AS e ON e.task_id = t.task_id
                     WHERE t.task_id = %s AND e.episode_id = %s
-                      AND t.runtime_backend IN ('firecracker', 'docker')
+                      AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator')
                       AND t.status = 'RUNNING_ENV'
                       AND e.status = 'RUNNING_ENV'
                 )
@@ -478,7 +478,7 @@ class TaskStore:
                 FROM sandbox_leases AS l
                 JOIN tasks AS t ON t.task_id = l.task_id
                 WHERE l.lease_id = %s AND l.sandbox_id = %s
-                  AND t.runtime_backend IN ('firecracker', 'docker')
+                  AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator')
                   AND expires_at > CURRENT_TIMESTAMP
                 """,
                 (lease_id, sandbox_id),
@@ -494,7 +494,7 @@ class TaskStore:
                 FROM tasks AS t
                 WHERE l.task_id = t.task_id
                   AND l.lease_id = %s AND l.sandbox_id = %s
-                  AND t.runtime_backend IN ('firecracker', 'docker')
+                  AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator')
                   AND l.expires_at > CURRENT_TIMESTAMP
                 """,
                 (ttl.total_seconds(), lease_id, sandbox_id),
@@ -534,7 +534,7 @@ class TaskStore:
                     SET status = 'QUEUED', sandbox_id = NULL,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE task_id = %s
-                      AND runtime_backend IN ('firecracker', 'docker')
+                      AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator')
                       AND status IN ('ALLOCATING', 'RUNNING_ENV', 'WAITING_MODEL')
                     """,
                     (row["task_id"],),
@@ -545,7 +545,7 @@ class TaskStore:
                     SET status = 'QUEUED', updated_at = CURRENT_TIMESTAMP
                     FROM tasks AS t
                     WHERE e.task_id = t.task_id AND e.task_id = %s AND e.episode_id = %s
-                      AND t.runtime_backend IN ('firecracker', 'docker')
+                      AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator')
                       AND e.status IN ('ALLOCATING', 'RUNNING_ENV', 'WAITING_MODEL')
                     """,
                     (row["task_id"], row["episode_id"]),
