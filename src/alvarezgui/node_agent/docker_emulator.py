@@ -170,7 +170,8 @@ class DockerEmulatorRuntime(AndroidRuntime):
         goal = self._request(
             "GET", "/task/goal", params={"task_type": name, "task_idx": 0}, base_url=base_url
         )["goal"]
-        app_names = android_world_tasks.task_registry()[name].app_names
+        # OpenApp lists every candidate app; launching the first (camera) would pre-satisfy the goal.
+        app_names = () if name == "OpenAppTaskEval" else android_world_tasks.task_registry()[name].app_names
         remote = _RemoteTask(self, name, base_url)
         self._android_world[sandbox_id] = (SimpleNamespace(interaction_cache=""), remote)
         self._tasks[sandbox_id] = task

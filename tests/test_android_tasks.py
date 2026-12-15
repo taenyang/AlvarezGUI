@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qsl, urlsplit
 
-from alvarezgui.node_agent.docker import DockerAndroidRuntime, DockerConfig
+from alvarezgui.node_agent.firecracker import FirecrackerAndroidRuntime, FirecrackerConfig
 from alvarezgui.sokoban import DIRECTIONS, load_levels, parse_board, render_board, solve, transition
 
 from alvarezgui.node_agent.android import parse_screen, AndroidRuntime
@@ -236,9 +236,10 @@ class AndroidTaskTest(unittest.TestCase):
                     ):
                         resolver("sokoban", app_image)
 
-    def sokoban_runtime(self, fixture_url: str) -> DockerAndroidRuntime:
-        runtime = DockerAndroidRuntime(DockerConfig(
-            binary="docker", image="android:test", state_dir=Path("/home/unused-test-state"),
+    def sokoban_runtime(self, fixture_url: str) -> FirecrackerAndroidRuntime:
+        unused = Path("/home/unused-test-state")
+        runtime = FirecrackerAndroidRuntime(FirecrackerConfig(
+            binary=unused, kernel_image=unused, rootfs_image=unused, state_dir=unused,
             sokoban_fixture_url=fixture_url, api_timeout=1,
         ))
         runtime._sandboxes["test"] = Sandbox("test", SandboxState.READY, datetime.now(timezone.utc))
@@ -278,7 +279,7 @@ class AndroidTaskTest(unittest.TestCase):
                     ))
                     url = urlsplit(start[-1])
                     self.assertEqual((url.scheme, url.netloc, url.path), (
-                        "http", "host.docker.internal:18090", "/sokoban/",
+                        "http", "192.168.100.1:18090", "/sokoban/",
                     ))
                     expected = [("theme", "light"), ("tag", "a+b"), ("tag", "two")] if query else []
                     if level_id is not None:

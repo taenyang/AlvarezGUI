@@ -22,6 +22,8 @@ class AndroidTask:
     sokoban_level: str | None = None
     # android_world:<TaskName>:<seed>; graded by the task's own is_successful, not package/text.
     android_world: tuple[str, int] | None = None
+    # osworld:<domain>/<example_id>; graded by the task's own evaluator in the runtime.
+    osworld: tuple[str, str] | None = None
     # (width, height, density) the device is set to before the task starts. The fixtures were
     # calibrated on the image's native 720x1280@320, so that stays their default.
     screen: tuple[int, int, int] = (720, 1280, 320)
@@ -96,6 +98,12 @@ def resolve_android_task(task_type: str, app_image: str) -> AndroidTask:
         parsed = parse_app_image(app_image)
         if parsed is not None:
             return AndroidTask(task_kind="android_world", target_package="", android_world=parsed)
+    if task_type == "osworld":
+        from alvarezgui.node_agent.osworld_tasks import parse_app_image
+
+        parsed = parse_app_image(app_image)
+        if parsed is not None:
+            return AndroidTask(task_kind="osworld", target_package="", osworld=parsed)
     raise UnsupportedAndroidTask(
         f"no offline Android task oracle for task_type={task_type!r}, "
         f"app_image={app_image!r}"
@@ -166,7 +174,14 @@ def _android_world_task_sets() -> dict[str, dict[str, Any]]:
     return sets
 
 
+def _osworld_task_sets() -> dict[str, dict[str, Any]]:
+    from alvarezgui.node_agent.osworld_tasks import TASK_SETS as sets
+
+    return sets
+
+
 TASK_SETS.update(_android_world_task_sets())
+TASK_SETS.update(_osworld_task_sets())
 
 
 def sokoban_action_allowed(action: dict[str, Any]) -> bool:
@@ -194,6 +209,10 @@ def default_instruction(task_type: str, app_image: str) -> str:
     if task_type == "sokoban":
         resolve_android_task(task_type, app_image)
         return SOKOBAN_INSTRUCTION
+    if task_type == "osworld":
+        from alvarezgui.node_agent.osworld_tasks import instruction
+
+        return instruction(*resolve_android_task(task_type, app_image).osworld)
     for entry in TASK_CATALOG:
         if entry["task_type"] == task_type and entry["app_image"] == app_image:
             return entry["instruction"]

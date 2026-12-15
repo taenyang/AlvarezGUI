@@ -54,7 +54,7 @@ rollout 的 seed 是 `config.seed + 1000 * round`，每题 group 内每条 rollo
 | 判定 | 任务自带 `is_successful`（AndroidWorld 直接调上游 evaluator；fixture 用前台包或页面文字） |
 | 结果 | `success` / `unsuccessful` / `max_steps` / `invalid_output` / `error` |
 
-`error` 是运行时错误（沙箱、ADB、截图上传），**与策略无关**，所以用同一个 seed 重跑，最多 6 次总尝试。自动重试按 30 秒、1、2、4、5、5 分钟指数退避（±20% jitter），每 15 秒最多放行 5 个；最近 2 分钟有 20 个以上基础设施 error 时全局熔断，暂停新重试，避免相关故障期间集体耗尽次数。退避或熔断的 slot 会让本轮继续等待，不会被误当成次数耗尽；6 次都失败才从训练里排除，并且只排除这一条，不污染组内基线。没有额外增加轮次级硬截止时间。
+`error` 是运行时错误（沙箱、ADB、截图上传），**与策略无关**，所以用同一个 seed 重跑，最多 6 次总尝试。自动重试按 30 秒、1、2、4、5 分钟指数退避（±20% jitter），每 15 秒最多放行 5 个；最近 2 分钟有 20 个以上基础设施 error 时全局熔断，暂停新重试，避免相关故障期间集体耗尽次数。退避或熔断的 slot 会让本轮继续等待，不会被误当成次数耗尽；6 次都失败才从训练里排除，并且只排除这一条，不污染组内基线。没有额外增加轮次级硬截止时间。
 
 
 `invalid_output` 是指模型输出了不合 schema 的 JSON，或动作字段非法。它是策略的错，所以：
@@ -172,7 +172,7 @@ stateDiagram-v2
 3. **没有 KL 项。** 四种算法都没有 β。对长步数任务，策略漂移只能靠 clip 和早停控制。
 4. **常驻 Pod 的抢占恢复缺少真实故障演练。** 集群上被挪节点、重新拉镜像（约 5.5 分钟）的路径由 livenessProbe、Pod 重建和 `ensure_worker` 兜底；进程失败后无限重试有单测覆盖，但还没有主动杀 Pod 的集群演练。
 
-建议先用 `qwen3.6-35b-a3b` + SFT 后的 v8 checkpoint、`dr_grpo`、8 题 × group 8 × `max_steps 50` 跑 2 轮，确认能产生非零更新、ratio 稳定在 1 附近；再谈算法对比。
+在 v8 SFT 基座上，GRPO（11 轮）、DAPO 和 `credit_assignment="local"` 的 DAPO 都已跑通：ratio 稳定在 1 附近、能产生非零更新，但同请求成对评测都没有可靠的成功率提升（`eval_e2bcdfbc…`：local-credit 104/200，SFT 101/200，p=0.711）。
 
 ## 7. 设计取舍
 

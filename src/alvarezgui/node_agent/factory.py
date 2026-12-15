@@ -29,28 +29,29 @@ def runtime_from_settings(settings: Settings) -> Runtime:
                 android_world_screen=settings.android_world_screen,
             )
         )
-    if settings.runtime_backend == "docker":
-        from alvarezgui.node_agent.docker import DockerAndroidRuntime, DockerConfig
+    if settings.runtime_backend == "osworld":
+        from alvarezgui.node_agent.osworld import OsworldConfig, OsworldRuntime
 
-        return DockerAndroidRuntime(
-            DockerConfig(
+        width, height = (int(part) for part in settings.osworld_screen.split("x"))
+        return OsworldRuntime(
+            OsworldConfig(
                 binary=settings.docker_binary,
-                image=settings.docker_image,
+                image=settings.osworld_image,
                 state_dir=settings.data_dir,
-                adb_binary=settings.adb_binary,
-                guest_adb_port=settings.guest_adb_port,
-                api_timeout=settings.model_request_timeout_seconds,
-                guest_ready_timeout=settings.docker_startup_timeout_seconds,
-                container_prefix=settings.docker_container_prefix,
-                fixture_host=settings.docker_fixture_host,
-                shopping_fixture_url=settings.shopping_fixture_url,
-                sokoban_fixture_url=settings.sokoban_fixture_url,
-                privileged=settings.docker_privileged,
-                binderfs_path=settings.docker_binderfs_path,
-                android_world_screen=settings.android_world_screen,
+                tasks_dir=settings.osworld_tasks_dir,
+                port_base=settings.osworld_port_base,
+                capacity=settings.sandbox_capacity,
+                api_timeout=settings.docker_startup_timeout_seconds,
+                ready_timeout=settings.docker_startup_timeout_seconds,
+                screen=(width, height),
+                kvm=settings.osworld_kvm,
+                cpus=settings.osworld_cpus,
+                memory=settings.osworld_memory,
+                shm_size=settings.osworld_shm_size,
+                vm_image=settings.osworld_vm_image,
+                disk_size=settings.osworld_disk_size,
             )
         )
-
     if settings.runtime_backend != "firecracker":
         raise ValueError(f"unsupported runtime backend: {settings.runtime_backend}")
     from alvarezgui.node_agent.firecracker import FirecrackerAndroidRuntime, FirecrackerConfig

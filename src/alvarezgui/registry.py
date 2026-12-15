@@ -159,6 +159,9 @@ class TrainingConfig(BaseModel):
     seed: int = 0
     # Keep every N-th round (online RL) or epoch (offline) as a checkpoint; None keeps only the final model.
     checkpoint_every: int | None = Field(default=None, ge=1, le=100)
+    # SFT: also save the (trainable-only) resume state every N optimizer updates, so a preempted pod loses
+    # at most N updates instead of the epoch in progress. Only the newest state is kept.
+    resume_every_updates: int | None = Field(default=None, ge=1, le=100_000)
 
     @model_validator(mode="after")
     def _task_sets(self) -> "TrainingConfig":
@@ -185,7 +188,7 @@ class TrainingRunRequest(BaseModel):
     dataset_version: str | None = Field(default=None, min_length=1)
     environment_version: str = Field(min_length=1)
     reward_version: str = Field(min_length=1)
-    runtime_backend: Literal["firecracker", "docker", "docker_emulator"] = "firecracker"
+    runtime_backend: Literal["firecracker", "docker_emulator", "osworld"] = "firecracker"
     config: TrainingConfig = Field(default_factory=TrainingConfig)
 
     @model_validator(mode="after")
@@ -403,7 +406,7 @@ class RegistryStore:
                        (SELECT source FROM datasets d WHERE d.dataset_version = training_runs.dataset_version)
                            AS dataset_source
                 FROM training_runs
-                WHERE status = 'QUEUED' AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator')
+                WHERE status = 'QUEUED' AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')
                   AND config->>'accelerator' = 'h800'
                 ORDER BY created_at, run_id
                 FOR UPDATE SKIP LOCKED
@@ -446,7 +449,7 @@ class RegistryStore:
                 UPDATE training_runs
                 SET status = %s, metrics = %s, checkpoint_uri = %s,
                     updated_at = CURRENT_TIMESTAMP
-                WHERE run_id = %s AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator') AND status = 'RUNNING'
+                WHERE run_id = %s AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld') AND status = 'RUNNING'
                 """,
                 (status, Json(metrics), checkpoint_uri, run_id),
             )
@@ -472,7 +475,7 @@ class RegistryStore:
             row = self.connection.execute(
                 """
                 UPDATE training_runs SET status = 'CANCELED', updated_at = CURRENT_TIMESTAMP
-                WHERE run_id = %s AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator')
+                WHERE run_id = %s AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')
                   AND status IN ('QUEUED', 'RUNNING')
                 RETURNING status
                 """,

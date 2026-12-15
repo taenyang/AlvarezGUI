@@ -986,24 +986,67 @@ def _sft_dataset_digest(rows: list[dict[str, Any]]) -> str:
 
 def _sft_checkpoints(directory: Path) -> list[Path]:
     return sorted(
-        (path for path in directory.glob("epoch-*")
-         if path.is_dir() and path.name.removeprefix("epoch-").isdigit()),
-        key=lambda path: int(path.name.removeprefix("epoch-")),
+        (path for path in directory.glob("step-*")
+         if path.is_dir() and path.name.removeprefix("step-").isdigit()),
+        key=lambda path: int(path.name.removeprefix("step-")),
     )
 
 
-def _save_sft_epoch(accelerator: Any, directory: Path, state: dict[str, Any]) -> None:
+def _trainable_parameters(model: Any) -> dict[str, Any]:
+    return {name: parameter for name, parameter in model.named_parameters() if parameter.requires_grad}
+
+
+def _save_sft_state(model: Any, optimizer: Any, torch: Any, directory: Path, state: dict[str, Any]) -> Path:
+    """Publish an SFT resume state and keep only the newest one.
+
+    Only what training changes is written: trainable parameters (LoRA, modules_to_save, or every weight
+    for full fine-tuning), optimizer, RNG and progress. The frozen base — or the adapter a run continues
+    from — is reloaded at resume exactly as at start, so it is not copied (that copy took ~110 s per save
+    on CFS for the 35B base, against ~1 s for the optimizer).
+    """
+    import numpy
+
     directory.mkdir(parents=True, exist_ok=True)
-    completed = directory / f"epoch-{state['completed_epochs']:08d}"
+    completed = directory / f"step-{len(state['losses']):010d}"
     pending = directory / f".{completed.name}.incomplete"
     # ponytail: one writer per checkpoint_dir; add locking if concurrent jobs share it.
     if pending.exists():
         shutil.rmtree(pending)
-    accelerator.save_state(str(pending))
+    pending.mkdir()
+    torch.save({name: value.detach().cpu() for name, value in _trainable_parameters(model).items()},
+               pending / "trainable.pt")
+    torch.save(optimizer.state_dict(), pending / "optimizer.pt")
+    torch.save({"python": random.getstate(), "numpy": numpy.random.get_state(), "torch": torch.get_rng_state(),
+                "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []}, pending / "rng.pt")
     (pending / "training_state.json").write_text(json.dumps(state), encoding="utf-8")
+    if completed.exists():
+        shutil.rmtree(completed)
     pending.rename(completed)  # Same-filesystem rename publishes only a finished state.
-    for obsolete in _sft_checkpoints(directory)[:-2]:
-        shutil.rmtree(obsolete)
+    for obsolete in _sft_checkpoints(directory):
+        if obsolete != completed:
+            shutil.rmtree(obsolete)
+    return completed
+
+
+def _load_sft_state(model: Any, optimizer: Any, torch: Any, path: Path) -> None:
+    """Overwrite a freshly loaded model's trainable parameters, optimizer and RNG with a saved state."""
+    import numpy
+
+    trainable = _trainable_parameters(model)
+    saved = torch.load(path / "trainable.pt", map_location="cpu")
+    if set(saved) != set(trainable):
+        raise ValueError("SFT checkpoint parameters do not match this model's trainable parameters")
+    with torch.no_grad():
+        for name, parameter in trainable.items():
+            parameter.copy_(saved[name])
+    # Optimizer.load_state_dict moves each state tensor to its parameter's card.
+    optimizer.load_state_dict(torch.load(path / "optimizer.pt", map_location="cpu"))
+    rng = torch.load(path / "rng.pt", map_location="cpu", weights_only=False)  # Written by this module.
+    random.setstate(rng["python"])
+    numpy.random.set_state(rng["numpy"])
+    torch.set_rng_state(rng["torch"])
+    if rng["cuda"] and torch.cuda.is_available() and torch.cuda.device_count() == len(rng["cuda"]):
+        torch.cuda.set_rng_state_all(rng["cuda"])
 
 
 def train(
@@ -1034,6 +1077,7 @@ def train(
     gradient_checkpointing: bool = True,
     shuffle: bool = False,
     save_every: int | None = None,
+    resume_every_updates: int | None = None,
     sampling_temperature: float | None = None,
     cards: int = 1,
 ) -> dict[str, Any]:
@@ -1046,8 +1090,9 @@ def train(
     ``save_every`` also publishes the model after every N-th epoch (before the last) as
     ``<output_dir parent>/epoch-<completed epochs>``, with the same policy_config as the final one.
 
-    ``checkpoint_dir`` enables single-process SFT epoch state saves and automatic resume.
-    ``epochs`` is the total target, including completed epochs; it may be increased on resume.
+    ``checkpoint_dir`` enables single-process SFT resume states (saved at every epoch end, and every
+    ``resume_every_updates`` optimizer updates within an epoch) and automatic resume; only the newest
+    state is kept. ``epochs`` is the total target, including completed epochs; it may be increased on resume.
     Keep the base model/processor immutable and use one writer per checkpoint directory.
     ``elapsed_seconds`` measures training/export in this invocation, excluding model/state loading;
     it does not include time spent in earlier invocations of a resumed run.
@@ -1124,6 +1169,9 @@ def train(
         raise ValueError("seed must be an integer in [0, 2**32)")
     if save_every is not None and (not isinstance(save_every, int) or isinstance(save_every, bool) or save_every < 1):
         raise ValueError("save_every must be a positive integer")
+    if resume_every_updates is not None and (not isinstance(resume_every_updates, int)
+                                             or isinstance(resume_every_updates, bool) or resume_every_updates < 1):
+        raise ValueError("resume_every_updates must be a positive integer")
     if sampling_temperature is not None and (isinstance(sampling_temperature, bool)
                                              or not isinstance(sampling_temperature, (int, float))
                                              or not math.isfinite(sampling_temperature) or sampling_temperature < 0):
@@ -1155,6 +1203,7 @@ def train(
     }
     resume_path = None
     completed_epochs = 0
+    epoch_batches = 0  # Batches of the epoch in progress already trained (a multiple of gradient_accumulation).
     losses: list[float] = []
     updates = 0
     if checkpoint_dir is not None:
@@ -1177,12 +1226,16 @@ def train(
                             "shuffle": False, **state["recipe"]}
             if saved_recipe != recipe:
                 raise ValueError("SFT checkpoint recipe or dataset does not match this run")
-            completed_epochs = state["completed_epochs"]
+            completed_epochs, epoch_batches = state["completed_epochs"], state.get("epoch_batches", 0)
             losses, updates = state["losses"], state["updates"]
-            if (completed_epochs != int(resume_path.name.removeprefix("epoch-"))
-                    or not 1 <= completed_epochs <= epochs
-                    or len(losses) != completed_epochs * len(rows)
-                    or not 0 <= updates <= completed_epochs * math.ceil(len(rows) / (batch_size * gradient_accumulation))):
+            batches = math.ceil(len(rows) / batch_size)
+            if (len(losses) != int(resume_path.name.removeprefix("step-"))
+                    or not 0 <= completed_epochs <= epochs
+                    or not 0 <= epoch_batches < batches or epoch_batches % gradient_accumulation
+                    or (completed_epochs == epochs and epoch_batches)
+                    or (completed_epochs == 0 and not epoch_batches)
+                    or len(losses) != completed_epochs * len(rows) + min(epoch_batches * batch_size, len(rows))
+                    or not 0 <= updates <= (completed_epochs + 1) * math.ceil(batches / gradient_accumulation)):
                 raise ValueError("SFT checkpoint progress is invalid or exceeds requested epochs")
     torch, Accelerator, AutoModelForImageTextToText, AutoProcessor = _imports()
     from accelerate.utils import set_seed
@@ -1233,10 +1286,18 @@ def train(
     dataloader = torch.utils.data.DataLoader(range(len(rows)), batch_size=batch_size, shuffle=False)
     model, optimizer, dataloader = accelerator.prepare(model, optimizer, dataloader)
     if resume_path is not None:
-        accelerator.load_state(str(resume_path))
+        _load_sft_state(accelerator.unwrap_model(model), optimizer, torch, resume_path)
         print(json.dumps({"event": "sft_resume", "checkpoint": str(resume_path),
-                          "completed_epochs": completed_epochs, "step": len(losses),
-                          "total": epochs * len(rows), "updates": updates}), flush=True)
+                          "completed_epochs": completed_epochs, "epoch_batches": epoch_batches,
+                          "step": len(losses), "total": epochs * len(rows), "updates": updates}), flush=True)
+
+    def save_resume_state(completed: int, batches_done: int) -> None:
+        _save_sft_state(accelerator.unwrap_model(model), optimizer, torch, checkpoint_dir, {
+            "recipe": recipe, "completed_epochs": completed, "epoch_batches": batches_done,
+            "losses": losses, "updates": updates,
+        })
+        print(json.dumps({"event": "sft_checkpoint", "completed_epochs": completed, "epoch_batches": batches_done,
+                          "step": len(losses), "total": epochs * len(rows), "updates": updates}), flush=True)
 
     preprocessing_seconds = 0.0
     cached_batches: dict[int, tuple[Any, Any]] = {}
@@ -1302,7 +1363,12 @@ def train(
         order = list(range(len(rows)))
         if shuffle:
             random.Random(f"{seed}:{epoch}").shuffle(order)
+        skip, epoch_batches = epoch_batches, 0  # Only the first resumed epoch starts part-way.
         for batch_index, indices in enumerate(dataloader):
+            # Skipped batches never enter accumulate(): Accelerate's counter restarts with the epoch, and the
+            # resume point is a window boundary, so the remaining windows sync exactly as uninterrupted.
+            if batch_index < skip:
+                continue
             indices = [order[int(index)] for index in indices]
             samples = [sample_batch(index) for index in indices]
             batch, labels = samples[0] if len(samples) == 1 else _collate_sft(samples, processor, torch, family=family)
@@ -1374,7 +1440,8 @@ def train(
                             f"loss finite={finite_loss}, grad_norm={grad_norm}; aborting before the merge")
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
-                if accelerator.sync_gradients and not accelerator.optimizer_step_was_skipped:
+                updated = accelerator.sync_gradients and not accelerator.optimizer_step_was_skipped
+                if updated:
                     updates += 1
             batch_losses = sample_losses.detach().cpu().tolist()
             training_seconds += time.monotonic() - before_training
@@ -1401,6 +1468,10 @@ def train(
                 if checkpoint_dir is not None and len(losses) % 50 == 0:
                     print(json.dumps({"event": "sft_progress", "step": len(losses), "total": epochs * len(rows),
                                       "loss": sample_loss, "updates": updates}), flush=True)
+            # The epoch's last window is saved below with the epoch.
+            if (checkpoint_dir is not None and resume_every_updates and updated
+                    and updates % resume_every_updates == 0 and batch_index + 1 < len(dataloader)):
+                save_resume_state(epoch, batch_index + 1)
         # Before the resume state: a pod lost mid-save redoes this epoch and saves the model again.
         if save_every and (epoch + 1) % save_every == 0 and epoch + 1 < epochs:
             _save_epoch_model(model, processor, accelerator, Path(output_dir).parent / f"epoch-{epoch + 1}",
@@ -1410,11 +1481,7 @@ def train(
                                   "base_model": base_model, **policy_config,
                               })
         if checkpoint_dir is not None:
-            _save_sft_epoch(accelerator, checkpoint_dir, {
-                "recipe": recipe, "completed_epochs": epoch + 1, "losses": losses, "updates": updates,
-            })
-            print(json.dumps({"event": "sft_checkpoint", "completed_epochs": epoch + 1,
-                              "step": len(losses), "total": epochs * len(rows), "updates": updates}), flush=True)
+            save_resume_state(epoch + 1, 0)
     _checkpoint(model, processor, accelerator, Path(output_dir))
     metrics = {
         "algorithm": algorithm,
@@ -1496,7 +1563,9 @@ def main() -> None:
     parser.add_argument("--base-model", required=True)
     parser.add_argument("--dataset", required=True)
     parser.add_argument("--output-dir", required=True)
-    parser.add_argument("--checkpoint-dir", help="SFT only: save/resume epoch state; keep the last two epochs")
+    parser.add_argument("--checkpoint-dir", help="SFT only: save/resume training state; keep only the newest")
+    parser.add_argument("--resume-every-updates", type=int,
+                        help="SFT with --checkpoint-dir: also save resume state every N optimizer updates")
     parser.add_argument("--learning-rate", type=float, default=1e-5)
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--gradient-accumulation", type=int, default=1)
@@ -1563,6 +1632,7 @@ def main() -> None:
             train_top_layers=args.train_top_layers,
             top_layer_learning_rate=args.top_layer_learning_rate,
             checkpoint_dir=args.checkpoint_dir,
+            resume_every_updates=args.resume_every_updates,
             batch_size=args.batch_size,
             cache_preprocessed=args.cache_preprocessed,
             gradient_checkpointing=args.gradient_checkpointing,

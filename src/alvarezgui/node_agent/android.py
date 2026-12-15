@@ -384,10 +384,8 @@ class AndroidRuntime:
         return {"done": False, "reward": _reward(0.0, False)}
 
     def phone_agent_host(self, sandbox_id: str) -> str:
-        """Host name the guest can use for the control plane (Docker default)."""
+        """Host name the guest can use for the control plane."""
         del sandbox_id
-        if hasattr(self.config, "fixture_host"):
-            return self.config.fixture_host
         return self.config.network_host_ip
 
     def shell(self, sandbox_id: str, *args: str, timeout: float | None = None) -> bytes:

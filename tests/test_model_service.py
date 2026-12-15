@@ -201,7 +201,7 @@ class PolicyModelServiceTest(unittest.TestCase):
         consumer._store_call = lambda method, *args: context if method == "get_execution_context" else True
         consumer._next_action = Mock(side_effect=[ModelUnavailableError("gone"), ModelUnavailableError("gone"),
                                                   ({"type": "terminate"}, None)])
-        consumer._final_observation = consumer._upload_observation = consumer._destroy_if_lease_owner = Mock()
+        consumer._final_observation = consumer._upload_observation = consumer._destroy = Mock()
         with patch("alvarezgui.consumer.time.sleep") as sleep:
             consumer._run_episode("t", "e", "s", "l")
         self.assertEqual((sleep.call_count, consumer._next_action.call_count), (2, 3))
@@ -224,7 +224,7 @@ class PolicyModelServiceTest(unittest.TestCase):
         consumer._store_call = lambda method, *args: (
             context if method == "get_execution_context" else recorded.append(args) or True if method == "record_step"
             else True)
-        consumer._final_observation = consumer._upload_observation = consumer._destroy_if_lease_owner = Mock()
+        consumer._final_observation = consumer._upload_observation = consumer._destroy = Mock()
 
         consumer._next_action = Mock(side_effect=InvalidActionOutputError(
             "model service returned HTTP 422: invalid action-v1 output", raw_output='{"type":"tap","x":544,980}',
@@ -305,7 +305,7 @@ class PolicyModelServiceTest(unittest.TestCase):
         consumer.runtime = runtime
         consumer._final_observation = Mock(return_value={"image_uri": "memory://x"})
         consumer._upload_observation = Mock(return_value=None)
-        consumer._destroy_if_lease_owner = Mock()
+        consumer._destroy = Mock()
         context = {"status": "RUNNING_ENV", "current_step": 0, "max_steps": 6, "policy_version": "v",
                    "task_id": "t", "episode_id": "e", "eval_id": "eval_x", "run_id": None}
         consumer._store_call = lambda method, *args: context if method == "get_execution_context" else True
@@ -322,6 +322,27 @@ class PolicyModelServiceTest(unittest.TestCase):
         self.assertGreater(len(calls), 2)  # well past the third dead repeat
         self.assertEqual([kwargs for _, kwargs in calls], [{} for _ in calls])
 
+
+    def test_finished_episode_destroys_sandbox_even_after_lease_expired(self) -> None:
+        # An expired lease is deleted and its task requeued with sandbox_id cleared; skipping destroy then
+        # leaked the VM and its /30 until the node hit "no network endpoint available".
+        from alvarezgui.consumer import Consumer
+
+        consumer = Consumer.__new__(Consumer)
+        consumer.lease_ttl = None
+        runtime = Mock()
+        runtime.observe.return_value = {"screen_hash": "h1"}
+        runtime.execute.return_value = {"done": True, "reward": {"total": 1.0, "success": True}}
+        consumer.runtime = runtime
+        consumer._final_observation = Mock(return_value={"image_uri": "memory://x"})
+        consumer._upload_observation = Mock(return_value=None)
+        consumer._next_action = Mock(return_value=({"type": "terminate", "reason": "done"}, {}))
+        context = {"status": "RUNNING_ENV", "current_step": 0, "max_steps": 6, "policy_version": "v",
+                   "task_id": "t", "episode_id": "e", "eval_id": "eval_x", "run_id": None}
+        consumer._store_call = lambda method, *args: (
+            context if method == "get_execution_context" else None if method == "validate_lease" else True)
+        consumer._run_episode("t", "e", "s", "l")
+        runtime.destroy.assert_called_once_with("s")
 
     def test_replayed_invalid_outputs_remain_rejected_with_evidence(self) -> None:
         for raw in (

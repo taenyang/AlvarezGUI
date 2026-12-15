@@ -336,7 +336,12 @@ def sha256_tree(directory: Path) -> dict[str, str]:
 
 def deployment_manifest(template: dict[str, Any], name: str, run_id: str, script: Path,
                         probes: dict[str, Any] | None = None, cards: int = 1) -> dict[str, Any]:
-    """Copy the template Deployment under a new name and selector, running ``script`` on H800_IMAGE."""
+    """Copy the template Deployment under a new name and selector, running ``script`` on H800_IMAGE.
+
+    Every pod here asks for a card even when it only merges weights: the Be namespace's volcano
+    webhook rejects pods without one ("cpu pod ... is not allowed"), and a smaller card request than
+    the template's is rejected too, so a CPU-only merge pod is not an option on this cluster.
+    """
     manifest = copy.deepcopy(template)
     meta = manifest["metadata"]
     labels = {key: value for key, value in meta.get("labels", {}).items() if key not in {"gpu-be-label", "manager"}}
@@ -353,8 +358,8 @@ def deployment_manifest(template: dict[str, Any], name: str, run_id: str, script
     spec["template"]["spec"]["containers"][0]["command"] = ["/bin/bash", str(script)]
     spec["template"]["spec"]["containers"][0]["image"] = H800_IMAGE
     spec["template"]["spec"]["containers"][0].update(probes or {})
+    container = spec["template"]["spec"]["containers"][0]
     if cards != 1:
-        container = spec["template"]["spec"]["containers"][0]
         container["resources"] = _scale_gpu(container.get("resources") or {}, cards)
     return manifest
 
@@ -362,10 +367,18 @@ def deployment_manifest(template: dict[str, Any], name: str, run_id: str, script
 class H800Launcher:
     def __init__(self, agent: TrainingAgent, *, kubectl: list[str], template: str,
                  root: Path = CFS_ROOT, node_id: str = "h800-k8s",
-                 source_dir: Path = Path(__file__).resolve().parent, poll_seconds: float = 15.0) -> None:
+                 source_dir: Path = Path(__file__).resolve().parent, poll_seconds: float = 15.0,
+                 clusters: list[tuple[str, list[str], str]] | None = None) -> None:
         self.agent, self.cp = agent, agent.cp
-        self.kubectl, self.template_name = kubectl, template
         self.root, self.runs_root = root, root / "alvarez-runs"
+        # (name, kubectl, template) per cluster; the console picks one. The choice survives restarts, since
+        # pods already started can only be watched on the cluster that runs them.
+        self.clusters = clusters or [("default", kubectl, template)]
+        self.cluster_file = root / "alvarez-launcher-cluster"
+        saved = self.cluster_file.read_text().strip() if self.cluster_file.is_file() else ""
+        self.cluster = saved if saved in self.cluster_names() else self.clusters[0][0]
+        self.cluster_pending: str | None = None
+        _, self.kubectl, self.template_name = self.clusters[self.cluster_names().index(self.cluster)]
         self.serving_root = root / "alvarez-serving"
         # Versions online here serve their own trials, so an evaluation of them needs no pod of its own.
         self.deployment_root = root / "alvarez-deployments"
@@ -381,6 +394,28 @@ class H800Launcher:
         if result.returncode:
             raise RuntimeError(f"{' '.join(args[:3])} failed: {result.stderr.strip()[-500:]}")
         return result.stdout
+
+    def cluster_names(self) -> list[str]:
+        return [name for name, _, _ in self.clusters]
+
+    def switch_cluster(self, wanted: int | None) -> None:
+        """Move to the console's cluster (1-based) once no run or evaluation has a pod on the current one.
+
+        Resident deployments move along: withdrawn here, the next tick starts them on the new cluster.
+        """
+        names = self.cluster_names()
+        if type(wanted) is not int or not 1 <= wanted <= len(names) or names[wanted - 1] == self.cluster:
+            self.cluster_pending = None
+            return
+        if self.active_dirs() or self.serving_dirs():
+            self.cluster_pending = names[wanted - 1]
+            return
+        for version, work in self.deployment_dirs().items():
+            self.stop_deployment(version, work)
+        self.cluster, self.kubectl, self.template_name = self.clusters[wanted - 1]
+        self.cluster_pending, self._template = None, None
+        self.cluster_file.write_text(self.cluster)
+        log.info("switched to cluster %s", self.cluster)
 
     def kube(self, *args: str, stdin: str | None = None) -> str:
         return self.command([*self.kubectl, *args], stdin)
@@ -457,13 +492,22 @@ class H800Launcher:
             self.tick_merges()
         except Exception:
             log.exception("merge tick failed")
+        try:
+            self.tick_auto_evaluations()
+        except Exception:
+            log.exception("pending auto-evaluation tick failed")
         active_ids = [path.name for path in self.active_dirs()]
-        self.cp.call("POST", f"/internal/v1/nodes/{self.node_id}/heartbeat", {
-            "role": "gpu", "address": f"k8s:{self.template_name}", "capacity": {},
+        names = self.cluster_names()
+        capacity = {"cluster": names.index(self.cluster) + 1, "max_cluster": len(names)} if len(names) > 1 else {}
+        beat = self.cp.call("POST", f"/internal/v1/nodes/{self.node_id}/heartbeat", {
+            "role": "gpu", "address": f"k8s:{self.template_name}", "capacity": capacity,
             "resources": {"accelerator": "h800", "active_runs": active_ids,
-                          "active_evaluations": [path.name for path in self.serving_dirs()]},
+                          "active_evaluations": [path.name for path in self.serving_dirs()],
+                          "cluster": self.cluster, "clusters": names, "cluster_pending": self.cluster_pending},
             "heartbeat_interval_seconds": max(10, int(self.poll_seconds)),
         })
+        if capacity:
+            self.switch_cluster((beat or {}).get("capacity", {}).get("cluster"))
 
     # --- staging ----------------------------------------------------------------
 
@@ -503,8 +547,9 @@ class H800Launcher:
             # Sized like an evaluation pod; the trainer splits the model over the cards (device_map="auto").
             "cards": tensor_parallel_size(base),
         }
-        if run["algorithm"] == "sft":  # The trainer only resumes SFT from epoch state.
+        if run["algorithm"] == "sft":  # The trainer only resumes SFT.
             spec["checkpoint_dir"] = str(run_dir / "resume")
+            spec["resume_every_updates"] = run["config"].get("resume_every_updates")
         self.write_pod(run_dir, run_dir, spec)
         self.agent.log(run["run_id"], f"staged {len(rows)} rows ({len(missing)} images copied) and base {base}")
 
@@ -548,7 +593,12 @@ class H800Launcher:
     def advance(self, run_dir: Path) -> None:
         run = json.loads((run_dir / "run.json").read_text())
         run_id = run["run_id"]
-        status = self.cp.call("GET", f"/api/v1/training/runs/{run_id}")["status"]
+        try:
+            status = self.cp.call("GET", f"/api/v1/training/runs/{run_id}")["status"]
+        except HTTPError as exc:
+            if exc.code != 404:
+                raise
+            status = "DELETED"  # Cancel + delete can happen between two ticks; the CFS run is still terminal.
         if status != "RUNNING":
             self.delete_deployment(run_id)
             (run_dir / "DONE").write_text(f"control plane status {status}\n")
@@ -1031,8 +1081,10 @@ class H800Launcher:
                     (work / "requested.json").write_text(json.dumps(row["requested_epoch"]))
 
     # --- LoRA merges ------------------------------------------------------------------
-    # The console's 合并完整权重 writes alvarez-merges/<target>/request.json. One pod merges the adapter
-    # into alvarez-checkpoints/merged/<target>; the launcher then registers it and deletes the pod.
+    # The console's 合并完整权重 writes alvarez-merges/<target>/request.json. The merge runs as a Docker
+    # container on this host: a merging pod would need a card (the Be namespace's webhook rejects CPU
+    # pods), so it queued behind whatever evaluation held the H800s. The launcher registers the result
+    # once the container writes COMPLETE.
 
     def tick_merges(self) -> None:
         root = self.root / "alvarez-merges"
@@ -1043,11 +1095,26 @@ class H800Launcher:
                 except Exception:
                     log.exception("merge %s: step failed; retrying next tick", request.parent.name)
 
+    def tick_auto_evaluations(self) -> None:
+        """Submit a run's auto-evaluation once the model merged at the end of training is registered."""
+        for pending in sorted(self.runs_root.glob("*/auto-eval.json")):
+            payload = json.loads(pending.read_text())
+            try:
+                result = self.cp.call("POST", "/api/v1/evaluations", payload["body"],
+                                      {"Idempotency-Key": payload["idempotency_key"]})
+            except HTTPError as exc:
+                if exc.code == 404:  # the merged version is not registered yet; try again next tick
+                    continue
+                log.warning("auto-evaluation %s: %s", pending, exc)
+                continue
+            pending.unlink()
+            log.info("auto-evaluation of %s queued: %s", payload["body"]["model_versions"], result.get("eval_id"))
+
     def advance_merge(self, work: Path) -> None:
         request = json.loads((work / "request.json").read_text())
         name = "alvarez-merge-" + hashlib.sha256(work.name.encode()).hexdigest()[:12]
         if (work / "COMPLETE").exists() or (work / "FAILED").exists():
-            self.kube("delete", "deployment", name, "--ignore-not-found", "--wait=false")
+            self.docker("rm", "-f", name)  # --rm usually took it already; either way it is done.
             if (work / "FAILED").exists():
                 (work / "DONE").write_text("failed\n")
                 log.warning("merge %s failed: %s", work.name, (work / "FAILED").read_text()[-500:])
@@ -1072,11 +1139,25 @@ class H800Launcher:
             self.snapshot_source(work)
             self.write_pod(work, work, {"merge": {
                 "source": str(source), "output": str(self.root / "alvarez-checkpoints" / "merged" / work.name)}})
-        if not self.kube("get", "deployment", name, "--ignore-not-found", "-o", "name").strip():
-            # ponytail: the template pod holds a GPU the CPU merge does not use; add a CPU-only template if cards run short.
-            self.kube("apply", "-f", "-", stdin=json.dumps(
-                deployment_manifest(self.template(), name, name, work / "pod.sh")))
-            log.info("merge %s: created deployment %s", work.name, name)
+        if not self.merge_running(name):
+            self.docker("run", "-d", "--rm", "--name", name, "--shm-size", "2g",
+                        "-v", f"{self.root}:{self.root}", "-v", "/home:/home",
+                        "-e", f"PYTHONPATH={work / 'src'}:{self.root / 'alvarez-runtime' / 'kernels'}",
+                        "-e", "OMP_NUM_THREADS=48", "-e", "MKL_NUM_THREADS=48", "-e", "PYTHONUNBUFFERED=1",
+                        "-e", "HF_HUB_OFFLINE=1", "-e", "TRANSFORMERS_OFFLINE=1",
+                        "-e", f"HF_HOME={self.root / 'alvarez-runtime' / 'cache' / 'huggingface'}",
+                        "-e", f"TORCH_HOME={self.root / 'alvarez-runtime' / 'cache' / 'torch'}",
+                        "-e", f"TMPDIR={work / 'tmp'}",
+                        H800_IMAGE, "/opt/sglang/bin/python3", "-m", "alvarezgui.h800_launcher", "pod", str(work))
+            log.info("merge %s: started local container %s", work.name, name)
+
+    def merge_running(self, name: str) -> bool:
+        """A container that exited without COMPLETE/FAILED (OOM, docker restart) is run again next tick."""
+        return self.docker("inspect", "-f", "{{.State.Running}}", name).stdout.strip() == "true"
+
+    @staticmethod
+    def docker(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=600)
 
     # --- H800 evaluation serving ------------------------------------------------------
     # Deployments are labelled alvarez-run=<eval_id>, so delete_deployment() serves both kinds.
@@ -1390,7 +1471,7 @@ def run_pod(run_dir: Path) -> None:
         print(f"training {run['run_id']}: {len(rows)} rows from {spec['dataset']}", flush=True)
         metrics = train(run["algorithm"], spec["base_model"], rows, spec["output_dir"],
                         **train_options(run["config"], run["algorithm"]), checkpoint_dir=spec.get("checkpoint_dir"),
-                        save_every=spec.get("save_every"),
+                        save_every=spec.get("save_every"), resume_every_updates=spec.get("resume_every_updates"),
                         sampling_temperature=spec.get("sampling_temperature"), cards=spec.get("cards", 1),
                         compute_old_logprob=run["algorithm"] != "sft", on_step=on_step)
     except Exception:
@@ -1436,8 +1517,9 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     serve = commands.add_parser("serve")
     serve.add_argument("--control-plane-url", required=True)
-    serve.add_argument("--kubeconfig", required=True)
-    serve.add_argument("--template-deployment", required=True)
+    # Repeat both, in the same order, for each cluster the console may switch between.
+    serve.add_argument("--kubeconfig", required=True, action="append")
+    serve.add_argument("--template-deployment", required=True, action="append")
     pod = commands.add_parser("pod")
     pod.add_argument("run_dir", type=Path)
     serve_pod_parser = commands.add_parser("serve-pod")
@@ -1460,8 +1542,11 @@ def main() -> None:
         raise SystemExit("CONSOLE_PASSWORD must be set")
     cp = ControlPlane(args.control_plane_url, password)
     agent = TrainingAgent(cp, work_root=CFS_ROOT / "alvarez-runs")
-    H800Launcher(agent, kubectl=["kubectl", "--kubeconfig", args.kubeconfig],
-                 template=args.template_deployment).serve_forever()
+    if len(args.kubeconfig) != len(args.template_deployment):
+        raise SystemExit("give one --template-deployment per --kubeconfig")
+    clusters = [(Path(config).stem, ["kubectl", "--kubeconfig", config], template)
+                for config, template in zip(args.kubeconfig, args.template_deployment)]
+    H800Launcher(agent, kubectl=clusters[0][1], template=clusters[0][2], clusters=clusters).serve_forever()
 
 
 if __name__ == "__main__":

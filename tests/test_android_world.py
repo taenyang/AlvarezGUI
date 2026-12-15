@@ -32,17 +32,17 @@ class AndroidWorldTest(unittest.TestCase):
         train = [t["app_image"] for t in TASK_SETS["android_world-train"]["tasks"]]
         evaluation = [t["app_image"] for t in TASK_SETS["android_world-eval"]["tasks"]]
         names = lambda images: sorted(image.split(":")[1] for image in images)
-        from alvarezgui.node_agent.android_world_tasks import EASY_TASKS, EVAL_GOALS, NOOP_EVAL_TASKS, DOCKER_TASKS
+        from alvarezgui.node_agent.android_world_tasks import (EASY_TASKS, EVAL_GOALS, NOOP_EVAL_TASKS, DOCKER_TASKS)
         # Operation splits exclude no-op and device-backed tasks; each has an independent set.
         operation_tasks = sorted(set(EVAL_GOALS) - NOOP_EVAL_TASKS - DOCKER_TASKS)
         self.assertEqual(names(train), operation_tasks)
         self.assertEqual(names(evaluation), operation_tasks)
-        self.assertEqual(len(evaluation), 100)
+        self.assertEqual(len(evaluation), 95)
         docker_train = [t["app_image"] for t in TASK_SETS["android_world-docker-emulator-train"]["tasks"]]
         docker_eval = [t["app_image"] for t in TASK_SETS["android_world-docker-emulator-eval"]["tasks"]]
         self.assertEqual(names(docker_train), sorted(DOCKER_TASKS))
         self.assertEqual(names(docker_eval), sorted(DOCKER_TASKS))
-        self.assertEqual(len(docker_eval), 9)
+        self.assertEqual(len(docker_eval), 14)
         self.assertFalse(set(docker_train) & set(docker_eval))
         noop = [t["app_image"] for t in TASK_SETS["android_world-eval-noop"]["tasks"]]
         self.assertEqual(names(noop), sorted(NOOP_EVAL_TASKS))

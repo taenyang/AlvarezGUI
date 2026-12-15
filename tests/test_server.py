@@ -17,7 +17,6 @@ from alvarezgui.consumer import Consumer, _model_image_uri
 from alvarezgui.console_store import screenshot_path
 
 from alvarezgui.config import Settings
-from alvarezgui.node_agent.docker import DockerAndroidRuntime
 from alvarezgui.node_agent.firecracker import FirecrackerAndroidRuntime
 from alvarezgui.queue import stream_for_backend
 from alvarezgui.server import consumer_for_settings, node_resources, sandbox_ceiling
@@ -70,50 +69,27 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(consumer.stream, stream_for_backend("firecracker"))
         consumer.close()
 
-    def test_server_selects_explicit_docker_consumer(self) -> None:
-        settings = Settings(
-            runtime_backend="docker",
-            postgres_password="test",
-            minio_root_password="12345678",
-            docker_image="android:test",
-        )
-        consumer = consumer_for_settings(settings, Mock(), None)
-
-        self.assertIsInstance(consumer.runtime, DockerAndroidRuntime)
-        self.assertEqual(consumer.stream, stream_for_backend("docker"))
-        self.assertEqual(consumer.runtime.config.image, "android:test")
-        consumer.close()
-        with self.assertRaisesRegex(ValueError, "snapshot_stop"):
-            Consumer(settings, consumer.runtime, Mock(), wait_mode="snapshot_stop")
-
     def test_backend_aliases_and_validation(self) -> None:
-        with patch.dict(os.environ, {"ALVAREZ_RUNTIME_BACKEND": "docker", "DOCKER_ANDROID_IMAGE": "android:test"}):
+        with patch.dict(os.environ, {"ALVAREZ_RUNTIME_BACKEND": "docker_emulator"}):
             settings = Settings(_env_file=None, postgres_password="test", minio_root_password="12345678")
-        self.assertEqual(settings.runtime_backend, "docker")
-        self.assertEqual(settings.docker_image, "android:test")
-        with self.assertRaises(ValidationError):
-            Settings(runtime_backend="fake", postgres_password="test", minio_root_password="12345678")
-        with self.assertRaises(ValueError):
-            stream_for_backend("fake")
+        self.assertEqual(settings.runtime_backend, "docker_emulator")
+        for retired in ("fake", "docker"):
+            with self.assertRaises(ValidationError):
+                Settings(runtime_backend=retired, postgres_password="test", minio_root_password="12345678")
+            with self.assertRaises(ValueError):
+                stream_for_backend(retired)
 
     def test_control_plane_can_schedule_both_runtime_backends(self) -> None:
         settings = Settings(
             _env_file=None,
             server_mode="control_plane",
-            scheduler_backends="firecracker,docker",
+            scheduler_backends="firecracker,docker_emulator",
             postgres_password="test",
             minio_root_password="12345678",
         )
-        self.assertEqual(settings.scheduler_backend_list, ("firecracker", "docker"))
+        self.assertEqual(settings.scheduler_backend_list, ("firecracker", "docker_emulator"))
 
     def test_sandbox_ceiling_reflects_host_and_per_sandbox_quota(self) -> None:
-        settings = Settings(postgres_password="test", minio_root_password="12345678", runtime_backend="docker",
-                            docker_image="android:test")
-        docker = consumer_for_settings(settings, Mock(), None)
-        host = {"cpu_count": 14, "memory_total_bytes": 125 * 2**30}
-        self.assertEqual(sandbox_ceiling(settings, docker.runtime.config, host),
-                         {"platform": 64, "cpu": 7, "memory": 31, "network": None})
-        docker.close()
         settings = Settings(postgres_password="test", minio_root_password="12345678")
         firecracker = consumer_for_settings(settings, Mock(), None)
         self.assertEqual(sandbox_ceiling(settings, firecracker.runtime.config, {"cpu_count": None}),

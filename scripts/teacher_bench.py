@@ -1,7 +1,8 @@
 """Let API models act as the AndroidWorld teacher on identical tasks/seeds and compare them.
 
 Each episode runs scripts/teach_android_world.py unchanged (same sandbox, recording and is_successful
-grading); this script only replaces the human/Opus-in-the-loop with an API call per step.
+grading); this script only replaces the human/Opus-in-the-loop with an API call per step. It also gives the API teacher the recovery the policy asks
+for: a step whose next screenshot is unchanged is flagged `mistake` and the following step becomes its correction.
 
     .venv/bin/python scripts/teacher_bench.py --models claude-opus-5-5 kimi-k3.1-pro gemini-4-argon \
         --tasks ExpenseDeleteSingle MarkorCreateFolder --seed 7 --out var/teacher-bench
@@ -23,6 +24,12 @@ GATEWAY = os.environ.get("TEACHER_GATEWAY", "http://ai-gateway.baidu-int.com")
 KEY = os.environ["TEACHER_API_KEY"]
 ROOT = Path(__file__).resolve().parents[1]
 
+from alvarezgui.policy_output import THOUGHT_MAX_WORDS  # noqa: E402  (ROOT/src is on sys.path via the venv install)
+
+# Thresholds come from the teacher policy so the bench, the audit and the console cannot drift apart.
+_POLICY = json.loads((ROOT / "src/alvarezgui/teacher_data_policy.json").read_text())
+MAX_MISTAKES = next(s["thresholds"]["max_mistakes"] for s in _POLICY["stages"] if s["key"] == "gate1")
+
 PROMPT = """You are an expert Android operator recording a demonstration for training a GUI agent.
 Goal: {goal}
 
@@ -35,6 +42,10 @@ Actions: {{"type":"tap","x":int,"y":int}}, {{"type":"long_press","x":int,"y":int
 {{"type":"swipe","x1":int,"y1":int,"x2":int,"y2":int,"duration_ms":int}}, {{"type":"text","text":"..."}} (types into the focused field),
 {{"type":"back"}}, {{"type":"home"}}, {{"type":"enter"}}, {{"type":"wait","duration_ms":int}},
 {{"type":"terminate","reason":"done","answer":"..."}} (when the goal is complete; include "answer" only if the goal asks a question).
+If a previous step is marked FAILED or NO CHANGE, the screen did not react: work out why and correct it
+instead of repeating it. A correction step is the evidence the student needs for recovery.
+
+Thought: <=30 words, only what the screenshot shows (no coordinates, no guessing about hidden state).
 Reply with exactly one JSON object and nothing else: {{"thought":"<=30 words: what you see and intend","action":{{...}}}}"""
 
 
@@ -70,6 +81,13 @@ def ask(model, prompt, png):
     return d["choices"][0]["message"]["content"] or "", d.get("usage", {})
 
 
+def no_effect(prev_png, png, last_type):
+    """A step whose next frame is byte-identical did nothing; teach's `mistake` marks it so the next step is its
+    correction. `wait` is meant to leave the screen alone, and without a previous executed step there is nothing to
+    mark. Screens are PNG-encoded by the same capture path, so identical bytes mean an identical screen."""
+    return prev_png is not None and png == prev_png and last_type != "wait"
+
+
 def parse(text):
     s, e = text.find("{"), text.rfind("}")
     obj = json.loads(text[s:e + 1])
@@ -103,8 +121,9 @@ def episode(model, task, seed, out, max_steps, log):
         return event()
 
     stats = {"model": model, "task": task, "seed": seed, "steps": 0, "format_errors": 0, "invalid_actions": 0,
-             "action_failed": 0, "api_seconds": 0.0, "usage": [], "solved": False, "end": "max_steps"}
-    history = []
+             "action_failed": 0, "mistakes": 0, "thought_truncated": 0,
+             "api_seconds": 0.0, "usage": [], "solved": False, "end": "max_steps"}
+    history, prev_png, last_type, pending_step = [], None, None, False
     try:
         ready = event()
         if ready.get("event") != "ready":
@@ -123,7 +142,20 @@ def episode(model, task, seed, out, max_steps, log):
                 stats["end"] = "observe_failed"
                 break
             png = Path(look["frame"]).read_bytes()
+            if pending_step and no_effect(prev_png, png, last_type):
+                ev = send("mistake")
+                pending_step = False
+                if ev.get("event") != "mistake":
+                    stats["end"] = f"unexpected: {ev}"
+                    break
+                stats["mistakes"] += 1
+                history[-1] += "  (NO CHANGE ON SCREEN — this step is a marked mistake; correct it)"
+                if stats["mistakes"] > MAX_MISTAKES:
+                    stats["end"] = "too_many_mistakes"  # the audit rejects >MAX_MISTAKES, so stop spending steps
+                    break
             prompt = PROMPT.format(goal=goal, history="\n".join(history[-20:]) or "(none)")
+            if RULES.get(task):
+                prompt += "\n\nTask-specific recording rules (follow them):\n" + RULES[task]
             t = time.time()
             try:
                 text, usage = ask(model, prompt, png)
@@ -137,20 +169,25 @@ def episode(model, task, seed, out, max_steps, log):
                     break
                 continue
             stats["api_seconds"] += time.time() - t
-            ev = send(json.dumps({"thought": str(obj.get("thought", "")), "action": obj["action"]}))
+            thought = " ".join(str(obj.get("thought", "")).split())
+            if len(thought.split()) > THOUGHT_MAX_WORDS:
+                thought = " ".join(thought.split()[:THOUGHT_MAX_WORDS])
+                stats["thought_truncated"] += 1
+            ev = send(json.dumps({"thought": thought, "action": obj["action"]}))
             stats["steps"] += 1
             if ev["event"] == "action_failed" or ev["event"] == "bad_json":
                 stats["action_failed"] += 1
-                history.append(f"{obj.get('thought','')} -> {json.dumps(obj['action'])} (FAILED: {ev.get('error','')[:100]})")
+                history.append(f"{thought} -> {json.dumps(obj['action'])} (FAILED: {ev.get('error','')[:100]})")
                 continue
             if ev["event"] != "step":
                 stats["end"] = f"unexpected: {ev}"
                 break
             stats["invalid_actions"] += ev["invalid"]
-            history.append(f"{obj.get('thought','')} -> {json.dumps(obj['action'])}")
+            history.append(f"{thought} -> {json.dumps(obj['action'])}")
             if ev["done"]:
                 stats["end"] = "done"
                 break
+            prev_png, last_type, pending_step = png, obj["action"].get("type"), True
             time.sleep(2)  # Let the UI settle before the next look.
         if stats["end"] != "done":
             w.write("quit\n")
@@ -173,20 +210,27 @@ def episode(model, task, seed, out, max_steps, log):
 
 
 LOCK = threading.Lock()
+RULES = {}  # task -> extra prompt text from --rules
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--models", nargs="+", required=True)
     p.add_argument("--tasks", nargs="+", required=True)
-    p.add_argument("--seed", type=int, default=7)
+    p.add_argument("--seed", type=int, nargs="+", default=[7])
+    p.add_argument("--rules", nargs="*", default=[], metavar="TASK=FILE",
+                   help="append FILE's text to the prompt for TASK (per-task recording rules)")
     p.add_argument("--out", type=Path, default=ROOT / "var/teacher-bench")
     p.add_argument("--max-steps", type=int, default=40)
     p.add_argument("--workers-per-model", type=int, default=2)
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
+    for item in a.rules:
+        task, _, file = item.partition("=")
+        RULES[task] = Path(file).read_text()
     log = a.out / "results.jsonl"
     pools = {m: ThreadPoolExecutor(a.workers_per_model) for m in a.models}
-    futures = [pools[m].submit(episode, m, t, a.seed, a.out, a.max_steps, log) for t in a.tasks for m in a.models]
+    futures = [pools[m].submit(episode, m, t, seed, a.out, a.max_steps, log)
+               for seed in a.seed for t in a.tasks for m in a.models]
     for f in futures:
         f.result()
     sys.exit(0)

@@ -71,6 +71,20 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
             self.assertEqual(runtime._slot_for, {})
             self.assertEqual(len(runtime._free_slots), 1)
 
+    def test_open_app_does_not_launch_a_candidate_app_first(self) -> None:
+        with tempfile.TemporaryDirectory() as state_dir:
+            runtime = DockerEmulatorRuntime(self.config(state_dir))
+            runtime._request = Mock(side_effect=lambda method, path, **kw: (
+                {"goal": "Open the camera app."} if path == "/task/goal" else {"status": "success"}))
+            runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b"", b""))
+            runtime._set_screen = Mock()
+            runtime._adb = Mock(return_value=b"")
+            runtime._foreground_package = Mock(return_value="com.google.android.apps.nexuslauncher")
+            runtime.create("s")
+            runtime.initialize_task("s", "android_world", "android_world:OpenAppTaskEval:1000000", "unused")
+            self.assertFalse(any("monkey" in call.args for call in runtime._adb.call_args_list))
+            runtime.destroy("s")
+
     def test_failed_start_releases_episode_lock(self) -> None:
         with tempfile.TemporaryDirectory() as state_dir:
             runtime = DockerEmulatorRuntime(self.config(state_dir, guest_ready_timeout=0))

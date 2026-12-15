@@ -435,6 +435,11 @@ def run(work: Path) -> None:
 
     def watch(process: subprocess.Popen) -> None:
         status = process.wait()
+        if status < 0:
+            # Killed by a signal (OOM killer, node reclaim; eval_0c4cbfed lost 86 trials to a -9): exit as a
+            # signal so the pod script restarts the container; MAX_CONTAINER_RESTARTS still bounds a repeat.
+            print(f"sglang killed by signal {-status}; restarting the container", flush=True)
+            os._exit(128 - status)
         (work / "FAILED").write_text(f"sglang exited with status {status}; see sglang.log\n")
         os._exit(1)
 

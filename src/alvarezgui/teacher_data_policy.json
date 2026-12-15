@@ -1,0 +1,87 @@
+{
+  "version": "teacher-data-policy-v3",
+  "updated": "2026-12-14",
+  "summary": "教师轨迹进入 SFT 数据集前须依次通过：先诊断缺口、按规程录制、自动审计、截图复核；补新题默认从当前最佳 adapter 续训并回放旧数据；新模型须与底座同场成对评测、按题统计才能替换底座。",
+  "stages": [
+    {
+      "key": "record",
+      "title": "录制",
+      "owner": "教师代理（Opus；GPT 补缺；kimi 已停用，历史 r4/r7 轨迹保留）",
+      "rules": [
+        "先诊断再补录：逐帧看底座模型在目标题上的失败轨迹，写明缺的是哪个具体技能或恢复示范（如日期选择器翻月、计时器前导 0 与 X 退格、同前缀诱饵文件逐字核对），补录只针对这些缺口；只数成功率差不算诊断",
+        "缺口涉及容易按错的操作时，补 1–2 条“按错 → 发现 → 恢复”示范，mistake 步只进 history、不作训练目标",
+        "只录完成题面所需的最短路径，不加题面没要求的验证步（如复制剪贴板后再粘贴验证）；屏幕上没出现的提示、结果不得写进 thought",
+        "thought 只写截图上看得见的内容，禁止 calibrat/offset/coordinate/oracle/adb/seed/dumpsys/known position/as before",
+        "同一题的新轨迹要覆盖至少 2 种不同初始状态或入口（列表/网格视图、不同文件位置、不同入口路径）；同一模板只换 seed 的轨迹不算新覆盖",
+        "每条轨迹 mistake 至多 1 个，出现第 2 个即放弃该 seed 重录",
+        "步数不超过该题最短已知轨迹 1.5 倍；点击用 tap，tap 无效才改短 swipe",
+        "terminate 前再看一次屏幕核对 instruction；问答题必须带 answer",
+        "失败先重试；同一 seed 两次失败换 seed；至少 3 个 seed 失败才跳过并记录原因",
+        "训练 seed 不得落入评测段 1000000–1000999",
+        "每轮规程和进度行写明教师模型；build_teacher_dataset.py 的 --source 按教师填写（opus-teacher / gpt-teacher），不同教师不得混用同一 source"
+      ]
+    },
+    {
+      "key": "gate1",
+      "title": "第一关：自动审计",
+      "owner": "scripts/audit_teacher_episodes.py",
+      "thresholds": {
+        "max_mistakes": 1,
+        "max_repeat": 3,
+        "max_length_ratio": 1.5,
+        "dup_jaccard": 0.8,
+        "non_visual_pattern": "calibrat|offset|coordinat|oracle|\\badb\\b|\\bseed\\b|dumpsys|settings global|as before|previously recorded|known position"
+      },
+      "rules": [
+        "reject：非 oracle 成功、未以 terminate 结束、空 thought、mistake 超过 max_mistakes、步数超过同题成功轨迹中位数 × max_length_ratio",
+        "review：同一动作连续 ≥ max_repeat 次；与同题其他轨迹 thought 词集 Jaccard ≥ dup_jaccard",
+        "fix：thought 命中 non_visual_pattern"
+      ]
+    },
+    {
+      "key": "gate2",
+      "title": "第二关：截图复核",
+      "owner": "复核代理逐帧核对，人工抽查",
+      "rules": [
+        "逐帧核对 thought 与截图一致，确认误操作已标 mistake、确认步不是编造的提示或数值",
+        "结论 keep / fix / reject；fix 必须给出改写后的 thought，组装时逐条替换并校验每条改写都命中真实步骤",
+        "与已收录轨迹帧字节相同或同模板的只留一条"
+      ]
+    },
+    {
+      "key": "assemble",
+      "title": "组装",
+      "owner": "var/build_v*.py",
+      "rules": [
+        "补新题默认走续训：底座 = 当前最佳 adapter（12-14 起为 sft-v15-cont-final），数据 = 新题行 ×3 + 底座数据每题约 20% episode 回放（覆盖全部老题），lr 2e-5、1 epoch，其余配方同底座。v12–v14 的追加后从头重训三次都使老题移位（如 Retro/Calendar 8/8→0/8），新题也没学会；v15 续训新题 1/18→11/18 且老题不掉",
+        "确需从头重训（换基座、全量重建）时，底座数据原样保留，不做全局行数上限、去重或重排（v12 每题 60 行上限跌到 21/200），并写明理由",
+        "只追加通过第二关的 episode；与底座 episode 不得重复",
+        "排除评测 seed 与 Firecracker 不可判定题（DOCKER_TASKS 中只能走 Docker Emulator 的题）",
+        "写出 qc.json：底座、每条新增 episode 的来源与各关结论、按题型统计",
+        "续训模式（底座是 adapter、只训增量）要写明：底座重放比例、新数据重复次数（≤ 3）；重放和重复都要写进 qc.json，不写的视为 append 模式"
+      ]
+    },
+    {
+      "key": "gate3",
+      "title": "第三关：同场成对评测",
+      "owner": "评测请求（同一请求内含新模型与底座模型）",
+      "thresholds": {
+        "old_task_trials": 2,
+        "max_dropped_task_rate": 0.2,
+        "regression_task_margin": 5
+      },
+      "rules": [
+        "跨天结果不可比，必须在同一个评测请求里跑新模型与底座模型",
+        "只用两边都拿到完整判分的题比较；剔除率超过 max_dropped_task_rate 判本次评测无效，重跑",
+        "评测每题只有一组参数（seed 1000000）、temperature 0，同一题的多次 trial 基本是重跑：统计与显著性一律按题算，不按 trial 算（v14 按 trial p=0.033，按题 p=0.17）",
+        "老题：每题 old_task_trials 次合计记 0–2 分，逐题比较，统计掉（新<旧）与涨（新>旧）的题数",
+        "掉的题数 − 涨的题数 ≥ regression_task_margin 才判退化；反之判有些许提升；差在 ±4 内判无显著变化，不据此声称更好或更差",
+        "新题：每道目标题上，新模型合计分高于底座才算方向性改善；题数少（3 题 × 2 次）只能当信号，不能当证据",
+        "要判出 5 题以内的差异，老题要跑 4 次而不是 2 次；验收评测按 4 次跑，日常回归用 2 次",
+        "单次评测里个别题的升降不作结论；两次成对评测同向的题才算信号，方向相反的视为噪声",
+        "出现成批取消/error 或分数断崖，先查基础设施（sglang 被杀连带取消、沙箱泄漏、CFS 卡死）并补跑，查清前不判模型退化"
+      ],
+      "basis": "同模型同日两次评测，6–24% 的题结果会变（近期 4 次成对评测）。约 60 道可比题上，0–2 分合计的噪声标准差约 5 题，所以掉 1–4 题属于噪声，判不出退化。"
+    }
+  ]
+}

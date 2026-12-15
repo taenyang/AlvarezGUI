@@ -88,13 +88,6 @@ class DevicePhoneAgentTest(unittest.TestCase):
         self.assertIn("phone_stop", self.runtime.calls[-1][1])
         self.assertNotIn(TOKEN, " ".join(self.runtime.calls[-1][1]))
 
-    def test_docker_uses_host_gateway(self):
-        self.runtime.config.fixture_host = "host.docker.internal"
-        self.lab._sessions["lab-one"].runtime_backend = "docker"
-        self.lab.start_phone_agent("lab-one", "model-v1", "do it", 10)
-        start = next(call[1] for call in self.runtime.calls if "phone_start" in call[1])
-        self.assertIn("http://host.docker.internal:8600", " ".join(start))
-
     def test_missing_token_and_mode_conflicts_are_rejected(self):
         self.lab.settings = settings(None)
         with self.assertRaises(HTTPException) as missing:

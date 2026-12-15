@@ -437,7 +437,7 @@ class Consumer:
             self._run_episode(task_id, episode_id, sandbox_id, lease["lease_id"])
         except Exception as exc:
             log.warning("task %s failed in %s", task_id, sandbox_id, exc_info=True)
-            self._destroy_if_lease_owner(sandbox_id, lease["lease_id"])
+            self._destroy(sandbox_id)
             self._store_call("mark_failed_execution", task_id, episode_id, str(exc), lease["lease_id"])
             self._store_call("clear_sandbox_if_terminal", task_id, sandbox_id)
             return
@@ -509,7 +509,7 @@ class Consumer:
 
             if not recorded or result["done"]:
                 if result["done"]:
-                    self._destroy_if_lease_owner(sandbox_id, lease_id)
+                    self._destroy(sandbox_id)
                     self._store_call("clear_sandbox_if_terminal", task_id, sandbox_id)
                 return
             if context["current_step"] + 1 >= context["max_steps"]:
@@ -633,11 +633,11 @@ class Consumer:
             # The final screenshot is only for display; never fail a finished episode over it.
             return None
 
-    def _destroy_if_lease_owner(self, sandbox_id: str, lease_id: str) -> None:
-        if self._store_call("validate_lease", lease_id, sandbox_id) is not None:
-            self._destroy(sandbox_id)
-
     def _destroy(self, sandbox_id: str) -> None:
+        # Never gated on the lease: an expired lease is deleted and the task requeued with sandbox_id
+        # cleared, so nothing else would ever destroy this VM; leaked VMs kept their /30 until the
+        # 63-subnet pool ran dry ("no network endpoint available"). Safe because sandbox_<task_id> is
+        # local to this runtime and _active_tasks keeps a second attempt of the task off it meanwhile.
         # Called from failure paths: a cleanup error must not replace the task's own failure. It used to
         # escape (e.g. "sandbox has no network" after the VM died), leaving the task unmarked until its
         # lease expired 5 min later and the retry reported a misleading "sandbox is unhealthy".

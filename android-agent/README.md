@@ -4,7 +4,7 @@
 
 ## 1. 启动后端
 
-控制面 `.env` 增加至少 32 个随机字符的独立 token，并重启控制面：
+控制面 `.env`（本机 `alvarez-platform` 为 `var/platform.env`）增加至少 32 个随机字符的独立 token，并重启控制面：
 
 ```bash
 ALVAREZ_PHONE_API_TOKEN=replace-with-a-long-random-token
@@ -56,7 +56,7 @@ debug 包允许内网 HTTP；`assembleRelease` 生成的 release 包只允许 HT
 
 如需安装其他 APK，使用同一页面的 **安装 APK（仅安装）** 文件上传入口，最大 50 MiB；它不会启动应用，也不需要 Alvarez Agent 的手机 token。
 
-Firecracker 使用现有 guest NAT，将控制面端口转发到各 sandbox 的宿主地址，APK 访问 `192.168.250.1:<console_port>`；Redroid 使用 `host.docker.internal:<console_port>`。目前该入口支持 Firecracker 和 Docker Device Lab，不支持 Docker Emulator。APK 模式的 Console 轮询会自动刷新画面。
+Firecracker 使用现有 guest NAT，将控制面端口转发到各 sandbox 的宿主地址，APK 访问 `192.168.250.1:<console_port>`。目前该入口只支持 Firecracker Device Lab，不支持 Docker Emulator。APK 模式的 Console 轮询会自动刷新画面。
 
 Redroid 对无障碍手势注入支持不完整，因此 sandbox 内 APK 的动作通过带手机 token 的 `/phone-agent/action` 接口委托现有 ADB runtime 执行，且不计入手动执行记录；物理手机仍使用本地无障碍手势。
 

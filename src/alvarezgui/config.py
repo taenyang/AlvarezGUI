@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     minio_bucket: str = "alvarez"
     runtime_backend: str = Field(
         default="firecracker",
-        pattern="^(firecracker|docker|docker_emulator)$",
+        pattern="^(firecracker|docker_emulator|osworld)$",
         validation_alias=AliasChoices("ALVAREZ_RUNTIME_BACKEND", "RUNTIME_BACKEND"),
     )
     server_mode: Literal["all", "control_plane", "worker"] = Field(
@@ -50,10 +50,6 @@ class Settings(BaseSettings):
         default="docker",
         validation_alias=AliasChoices("ALVAREZ_DOCKER_BINARY", "DOCKER_BINARY"),
     )
-    docker_image: str = Field(
-        default="",
-        validation_alias=AliasChoices("ALVAREZ_DOCKER_IMAGE", "DOCKER_ANDROID_IMAGE"),
-    )
     docker_emulator_container: str = Field(
         default="androidworld-official", validation_alias="ALVAREZ_DOCKER_EMULATOR_CONTAINER"
     )
@@ -63,27 +59,33 @@ class Settings(BaseSettings):
     docker_emulator_slots: str = Field(
         default="", validation_alias="ALVAREZ_DOCKER_EMULATOR_SLOTS"
     )
-    docker_container_prefix: str = Field(
-        default="alvarez-android",
-        validation_alias=AliasChoices("ALVAREZ_DOCKER_CONTAINER_PREFIX", "DOCKER_CONTAINER_PREFIX"),
+    # osworld: one desktop container per episode, driven over the guest's HTTP server.
+    osworld_image: str = Field(default="", validation_alias="ALVAREZ_OSWORLD_IMAGE")
+    # Pinned upstream checkout with evaluation_examples/examples/<domain>/<id>.json.
+    osworld_tasks_dir: Path = Field(
+        default=Path("var/osworld/evaluation_examples/examples"),
+        validation_alias="ALVAREZ_OSWORLD_TASKS_DIR",
     )
-    docker_fixture_host: str = Field(
-        default="host.docker.internal",
-        validation_alias=AliasChoices("ALVAREZ_DOCKER_FIXTURE_HOST", "DOCKER_FIXTURE_HOST"),
-    )
+    osworld_port_base: int = Field(default=15000, ge=1, le=65000,
+                                   validation_alias="ALVAREZ_OSWORLD_PORT_BASE")
+    osworld_screen: str = Field(default="1920x1080", pattern=r"^\d{3,4}x\d{3,4}$",
+                                validation_alias="ALVAREZ_OSWORLD_SCREEN")
+    osworld_cpus: int = Field(default=4, ge=1, le=64, validation_alias="ALVAREZ_OSWORLD_CPUS")
+    osworld_memory: str = Field(default="4g", pattern=r"^\d{1,3}[gGmM]$",
+                                validation_alias="ALVAREZ_OSWORLD_MEMORY")
+    osworld_shm_size: str = Field(default="2g", pattern=r"^\d{1,3}[gGmM]$",
+                                  validation_alias="ALVAREZ_OSWORLD_SHM_SIZE")
+    # Pass /dev/kvm through to the container; without it the guest desktop runs under TCG.
+    osworld_kvm: bool = Field(default=True, validation_alias="ALVAREZ_OSWORLD_KVM")
+    # Ubuntu qcow2 the container boots as /System.qcow2 (upstream xlangai/ubuntu_osworld).
+    osworld_vm_image: Path | None = Field(default=None, validation_alias="ALVAREZ_OSWORLD_VM_IMAGE")
+    osworld_disk_size: str = Field(default="32G", pattern=r"^\d{1,3}[gG]$",
+                                   validation_alias="ALVAREZ_OSWORLD_DISK_SIZE")
     docker_startup_timeout_seconds: float = Field(
         default=180.0,
         gt=0,
         le=900,
         validation_alias=AliasChoices("ALVAREZ_DOCKER_STARTUP_TIMEOUT_SECONDS", "DOCKER_STARTUP_TIMEOUT_SECONDS"),
-    )
-    docker_privileged: bool = Field(
-        default=False,
-        validation_alias=AliasChoices("ALVAREZ_DOCKER_PRIVILEGED", "DOCKER_PRIVILEGED"),
-    )
-    docker_binderfs_path: Path = Field(
-        default=Path("/dev/binderfs"),
-        validation_alias=AliasChoices("ALVAREZ_DOCKER_BINDERFS_PATH", "DOCKER_BINDERFS_PATH"),
     )
     firecracker_binary: Path = Path("/usr/local/bin/firecracker")
     microvm_kernel_image: Path = Path("./var/microvm/images/vmlinux")
@@ -135,8 +137,8 @@ class Settings(BaseSettings):
             if backend.strip()
         )
         backends = configured or (self.runtime_backend,)
-        if any(backend not in {"firecracker", "docker", "docker_emulator"} for backend in backends):
-            raise ValueError("ALVAREZ_SCHEDULER_BACKENDS must contain firecracker, docker and/or docker_emulator")
+        if any(backend not in {"firecracker", "docker_emulator", "osworld"} for backend in backends):
+            raise ValueError("ALVAREZ_SCHEDULER_BACKENDS must contain firecracker, docker_emulator and/or osworld")
         return tuple(dict.fromkeys(backends))
 
     @property

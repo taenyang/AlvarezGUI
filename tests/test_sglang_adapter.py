@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -314,6 +315,33 @@ class StartRetryTest(unittest.TestCase):
             self.assertEqual((launched, url), (["1111", "2222"], "http://127.0.0.1:2222"))
             self.assertEqual(killed, [(4242, sglang_adapter.signal.SIGTERM)])  # Group killed, not left holding GPU memory.
             self.assertEqual([process.port for process in current], ["2222"])
+
+    def test_sglang_killed_by_signal_restarts_the_container_instead_of_failing(self):
+        from alvarezgui import sglang_adapter
+
+        for status, code, failed in ((-9, 137, False), (1, 1, True)):
+            class Process:
+                pid = 0
+
+                def wait(self, status=status):
+                    return status
+
+            def start(path, log_path, current, memory, extra):
+                current.append(Process())
+                return "http://127.0.0.1:2222"
+
+            exits = []
+            with tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                (work / "spec.json").write_text(json.dumps({"models": {"v": str(work)}}))
+                (work / "token").write_text("secret")
+                (work / "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
+                with patch.object(sglang_adapter, "_start", start), \
+                        patch.object(sglang_adapter, "serve", lambda *a, **k: time.sleep(0.5)), \
+                        patch.object(sglang_adapter.os, "_exit", lambda c: (exits.append(c), sys.exit())), \
+                        patch.object(sglang_adapter.signal, "signal"):
+                    sglang_adapter.run(work)
+                self.assertEqual((exits, (work / "FAILED").exists()), ([code], failed))
 
     def test_run_serves_adapter_once_sglang_is_ready(self):
         from alvarezgui import sglang_adapter

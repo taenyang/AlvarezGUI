@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 
 # Model coordinates are normalized to the screenshot: 0..999 on each axis, (0,0) top-left,
@@ -62,6 +63,40 @@ class WaitAction(Action):
     duration_ms: int = Field(default=1_000, ge=1, le=120_000)
 
 
+# Desktop-only actions (osworld). The android prompts never offer them, so a checkpoint trained
+# there keeps emitting the types it was taught.
+class DoubleClickAction(Action):
+    type: Literal["double_click"] = "double_click"
+    x: int = Field(ge=0, lt=COORDINATE_SCALE)
+    y: int = Field(ge=0, lt=COORDINATE_SCALE)
+
+
+class RightClickAction(Action):
+    type: Literal["right_click"] = "right_click"
+    x: int = Field(ge=0, lt=COORDINATE_SCALE)
+    y: int = Field(ge=0, lt=COORDINATE_SCALE)
+
+
+class ScrollAction(Action):
+    type: Literal["scroll"] = "scroll"
+    x: int = Field(ge=0, lt=COORDINATE_SCALE)
+    y: int = Field(ge=0, lt=COORDINATE_SCALE)
+    # Wheel notches; positive scrolls down.
+    dy: int = Field(ge=-100, le=100)
+
+
+class HotkeyAction(Action):
+    type: Literal["hotkey"] = "hotkey"
+    keys: list[str] = Field(min_length=1, max_length=4)
+
+    @field_validator("keys")
+    @classmethod
+    def _key_names(cls, value: list[str]) -> list[str]:
+        if any(not re.fullmatch(r"[A-Za-z0-9_+-]{1,32}", key) for key in value):
+            raise ValueError("hotkey keys must be single key names such as ctrl, shift, s")
+        return value
+
+
 class TerminateAction(Action):
     type: Literal["terminate"] = "terminate"
     reason: str = Field(default="model_requested", min_length=1, max_length=500)
@@ -77,6 +112,10 @@ _ACTION_TYPES = {
     "home": HomeAction,
     "enter": EnterAction,
     "long_press": LongPressAction,
+    "double_click": DoubleClickAction,
+    "right_click": RightClickAction,
+    "scroll": ScrollAction,
+    "hotkey": HotkeyAction,
     "wait": WaitAction,
     "terminate": TerminateAction,
 }

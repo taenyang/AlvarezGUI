@@ -108,15 +108,15 @@ class TasksApiTest(unittest.TestCase):
         replay_status, replay = self.create("legacy-key")
         self.assertEqual((first_status, replay_status), (201, 200))
         self.assertEqual(replay["task_id"], first["task_id"])
-        self.assertEqual(self.create("legacy-key", runtime_backend="docker")[0], 409)
+        self.assertEqual(self.create("legacy-key", runtime_backend="docker_emulator")[0], 409)
 
     def test_docker_task_persistence_and_backend_conflict(self) -> None:
-        status, created = self.create("docker-key", runtime_backend="docker")
+        status, created = self.create("docker-key", runtime_backend="docker_emulator")
         self.assertEqual(status, 201)
-        self.assertEqual(self.create("docker-key", runtime_backend="docker")[0], 200)
+        self.assertEqual(self.create("docker-key", runtime_backend="docker_emulator")[0], 200)
         self.assertEqual(self.create("docker-key", runtime_backend="firecracker")[0], 409)
         _, task = request(self.app, "GET", f"/api/v1/tasks/{created['task_id']}")
-        self.assertEqual(task["runtime_backend"], "docker")
+        self.assertEqual(task["runtime_backend"], "docker_emulator")
         request(self.app, "POST", f"/api/v1/tasks/{created['task_id']}/cancel", {"reason": "test_cleanup"})
 
     def test_idempotent_replay_and_conflict(self) -> None:

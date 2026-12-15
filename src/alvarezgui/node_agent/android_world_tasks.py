@@ -10,11 +10,16 @@ import threading
 from pathlib import Path
 from typing import Any
 
-# Device-backed tasks use the official Docker/Emulator runtime. Firecracker and redroid reject them.
+# Device-backed tasks use the official Docker/Emulator runtime. Firecracker rejects them.
 DOCKER_TASKS = frozenset({
     "CameraTakePhoto", "CameraTakeVideo",
     "SimpleSmsReply", "SimpleSmsReplyMostRecent", "SimpleSmsResend", "SimpleSmsSend",
     "SimpleSmsSendClipboardContent", "SimpleSmsSendReceivedAddress", "MarkorCreateNoteAndSms",
+    # Radio tasks: Firecracker sandboxes have no radio hardware ("turn on" only writes settings/global),
+    # the official emulator has a real virtual radio, so they run and grade here instead.
+    "SystemBluetoothTurnOff", "SystemWifiTurnOff", "TurnOffWifiAndTurnOnBluetooth",
+    # Formal eval seed asks for the camera; Firecracker has no camera device, the app never starts.
+    "OpenAppTaskEval", "TurnOnWifiAndOpenApp",
 })
 
 

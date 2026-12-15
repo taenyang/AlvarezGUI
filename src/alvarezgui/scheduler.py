@@ -36,9 +36,9 @@ class Scheduler:
         self.use_node_capacity = use_node_capacity
         self.runtime_backends = runtime_backends or (self.settings.runtime_backend,)
         if not self.runtime_backends or any(
-            backend not in {"firecracker", "docker", "docker_emulator"} for backend in self.runtime_backends
+            backend not in {"firecracker", "docker_emulator", "osworld"} for backend in self.runtime_backends
         ):
-            raise ValueError("runtime_backends must contain firecracker, docker and/or docker_emulator")
+            raise ValueError("runtime_backends must contain firecracker, docker_emulator and/or osworld")
 
     def run_once(self) -> dict[str, Any] | None:
         if self.stream is not None:
@@ -56,7 +56,7 @@ class Scheduler:
             capacity = self.max_active
             if self.use_node_capacity:
                 role = "microvm" if backend == "firecracker" else "docker"
-                # Redroid and the official Emulator share the docker role but not capacity.
+                # The official Emulator and OSWorld share the docker role but not capacity.
                 capacity = sum(
                     node["capacity"]["sandboxes"]
                     for node in nodes

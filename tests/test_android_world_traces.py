@@ -64,6 +64,33 @@ def test_mistakes_are_history_not_targets_and_half_trajectories_are_dropped() ->
         build({"e": [step(0, done, thought="word " * 31)]}, steps=8, allow_unfinished=False)
 
 
+
+def test_length_and_task_row_caps_drop_whole_episodes() -> None:
+    """Over-budget episodes are removed whole; no successful terminate step is truncated away."""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from build_teacher_dataset import build
+
+    def episode(task, seed, steps):
+        rows = []
+        for i in range(steps):
+            action = {"type": "tap", "x": 1, "y": 1} if i + 1 < steps else {"type": "terminate", "reason": "done"}
+            rows.append({"id": f"{task}:{seed}:{i}", "episode_id": f"{task}:{seed}",
+                         "group_id": task, "step_id": i, "image": "x.png", "thought": "next",
+                         "conversations": [{"role": "user", "content": "Do it"},
+                                           {"role": "assistant", "content": json.dumps(action)}]})
+        return rows
+
+    episodes = {"Short:1": episode("Short", 1, 2), "Long:1": episode("Long", 1, 4),
+                "Short:2": episode("Short", 2, 2)}
+    plain, _, report = build(episodes, 8, False, max_episode_steps=3, max_task_rows=2)
+    assert {row["episode_id"] for row in plain} == {"Short:1"}
+    assert (report["dropped_overlong"], report["dropped_task_cap"]) == (1, 1)
+    assert json.loads(plain[-1]["conversations"][-1]["content"])["type"] == "terminate"
+
+
 def test_teacher_terminate_contract_is_checked_before_a_row_is_built() -> None:
     """Free-text reasons and unanswered questions are rejected with a correction the teacher can send."""
     import sys
@@ -138,3 +165,33 @@ def test_thought_punctuation_is_folded_but_typed_text_is_not():
     target = json.loads(thought_rows[0]["conversations"][1]["content"])
     assert target["thought"] == "I'll type the cafe note"
     assert target["text"] == "café — naive"  # Typed into a real field: never folded.
+
+
+def test_audit_rejects_noisy_episodes_and_flags_non_visual_thoughts() -> None:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from audit_teacher_episodes import audit
+
+    def ep(eid, actions, thoughts=None, mistakes=(), success=True):
+        rows = []
+        for i, a in enumerate(actions):
+            rows.append({"step_id": i, "thought": (thoughts or {}).get(i, f"look at screen {eid} {i}"),
+                         "mistake": i in mistakes, "done": i == len(actions) - 1,
+                         "reward": {"success": success and i == len(actions) - 1},
+                         "conversations": [{"role": "assistant", "content": json.dumps(a)}]})
+        return rows
+
+    tap = lambda x: {"type": "tap", "x": x, "y": 1}
+    end = {"type": "terminate", "reason": "done"}
+    report = audit({
+        "T:1": ep("a", [tap(1), tap(2), end]),
+        "T:2": ep("b", [tap(1)] * 3 + [tap(i) for i in range(2, 10)] + [end]),  # 12 steps > 1.5x median
+        "T:3": ep("c", [tap(1), tap(2), end], {1: "tap the calibrated offset"}),
+        "T:4": ep("d", [tap(1), tap(2), tap(3), tap(4), end], mistakes={1, 2}),
+        "T:5": ep("e", [tap(1), end], success=False),
+    })
+    assert {k: v["verdict"] for k, v in report.items()} == {
+        "T:1": "keep", "T:2": "reject", "T:3": "fix", "T:4": "reject", "T:5": "reject"}
+    assert any("3x" in i for i in report["T:2"]["issues"])  # also over 1.5x the shortest

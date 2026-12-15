@@ -87,7 +87,7 @@ class EvaluationRequest(BaseModel):
     max_steps: int = Field(default=5, ge=1, le=80)
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     seed: int = 0
-    runtime_backend: Literal["firecracker", "docker", "docker_emulator"] = "firecracker"
+    runtime_backend: Literal["firecracker", "docker_emulator", "osworld"] = "firecracker"
     # The H800 launcher deploys the models for this evaluation; older evaluations may record "4090".
     accelerator: Literal["h800"] = "h800"
     # None: each model serves the format it was trained on (a base model defaults to action-v1).
@@ -112,6 +112,8 @@ class EvaluationRequest(BaseModel):
                     raise ValueError("AndroidWorld task/runtime mismatch or non-preflighted seed")
                 if spec.instruction is not None:
                     raise ValueError("AndroidWorld evaluations use the frozen task instruction")
+            elif spec.task_type == "osworld" and self.runtime_backend != "osworld":
+                raise ValueError("osworld task requires the osworld runtime")
         return self
 
 
@@ -300,7 +302,7 @@ class ConsoleStore:
                        (SELECT count(*) FROM sandbox_leases l
                         JOIN tasks t ON t.task_id = l.task_id
                         WHERE l.node_id = n.node_id
-                          AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator')
+                          AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')
                           AND l.expires_at > CURRENT_TIMESTAMP) AS active_sandboxes
                 FROM nodes AS n ORDER BY n.role DESC, n.node_id
                 """
@@ -323,7 +325,7 @@ class ConsoleStore:
                 JOIN episodes AS e ON e.task_id = t.task_id
                 LEFT JOIN sandbox_leases AS l ON l.task_id = t.task_id
                 WHERE t.sandbox_id IS NOT NULL
-                  AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator')
+                  AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')
                 ORDER BY t.started_at NULLS LAST
                 """
             ).fetchall()
@@ -786,7 +788,8 @@ class ConsoleStore:
 
     def retry_errored_trials(self, eval_id: str | None = None) -> list[dict[str, Any]]:
         """Requeue, with the same seed, each evaluation slot whose latest attempt hit an infrastructure
-        error (outcome "error"); policy outcomes stay. Without eval_id (the scheduler's sweep) only
+        error (outcome "error"), or, for an explicit eval_id, was canceled by an H800 model service failure;
+        policy outcomes and user cancellations stay. Without eval_id (the scheduler's sweep) only
         evaluations with an error in the last 30 minutes are scanned, up to MAX_TRIAL_ATTEMPTS.
         An explicit eval_id bypasses the automatic cap, backoff, batch limit and circuit breaker."""
         automatic = eval_id is None
@@ -800,7 +803,7 @@ class ConsoleStore:
             rows = self.connection.execute(
                 f"""
                 SELECT t.eval_id, t.task_type, t.instruction, t.app_image, t.policy_version, t.max_steps,
-                       t.temperature, t.seed, t.runtime_backend, t.status, t.updated_at, e.result
+                       t.temperature, t.seed, t.runtime_backend, t.status, t.updated_at, e.result, e.cancel_reason
                 FROM tasks AS t JOIN episodes AS e ON e.task_id = t.task_id
                 WHERE {scope[0]}
                 ORDER BY t.created_at
@@ -816,7 +819,11 @@ class ConsoleStore:
                 attempts[slot] = attempts.get(slot, 0) + 1
             tasks = TaskStore(self.connection)
             for slot, row in latest.items():
-                if trial_outcome(row["status"], row["result"]) != "error":
+                outcome = trial_outcome(row["status"], row["result"])
+                # An explicit retry also requeues trials canceled because a model pod died, not by a user.
+                infra_canceled = (not automatic and outcome == "canceled"
+                                  and (row["cancel_reason"] or "").startswith("h800_model_service_failed"))
+                if outcome != "error" and not infra_canceled:
                     continue
                 if automatic and (
                         attempts[slot] >= MAX_TRIAL_ATTEMPTS or len(created) >= AUTOMATIC_RETRY_BATCH

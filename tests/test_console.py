@@ -11,6 +11,7 @@ import zipfile
 import zlib
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlencode
 
@@ -307,6 +308,22 @@ class ConsoleApiTest(unittest.TestCase):
                          [(7, 1), (8, 7), (9, 1)])
         self.assertEqual((rerun["status"], rerun["summary"][0]["successes"], rerun["summary"][0]["scored"]),
                          ("FINISHED", 3, 3))
+        # A trial canceled because its model pod died is rerun by an explicit retry; a user cancellation is not.
+        with connect(self.settings) as connection:
+            for seed, reason in ((7, "h800_model_service_failed: sglang exited with status -9"), (9, "evaluation_canceled")):
+                connection.execute(
+                    """UPDATE episodes SET status = 'CANCELED', cancel_reason = %s WHERE task_id =
+                       (SELECT task_id FROM tasks WHERE eval_id = %s AND policy_version = 'grpo-v1' AND seed = %s)""",
+                    (reason, eval_id, seed))
+                connection.execute("UPDATE tasks SET status = 'CANCELED' WHERE eval_id = %s AND policy_version = 'grpo-v1'"
+                                   " AND seed = %s", (eval_id, seed))
+            self.assertEqual(ConsoleStore(connection).retry_errored_trials(), [])  # The sweep leaves cancellations.
+            connection.commit()
+        self.assertEqual(retry()["retried_trials"], 1)
+        self.drain()
+        rerun = json.loads(call(self.app, "GET", f"/api/v1/evaluations/{eval_id}", headers=bearer())[2])
+        self.assertEqual([(t["seed"], t["attempts"], t["outcome"]) for t in rerun["trials"] if t["policy_version"] == "grpo-v1"],
+                         [(7, 2, "success"), (8, 1, "success"), (9, 1, "canceled")])
         listed = json.loads(call(self.app, "GET", "/api/v1/evaluations", headers=bearer())[2])
         self.assertEqual(next(e for e in listed if e["eval_id"] == eval_id)["trials"], 6)
         episode_id = evaluation["trials"][0]["episode_id"]
@@ -381,6 +398,12 @@ class ConsoleApiTest(unittest.TestCase):
             status, _, payload = call(self.app, "GET", "/api/v1/datasets/view-v1/rows/2/image", headers=bearer())
             self.assertEqual((status, payload), (200, png))
             self.assertEqual(call(self.app, "GET", "/api/v1/datasets/view-v1/rows/3/image", headers=bearer())[0], 404)
+            self.assertEqual(call(self.app, "GET", "/api/v1/datasets/view-v1/qc", headers=bearer())[0], 404)
+            (Path(tmp) / "qc.json").write_text(json.dumps({"policy_version": "p1", "added": []}))
+            qc = json.loads(call(self.app, "GET", "/api/v1/datasets/view-v1/qc", headers=bearer())[2])
+            self.assertEqual(qc["policy_version"], "p1")
+        policy = json.loads(call(self.app, "GET", "/api/v1/teacher-data-policy", headers=bearer())[2])
+        self.assertEqual([s["key"] for s in policy["stages"]], ["record", "gate1", "gate2", "assemble", "gate3"])
         self.assertEqual(call(self.app, "GET", "/api/v1/datasets/missing/rows", headers=bearer())[0], 404)
         task_set = json.loads(call(self.app, "GET", "/api/v1/task-sets/sokoban-eval", headers=bearer())[2])
         self.assertEqual(len(task_set["tasks"]), 16)  # validation + test levels
@@ -511,10 +534,10 @@ class ConsoleApiTest(unittest.TestCase):
             self.assertEqual((status, json.loads(payload)["detail"]["code"]), (409, "MERGE_PENDING"))
 
     def test_catalog_exposes_configured_docker_runtime_for_training(self) -> None:
-        settings = self.settings.model_copy(update={"runtime_backend": "docker", "docker_image": "android:test"})
+        settings = self.settings.model_copy(update={"runtime_backend": "docker_emulator"})
         catalog = json.loads(call(create_app(settings), "GET", "/api/v1/catalog", headers=bearer())[2])
-        self.assertEqual(catalog["runtime_backend"], "docker")
-        self.assertEqual(catalog["runtime_backends"], ["docker"])
+        self.assertEqual(catalog["runtime_backend"], "docker_emulator")
+        self.assertEqual(catalog["runtime_backends"], ["docker_emulator"])
 
     def test_docker_training_run_is_persisted_and_claimable(self) -> None:
         run_body = {
@@ -522,7 +545,7 @@ class ConsoleApiTest(unittest.TestCase):
             "base_model": "base-v1",
             "environment_version": "android-docker-v1",
             "reward_version": "android-task-v1",
-            "runtime_backend": "docker",
+            "runtime_backend": "docker_emulator",
             "config": {"tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}]},
         }
         status, _, payload = call(
@@ -534,9 +557,9 @@ class ConsoleApiTest(unittest.TestCase):
         )
         self.assertEqual(status, 201)
         run = json.loads(payload)
-        self.assertEqual(run["runtime_backend"], "docker")
+        self.assertEqual(run["runtime_backend"], "docker_emulator")
         claimed = json.loads(call(self.app, "POST", "/internal/v1/training/claim", headers=bearer())[2])["run"]
-        self.assertEqual((claimed["run_id"], claimed["runtime_backend"]), (run["run_id"], "docker"))
+        self.assertEqual((claimed["run_id"], claimed["runtime_backend"]), (run["run_id"], "docker_emulator"))
 
     def test_fake_runtime_requests_are_rejected(self) -> None:
         run_body = {
@@ -636,7 +659,7 @@ class ConsoleApiTest(unittest.TestCase):
             "name": "sokoban docker check",
             "model_versions": ["base-v1"],
             "tasks": [{"task_type": "sokoban", "app_image": "android-sokoban-v1"}],
-            "runtime_backend": "docker",
+            "runtime_backend": "docker_emulator",
         }
         status, _, payload = call(
             self.app,
@@ -652,7 +675,7 @@ class ConsoleApiTest(unittest.TestCase):
                 "SELECT runtime_backend FROM tasks WHERE eval_id = %s",
                 (eval_id,),
             ).fetchone()
-        self.assertEqual((json.loads(payload)["name"], row["runtime_backend"]), ("sokoban docker check", "docker"))
+        self.assertEqual((json.loads(payload)["name"], row["runtime_backend"]), ("sokoban docker check", "docker_emulator"))
 
     def test_h800_evaluation_waits_for_published_endpoint_and_uses_it(self) -> None:
         body = {"model_versions": ["base-v1"], "tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}],
@@ -1437,7 +1460,7 @@ class ConsolePureTest(unittest.TestCase):
         self.assertIsNone(_step_seed(None, 3))
 
     def test_automatic_evaluation_preserves_runtime_backend(self) -> None:
-        for backend in ("docker", "firecracker", None):
+        for backend in ("docker_emulator", "firecracker", None):
             with self.subTest(backend=backend):
                 cp = MagicMock()
                 cp.call.side_effect = lambda method, path, *args: (
@@ -1489,6 +1512,73 @@ class ConsolePureTest(unittest.TestCase):
         self.assertEqual(deleted, ["g-r0", "g-r2", "g-r4"])
         paths = [c.args[1] for c in cp.call.call_args_list]
         self.assertGreater(paths.index("/api/v1/evaluations"), paths.index("/api/v1/model-versions/g-r4"))
+
+    def test_publish_merges_an_adapter_once_and_defers_its_evaluation(self) -> None:
+        run = {"run_id": "run_x", "base_model": "b", "config": {
+            "eval_trials": 1, "max_steps": 1, "eval_tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}]}}
+
+        def call(method, path, body=None, headers=None):
+            if path.startswith("/internal/v1/model-versions/"):
+                return {"adapter": True}
+            if path == "/api/v1/catalog":
+                return {"model_versions": []}
+            return {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            cp = MagicMock()
+            cp.call.side_effect = call
+            agent = TrainingAgent(cp, work_root=Path(directory))
+            agent.publish(run, "m-final")
+            merge = next(c for c in cp.call.call_args_list if c.args[1] == "/api/v1/model-versions/m-final/merge")
+            self.assertEqual(merge.args[2], {"target_version": "m-final-merged"})
+            paths = [c.args[1] for c in cp.call.call_args_list]
+            self.assertNotIn("/api/v1/evaluations", paths)  # the merged version does not exist yet
+            pending = json.loads((Path(directory) / "run_x" / "auto-eval.json").read_text())
+            self.assertEqual(pending["body"]["model_versions"], ["m-final-merged"])
+            self.assertEqual(pending["idempotency_key"], "run_x:auto-eval")
+
+    def test_publish_evaluates_full_weights_without_merging(self) -> None:
+        run = {"run_id": "run_x", "base_model": "b", "config": {
+            "eval_trials": 1, "max_steps": 1, "eval_tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}]}}
+
+        def call(method, path, body=None, headers=None):
+            if path.startswith("/internal/v1/model-versions/"):
+                return {"adapter": False}
+            if path == "/api/v1/catalog":
+                return {"model_versions": []}
+            return {"eval_id": "e"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            cp = MagicMock()
+            cp.call.side_effect = call
+            agent = TrainingAgent(cp, work_root=Path(directory))
+            agent.publish(run, "m-final")
+            paths = [c.args[1] for c in cp.call.call_args_list]
+            self.assertFalse([p for p in paths if p.endswith("/merge")])
+            evaluation = next(c for c in cp.call.call_args_list if c.args[1] == "/api/v1/evaluations")
+            self.assertEqual(evaluation.args[2]["model_versions"], ["m-final"])
+            self.assertFalse((Path(directory) / "run_x" / "auto-eval.json").exists())
+
+    def test_merge_failure_falls_back_to_evaluating_the_adapter(self) -> None:
+        run = {"run_id": "run_x", "base_model": "b", "config": {
+            "eval_trials": 1, "max_steps": 1, "eval_tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}]}}
+
+        def call(method, path, body=None, headers=None):
+            if path.startswith("/internal/v1/model-versions/"):
+                return {"adapter": True}
+            if path.endswith("/merge"):
+                raise HTTPError("http://cp", 500, "boom", None, None)
+            if path == "/api/v1/catalog":
+                return {"model_versions": []}
+            return {"eval_id": "e"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            cp = MagicMock()
+            cp.call.side_effect = call
+            agent = TrainingAgent(cp, work_root=Path(directory))
+            agent.publish(run, "m-final")
+            evaluation = next(c for c in cp.call.call_args_list if c.args[1] == "/api/v1/evaluations")
+            self.assertEqual(evaluation.args[2]["model_versions"], ["m-final"])
 
     def test_register_epochs_registers_epoch_models_in_order(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1614,7 +1704,7 @@ class ConsolePureTest(unittest.TestCase):
             "android-sokoban-v1:validation-000", "android-sokoban-v1:test-000"])
         # No task or trial ceiling: 100 AndroidWorld tasks fit one run and one evaluation.
         world = TrainingConfig(train_set="android_world-train", eval_set="android_world-eval", tasks_per_round=8)
-        self.assertEqual((len(world.tasks), len(world.eval_tasks)), (100, 100))
+        self.assertEqual((len(world.tasks), len(world.eval_tasks)), (95, 95))
         EvaluationRequest(model_versions=[f"v{i}" for i in range(6)],
                           tasks=[t.model_dump() for t in world.eval_tasks], trials_per_task=50)
         # A stored, already-expanded config can be submitted again.
@@ -1752,14 +1842,14 @@ const assert = require('node:assert/strict');
 const node = (node_id, role, runtime_backend) => ({ node_id, role, resources: { runtime_backend } });
 const nodes = [
   node('fc-1', 'microvm', 'firecracker'),
-  node('docker-1', 'docker', 'docker'),
+  node('osworld-1', 'docker', 'osworld'),
   node('fc-2', 'microvm', 'firecracker'),
   node('emulator-1', 'docker', 'docker_emulator'),
   node('gpu-1', 'gpu', null),
 ];
 assert.deepEqual([...nodeGroups(nodes)].map(([key, rows]) => [key, rows.map((n) => n.node_id)]), [
   ['microvm:firecracker', ['fc-1', 'fc-2']],
-  ['docker:docker', ['docker-1']],
+  ['docker:osworld', ['osworld-1']],
   ['docker:docker_emulator', ['emulator-1']],
   ['gpu:unknown', ['gpu-1']],
 ]);

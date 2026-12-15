@@ -11,7 +11,7 @@ from alvarezgui.model_families import MINICPM_V_4_7, QWEN3_VL
 from alvarezgui.policy_training import (
     DatasetValidationError, _adapter_base_model, _collate_sft, _direction_head, _direction_targets,
     _language_attention_targets, _lora_model, _masked_batch, _messages, _perception_features,
-    _perception_head_features, _pool_spatial, _save_sft_epoch, _sft_checkpoints,
+    _perception_head_features, _pool_spatial, _save_sft_state, _sft_checkpoints,
     _sft_dataset_digest, _sft_sample_losses, _structured_targets, _top_layer_modules,
     _visual_features, group_advantages,
     load_dataset, load_perception_head, main,
@@ -846,7 +846,8 @@ class MiniCPMTrainingTest(unittest.TestCase):
                     for index, values in expected_state["state"].items():
                         for key, value in values.items():
                             torch.testing.assert_close(state["state"][index][key], value, rtol=0, atol=0)
-                    saved_recipe = json.loads((root / "epoch-00000002/training_state.json").read_text())["recipe"]
+                    self.assertEqual([p.name for p in _sft_checkpoints(root)], ["step-0000000006"])
+                    saved_recipe = json.loads((root / "step-0000000006/training_state.json").read_text())["recipe"]
                     self.assertEqual(saved_recipe["train_top_layers"], 2)
                     self.assertEqual(saved_recipe["top_layer_learning_rate"], 1e-6)
 
@@ -895,39 +896,32 @@ class MiniCPMTrainingTest(unittest.TestCase):
             load.assert_called_once()
             trainer.assert_called_once()
 
-    def test_sft_epoch_publication_ignores_partial_saves_and_retains_two(self) -> None:
+    def test_sft_state_publication_ignores_partial_saves_and_keeps_only_newest(self) -> None:
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("requires torch")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            model = torch.nn.Linear(2, 2)
+            model.bias.requires_grad_(False)  # Frozen weights are not part of the resume state.
+            optimizer = torch.optim.AdamW([model.weight], lr=.1)
+            state = {"recipe": {}, "completed_epochs": 0, "epoch_batches": 2, "losses": [.5, .4], "updates": 1}
+            _save_sft_state(model, optimizer, torch, root, state)
+            state.update(epoch_batches=0, completed_epochs=1, losses=[.5, .4, .3])
+            _save_sft_state(model, optimizer, torch, root, state)
+            self.assertEqual([path.name for path in _sft_checkpoints(root)], ["step-0000000003"])
+            latest = root / "step-0000000003"
+            self.assertEqual(set(torch.load(latest / "trainable.pt")), {"weight"})
+            self.assertEqual(json.loads((latest / "training_state.json").read_text()), state)
 
-            def save_state(path):
-                pending = Path(path)
-                self.assertTrue(pending.name.endswith(".incomplete"))
-                self.assertFalse((pending / "stale").exists())
-                pending.mkdir()
-                (pending / "model.safetensors").write_bytes(b"state")
-
-            accelerator = Mock(save_state=Mock(side_effect=save_state))
-            state = {"recipe": {}, "completed_epochs": 1, "losses": [.5], "updates": 1}
-            for epoch in (1, 2):
-                state["completed_epochs"] = epoch
-                _save_sft_epoch(accelerator, root, state)
-            previous = _sft_checkpoints(root)
-            state["completed_epochs"] = 3
-
-            def interrupted(path):
-                save_state(path)
-                (Path(path) / "stale").touch()
-                raise RuntimeError("preempted while saving")
-
-            accelerator.save_state.side_effect = interrupted
-            with self.assertRaisesRegex(RuntimeError, "preempted"):
-                _save_sft_epoch(accelerator, root, state)
-            self.assertEqual(_sft_checkpoints(root), previous)
-            self.assertFalse((root / "epoch-00000003").exists())
-            accelerator.save_state.side_effect = save_state
-            _save_sft_epoch(accelerator, root, state)
-            self.assertEqual([path.name for path in _sft_checkpoints(root)], ["epoch-00000002", "epoch-00000003"])
-            self.assertEqual(json.loads((root / "epoch-00000003/training_state.json").read_text()), state)
+            state["losses"] = [.5, .4, .3, .2]
+            with patch.object(torch, "save", side_effect=RuntimeError("preempted while saving")):
+                with self.assertRaisesRegex(RuntimeError, "preempted"):
+                    _save_sft_state(model, optimizer, torch, root, state)
+            self.assertEqual(_sft_checkpoints(root), [latest])  # The partial save never replaces the last one.
+            _save_sft_state(model, optimizer, torch, root, state)
+            self.assertEqual([path.name for path in _sft_checkpoints(root)], ["step-0000000004"])
             self.assertFalse(list(root.glob(".*.incomplete")))
 
     def test_sft_resume_validates_recipe_rows_and_image_contents_before_imports(self) -> None:
@@ -943,7 +937,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 "dataset_sha256": _sft_dataset_digest(rows),
             }
             root = Path(directory, "states")
-            completed = root / "epoch-00000002"
+            completed = root / "step-0000000002"
             completed.mkdir(parents=True)
             (completed / "training_state.json").write_text(json.dumps({
                 "recipe": recipe, "completed_epochs": 2, "losses": [.5, .4], "updates": 2,
@@ -988,9 +982,9 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 manifest.write_text(original_state)
 
                 # A completed run must restore the latest state and export without any new steps.
-                older = root / "epoch-00000001"
+                older = root / "step-0000000001"
                 older.mkdir()  # Missing metadata here also proves that only the latest is read.
-                (root / ".epoch-00000003.incomplete").mkdir()
+                (root / ".step-0000000003.incomplete").mkdir()
                 torch, model, processor = Mock(), Mock(), Mock()
                 model.config.model_type = "minicpmv4_7"
                 model.parameters.return_value = []
@@ -1005,17 +999,20 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 on_step = Mock()
                 with patch.dict("sys.modules", {"accelerate.utils": SimpleNamespace(set_seed=Mock())}), patch(
                     "alvarezgui.policy_training._checkpoint"
-                ) as export, patch("builtins.print") as progress:
+                ) as export, patch("builtins.print") as progress, patch(
+                    "alvarezgui.policy_training._load_sft_state"
+                ) as load_state, patch("alvarezgui.policy_training._save_sft_state") as save_state:
                     metrics = train("sft", "unused-model", rows, directory, epochs=2,
                                     checkpoint_dir=root, on_step=on_step)
                 progress.assert_called_once()
                 self.assertEqual(progress.call_args.kwargs, {"flush": True})
                 self.assertEqual(json.loads(progress.call_args.args[0]), {
-                    "event": "sft_resume", "checkpoint": str(completed), "completed_epochs": 2,
+                    "event": "sft_resume", "checkpoint": str(completed), "completed_epochs": 2, "epoch_batches": 0,
                     "step": 2, "total": 2, "updates": 2,
                 })
-                accelerator.load_state.assert_called_once_with(str(completed))
-                accelerator.save_state.assert_not_called()
+                load_state.assert_called_once()
+                self.assertEqual(load_state.call_args.args[3], completed)
+                save_state.assert_not_called()
                 on_step.assert_not_called()
                 export.assert_called_once()
                 self.assertEqual(metrics["step_count"], 2)
@@ -1088,8 +1085,8 @@ class MiniCPMTrainingTest(unittest.TestCase):
 
             with self.assertRaisesRegex(RuntimeError, "preempted"):
                 run("interrupted", root, preempt)
-            self.assertEqual([p.name for p in _sft_checkpoints(root)], ["epoch-00000001"])
-            (root / ".epoch-99999999.incomplete").mkdir()
+            self.assertEqual([p.name for p in _sft_checkpoints(root)], ["step-0000000013"])
+            (root / ".step-9999999999.incomplete").mkdir()
             steps = []
             with patch("builtins.print") as progress:
                 model, metrics, rng = run("resumed", root, lambda step, _values: steps.append(step))
@@ -1113,11 +1110,113 @@ class MiniCPMTrainingTest(unittest.TestCase):
             self.assertEqual(actual_state["param_groups"], expected_state["param_groups"])
             for key, value in expected_state["state"][0].items():
                 torch.testing.assert_close(actual_state["state"][0][key], value, rtol=0, atol=0)
-            self.assertEqual([p.name for p in _sft_checkpoints(root)], ["epoch-00000003", "epoch-00000004"])
+            self.assertEqual([p.name for p in _sft_checkpoints(root)], ["step-0000000052"])
             steps.clear()
             _, finished_metrics, _ = run("already-finished", root, lambda step, _values: steps.append(step))
             self.assertEqual(steps, [])
             self.assertEqual(finished_metrics["loss"], expected_metrics["loss"])
+
+    def test_sft_continuing_an_adapter_resumes_mid_epoch_from_trainable_only_state(self) -> None:
+        try:
+            import copy
+            import torch
+            from accelerate import Accelerator
+            from transformers import PretrainedConfig
+        except ImportError:
+            self.skipTest("requires torch, accelerate, transformers and peft; runs on CPU")
+
+        class TinyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = PretrainedConfig()
+                self.config.model_type = "minicpmv4_7"
+                self.config.text_config = PretrainedConfig()
+                self.config.text_config.model_type = "qwen3_5_text"
+                self.config.text_config.num_hidden_layers = 1
+                self.config.text_config.layer_types = ["full_attention"]
+                self.model = torch.nn.Module()
+                self.model.language_model = torch.nn.Module()
+                self.model.language_model.layers = torch.nn.ModuleList([torch.nn.Module()])
+                self.model.language_model.layers[0].self_attn = torch.nn.ModuleDict({
+                    name: torch.nn.Linear(2, 2, bias=False) for name in ("q_proj", "k_proj", "v_proj", "o_proj")})
+
+            def forward(self, features, use_cache=False):
+                attention = self.model.language_model.layers[0].self_attn
+                return SimpleNamespace(logits=sum(layer(features) for layer in attention.values()))
+
+        torch.manual_seed(3)
+        pristine = TinyModel().to(torch.bfloat16)
+        features = torch.tensor([[[1., -1.], [.5, .5]]], dtype=torch.bfloat16)
+        labels = torch.tensor([[-100, 0]])
+        models, optimizers = [], []
+        real_lora_model, real_adamw = _lora_model, torch.optim.AdamW
+
+        def lora_model(*args, **kwargs):
+            models.append(real_lora_model(*args, **kwargs))
+            return models[-1]
+
+        def adamw(*args, **kwargs):
+            optimizers.append(real_adamw(*args, **kwargs))
+            return optimizers[-1]
+
+        with tempfile.TemporaryDirectory() as directory:
+            base_path = str(Path(directory, "base"))
+            pristine.name_or_path = base_path
+            pristine.config.save_pretrained(base_path)
+            imports = (
+                torch, lambda **kwargs: Accelerator(cpu=True, **kwargs),
+                SimpleNamespace(from_pretrained=Mock(side_effect=lambda *args, **kwargs: copy.deepcopy(pristine))),
+                SimpleNamespace(from_pretrained=Mock(return_value=Mock())),
+            )
+            image = Path(directory, "screen.png")
+            image.write_bytes(b"image")  # Resume states hash the dataset, images included.
+            rows = [dict(self._row(image), id=index) for index in range(7)]
+
+            def run(source, name, epochs, checkpoints=None, on_step=None):
+                with patch("alvarezgui.policy_training._imports", return_value=imports), patch(
+                    "alvarezgui.policy_training._masked_batch", return_value=({"features": features}, labels)
+                ), patch("alvarezgui.policy_training._lora_model", side_effect=lora_model), patch.object(
+                    torch.optim, "AdamW", side_effect=adamw
+                ), patch("builtins.print") as progress:
+                    metrics = train("sft", source, rows, Path(directory, name), epochs=epochs, learning_rate=.01,
+                                    gradient_accumulation=2, finetuning_method="lora", shuffle=True,
+                                    checkpoint_dir=checkpoints, resume_every_updates=2, on_step=on_step)
+                return metrics, [json.loads(call.args[0]) for call in progress.call_args_list]
+
+            run(base_path, "v8-like", 1)  # The adapter the next runs continue from, like v8 final.
+            adapter = str(Path(directory, "v8-like"))
+            self.assertEqual(_adapter_base_model(adapter), base_path)
+            expected_metrics, _ = run(adapter, "uninterrupted", 2)
+            expected_model, expected_optimizer = models[-1], optimizers[-1].state_dict()
+
+            root = Path(directory, "states")
+
+            def preempt(step, _values):
+                if step == 12:  # Epoch 2, after its second update (step 11) was saved.
+                    raise RuntimeError("preempted mid-epoch")
+
+            with self.assertRaisesRegex(RuntimeError, "preempted"):
+                run(adapter, "interrupted", 2, root, preempt)
+            self.assertEqual([p.name for p in _sft_checkpoints(root)], ["step-0000000011"])
+            saved = torch.load(root / "step-0000000011/trainable.pt")
+            self.assertTrue(saved and all(".lora_" in name for name in saved))  # No frozen base weights.
+            metrics, events = run(adapter, "resumed", 2, root)
+            self.assertEqual(events[0]["event"], "sft_resume")
+            self.assertEqual((events[0]["completed_epochs"], events[0]["epoch_batches"], events[0]["step"]), (1, 4, 11))
+            for key in ("loss", "step_count", "update_count"):
+                self.assertEqual(metrics[key], expected_metrics[key])
+            expected = {n: v for n, v in expected_model.named_parameters() if v.requires_grad}
+            for name, value in models[-1].named_parameters():
+                if value.requires_grad:
+                    torch.testing.assert_close(value, expected[name], rtol=0, atol=0)
+            state = optimizers[-1].state_dict()
+            self.assertEqual(state["param_groups"], expected_optimizer["param_groups"])
+            for index, values in expected_optimizer["state"].items():
+                for key, value in values.items():
+                    torch.testing.assert_close(state["state"][index][key], value, rtol=0, atol=0)
+            self.assertEqual([p.name for p in _sft_checkpoints(root)], ["step-0000000014"])
+            with self.assertRaisesRegex(ValueError, "resume_every_updates"):
+                train("sft", adapter, rows, Path(directory, "bad"), finetuning_method="lora", resume_every_updates=0)
 
     def test_save_every_publishes_intermediate_epoch_models(self) -> None:
         try:
@@ -1226,7 +1325,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
 
             expected = run("uninterrupted", 3)
             run("first", 1, root)
-            manifest = json.loads((root / "epoch-00000001/training_state.json").read_text())
+            manifest = json.loads((root / "step-0000000007/training_state.json").read_text())
             self.assertEqual(len(manifest["losses"]), 7)
             self.assertEqual(manifest["updates"], 2)
             self.assertEqual(manifest["recipe"]["batch_size"], 2)

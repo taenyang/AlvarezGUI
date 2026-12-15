@@ -218,15 +218,15 @@ class SchedulerTest(unittest.TestCase):
 
     def test_docker_scheduler_scopes_capacity_and_records_actual_backend(self) -> None:
         firecracker = self.create(priority=10)
-        settings = self.settings.model_copy(update={"runtime_backend": "docker"})
+        settings = self.settings.model_copy(update={"runtime_backend": "docker_emulator"})
         with connect(settings) as connection:
             store = TaskStore(connection)
             store.claim_next_queued("firecracker")
             created = store.create_task(TaskCreateRequest(
                 task_type="shopping", instruction="buy", app_image="android-shop-v1",
-                policy_version="policy-v1", max_steps=2, runtime_backend="docker",
+                policy_version="policy-v1", max_steps=2, runtime_backend="docker_emulator",
             ), uuid.uuid4().hex)[0]
-        stream = stream_for_backend("docker")
+        stream = stream_for_backend("docker_emulator")
         # Isolate the Redis database so test cleanup never touches platform streams.
         redis_client = self.redis.__class__(
             host=settings.redis_host, port=settings.redis_port, db=15, decode_responses=True,
@@ -243,7 +243,7 @@ class SchedulerTest(unittest.TestCase):
         with connect(settings) as connection:
             task = TaskStore(connection).get_task(created["task_id"])
             self.assertEqual(task["status"], "SUCCEEDED")
-            self.assertEqual(task["episode"]["actual_runtime_backend"], "docker")
+            self.assertEqual(task["episode"]["actual_runtime_backend"], "docker_emulator")
         self.assertEqual(self.status(firecracker["task_id"])["status"], "ALLOCATING")
         self.assertIsNone(scheduler.run_once())
 
@@ -254,14 +254,14 @@ class SchedulerTest(unittest.TestCase):
             for _ in range(2):
                 store.create_task(TaskCreateRequest(
                     task_type="shopping", instruction="buy", app_image="android-shop-v1",
-                    policy_version="policy-v1", max_steps=2, runtime_backend="docker",
+                    policy_version="policy-v1", max_steps=2, runtime_backend="docker_emulator",
                 ), uuid.uuid4().hex)
             ConsoleStore(connection).heartbeat_node("local-firecracker", NodeHeartbeat(
                 role="microvm", capacity={"sandboxes": 4},
             ))
         scheduler = Scheduler(
             self.settings, self.redis, stream=self.stream, group=self.group,
-            runtime_backends=("docker",), use_node_capacity=True,
+            runtime_backends=("docker_emulator",), use_node_capacity=True,
         )
         try:
             self.assertIsNone(scheduler.run_once())
@@ -321,8 +321,8 @@ class SchedulerTest(unittest.TestCase):
                     task_type="shopping", instruction="buy", app_image="android-shop-v1",
                     policy_version="policy-v1", max_steps=2, runtime_backend="docker_emulator",
                 ), uuid.uuid4().hex)
-            ConsoleStore(connection).heartbeat_node("redroid", NodeHeartbeat(
-                role="docker", capacity={"sandboxes": 7}, resources={"runtime_backend": "docker"},
+            ConsoleStore(connection).heartbeat_node("osworld", NodeHeartbeat(
+                role="docker", capacity={"sandboxes": 7}, resources={"runtime_backend": "osworld"},
             ))
             for index in (1, 2):
                 ConsoleStore(connection).heartbeat_node(f"emulator-{index}", NodeHeartbeat(
@@ -351,20 +351,20 @@ class SchedulerTest(unittest.TestCase):
                     app_image="android-shop-v1",
                     policy_version="policy-v1",
                     max_steps=2,
-                    runtime_backend="docker",
+                    runtime_backend="docker_emulator",
                 ),
                 uuid.uuid4().hex,
             )[0]
         group = f"group-{uuid.uuid4().hex}"
         firecracker_stream = stream_for_backend("firecracker")
-        docker_stream = stream_for_backend("docker")
+        docker_stream = stream_for_backend("docker_emulator")
         self.redis.delete(firecracker_stream, docker_stream)
         self.addCleanup(self.redis.delete, firecracker_stream, docker_stream)
         scheduler = Scheduler(
             self.settings,
             self.redis,
             group=group,
-            runtime_backends=("firecracker", "docker"),
+            runtime_backends=("firecracker", "docker_emulator"),
         )
 
         self.assertEqual(scheduler.run_once()["task_id"], firecracker["task_id"])
@@ -376,7 +376,7 @@ class SchedulerTest(unittest.TestCase):
         created = self.create()
         self.scheduler().run_once()
         runtime = Mock()
-        consumer = Consumer(self.settings.model_copy(update={"runtime_backend": "docker"}),
+        consumer = Consumer(self.settings.model_copy(update={"runtime_backend": "docker_emulator"}),
                             runtime, self.redis, stream=self.stream, group=self.group)
         self.addCleanup(consumer.close)
         consumer.run_once()

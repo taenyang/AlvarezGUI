@@ -1,8 +1,10 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
+from urllib.error import HTTPError
 
 from alvarezgui.h800_launcher import (
     MAX_CONTAINER_RESTARTS,
@@ -43,6 +45,17 @@ class FakeLauncher(H800Launcher):
         super().__init__(agent, kubectl=["kubectl"], template="template", root=root)
         self.serving, self.deployments = serving, {}
         self.deleted_pods: list[str] = []
+        self.containers: dict[str, tuple[str, ...]] = {}
+
+    def docker(self, *args: str) -> subprocess.CompletedProcess[str]:  # type: ignore[override]
+        if args[0] == "run":
+            self.containers[args[args.index("--name") + 1]] = args
+            return subprocess.CompletedProcess(args, 0, "", "")
+        if args[0] == "rm":
+            self.containers.pop(args[-1], None)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        running = args[-1] in self.containers
+        return subprocess.CompletedProcess(args, 0 if running else 1, "true\n" if running else "", "")
 
     def kube(self, *args: str, stdin: str | None = None) -> str:
         if args[0] == "get" and args[1] == "deployment" and args[2] == "template":
@@ -124,6 +137,13 @@ class H800LauncherTest(unittest.TestCase):
         self.assertNotIn("status", manifest)
         self.assertEqual(TEMPLATE["spec"]["replicas"], 0)
 
+    def test_merge_pod_keeps_the_card_request(self) -> None:
+        # The Be namespace's volcano webhook rejects pods without a card, so a merge pod must ask for one.
+        manifest = deployment_manifest(TEMPLATE, "alvarez-merge-x", "alvarez-merge-x", Path("/cfs/pod.sh"))
+        resources = manifest["spec"]["template"]["spec"]["containers"][0]["resources"]
+        self.assertIn("baidu.com/gpu_count_best_effort", resources["limits"])
+        self.assertEqual(resources["limits"]["baidu.com/gpu_count_best_effort"], "1")
+
     def test_partial_lines_wait_for_newline(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, "log")
@@ -131,6 +151,24 @@ class H800LauncherTest(unittest.TestCase):
             self.assertEqual(_read_complete_lines(path, 0), (["one"], 4))
             path.write_bytes(b"one\ntwo\n")
             self.assertEqual(_read_complete_lines(path, 4), (["two"], 8))
+
+    def test_auto_evaluation_waits_for_the_merged_version_then_submits_once(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pending = root / "alvarez-runs/run_x/auto-eval.json"
+            pending.parent.mkdir(parents=True)
+            pending.write_text(json.dumps({"body": {"model_versions": ["m-final-merged"]},
+                                           "idempotency_key": "run_x:auto-eval"}))
+            cp = MagicMock()
+            cp.call.side_effect = [HTTPError("http://cp", 404, "not registered yet", None, None),
+                                   {"eval_id": "e1"}]
+            launcher = FakeLauncher(root, root / "gpu", cp)
+            launcher.tick_auto_evaluations()
+            self.assertTrue(pending.exists())  # not registered yet: try again next tick
+            launcher.tick_auto_evaluations()
+            self.assertFalse(pending.exists())
+            self.assertEqual(cp.call.call_args_list[-1].args[1], "/api/v1/evaluations")
+            self.assertEqual(cp.call.call_args_list[-1].args[2]["model_versions"], ["m-final-merged"])
 
     def test_run_lifecycle_stage_relay_publish(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -446,6 +484,27 @@ class H800LauncherTest(unittest.TestCase):
             self.assertTrue((run_dir / "DONE").exists())
             launcher.agent.finish.assert_not_called()
 
+    def test_deleted_run_deletes_deployment_without_retrying(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run_dir = root / "alvarez-runs/run_abc"
+            run_dir.mkdir(parents=True)
+            (run_dir / "run.json").write_text(json.dumps({"run_id": "run_abc"}))
+            cp = MagicMock()
+
+            def call(method, path, *args, **kwargs):
+                if method == "GET" and path == "/api/v1/training/runs/run_abc":
+                    raise HTTPError(path, 404, "not found", {}, None)
+                return {"run": None} if "claim" in path else [] if path == "/internal/v1/evaluations/h800" else {}
+
+            cp.call.side_effect = call
+            launcher = FakeLauncher(root, root, cp)
+            launcher.deployments["alvarez-train-abc"] = {"metadata": {"labels": {"alvarez-run": "run_abc"}}}
+            launcher.tick()
+            self.assertEqual(launcher.deployments, {})
+            self.assertEqual((run_dir / "DONE").read_text(), "control plane status DELETED\n")
+            launcher.agent.finish.assert_not_called()
+
     def test_h800_evaluation_serving_publishes_endpoint_and_cleans_up(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root, serving = Path(directory, "cfs"), Path(directory, "gpu")
@@ -577,6 +636,28 @@ class H800LauncherTest(unittest.TestCase):
             self.assertEqual(launcher.start.call_count, 6)
             self.assertEqual(heartbeat["capacity"], {})  # The console shows “–”, not adjustable ceilings.
 
+
+    def test_cluster_switch_waits_for_runs_and_moves_resident_deployments(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory, "cfs")
+            root.mkdir()
+            clusters = [("h800", ["k1"], "t1"), ("h800-2", ["k2"], "t2")]
+            launcher = H800Launcher(MagicMock(), kubectl=["k1"], template="t1", root=root, clusters=clusters)
+            launcher.stop_deployment = MagicMock()
+            run = root / "alvarez-runs/run_1"
+            run.mkdir(parents=True)
+            (run / "run.json").write_text("{}")
+            (root / "alvarez-deployments/m1").mkdir(parents=True)
+            launcher.switch_cluster(2)
+            self.assertEqual((launcher.cluster, launcher.cluster_pending), ("h800", "h800-2"))
+            (run / "DONE").write_text("")
+            launcher.switch_cluster(2)
+            self.assertEqual((launcher.cluster, launcher.kubectl, launcher.template_name), ("h800-2", ["k2"], "t2"))
+            self.assertIsNone(launcher.cluster_pending)
+            launcher.stop_deployment.assert_called_once_with("m1", root / "alvarez-deployments/m1")
+            # A restarted launcher keeps watching the cluster its pods run on.
+            again = H800Launcher(MagicMock(), kubectl=["k1"], template="t1", root=root, clusters=clusters)
+            self.assertEqual(again.kubectl, ["k2"])
 
     def test_every_model_of_an_evaluation_gets_its_own_pod_with_no_card_cap(self) -> None:
         """All evaluations start at once, and a 6-model evaluation gets 6 pods for the cluster to schedule."""
@@ -859,9 +940,14 @@ class MergeJobTest(unittest.TestCase):
             spec = json.loads((work / "spec.json").read_text())
             output = root / "alvarez-checkpoints/merged/lora-merged"
             self.assertEqual(spec["merge"], {"source": str(adapter), "output": str(output)})
-            self.assertEqual(len(launcher.deployments), 1)
-            launcher.tick_merges()  # Still merging: no second pod, nothing registered.
-            self.assertEqual(len(launcher.deployments), 1)
+            self.assertEqual(len(launcher.containers), 1)
+            (name, args) = next(iter(launcher.containers.items()))
+            self.assertTrue(any(arg.startswith(f"PYTHONPATH={work / 'src'}:") for arg in args))  # Own source.
+            self.assertEqual(args[-5:-1], ("/opt/sglang/bin/python3", "-m", "alvarezgui.h800_launcher", "pod"))
+            self.assertEqual(args[-1], str(work))
+            self.assertNotIn("--gpus", args)  # CPU only: no card to queue behind an evaluation for.
+            launcher.tick_merges()  # Still merging: no second container, nothing registered.
+            self.assertEqual(len(launcher.containers), 1)
 
             def merge(source: Path, target: Path) -> None:
                 target.mkdir()
@@ -869,7 +955,7 @@ class MergeJobTest(unittest.TestCase):
                 run_pod(work)
             self.assertTrue(output.is_dir() and (work / "COMPLETE").exists())
             launcher.tick_merges()
-            self.assertEqual(launcher.deployments, {})
+            self.assertEqual(launcher.containers, {})
             cp.call.assert_called_with("POST", "/internal/v1/model-versions", {
                 "version": "lora-merged", "base_model": "lora", "checkpoint_uri": output.as_uri(),
                 "metrics": {"merged_from": "lora"}})

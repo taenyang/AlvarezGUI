@@ -59,13 +59,22 @@ def load(teacher_dir: Path) -> dict[str, list[dict]]:
     return episodes
 
 
-def build(episodes: dict[str, list[dict]], steps: int, allow_unfinished: bool) -> tuple[list[dict], list[dict], dict]:
+def build(episodes: dict[str, list[dict]], steps: int, allow_unfinished: bool,
+          max_episode_steps: int | None = None, max_task_rows: int | None = None
+          ) -> tuple[list[dict], list[dict], dict]:
     if not 1 <= steps <= MAX_HISTORY:
         raise ValueError(f"--steps must be in 1..{MAX_HISTORY}")
+    if max_episode_steps is not None and max_episode_steps < 1:
+        raise ValueError("--max-episode-steps must be positive")
+    if max_task_rows is not None and max_task_rows < 1:
+        raise ValueError("--max-task-rows must be positive")
     action_rows: list[dict] = []
     thought_rows: list[dict] = []
-    report = {"episodes": 0, "dropped_unfinished": 0, "target_rows": 0, "mistake_rows": 0,
-              "correction_rows": 0, "history_steps": steps}
+    task_rows: defaultdict[str, int] = defaultdict(int)
+    report = {"episodes": 0, "dropped_unfinished": 0, "dropped_overlong": 0,
+              "dropped_task_cap": 0, "target_rows": 0, "mistake_rows": 0,
+              "correction_rows": 0, "history_steps": steps,
+              "max_episode_steps": max_episode_steps, "max_task_rows": max_task_rows}
 
     for members in episodes.values():
         targets = [row for row in members if not row.get("mistake")]
@@ -75,6 +84,15 @@ def build(episodes: dict[str, list[dict]], steps: int, allow_unfinished: bool) -
         if last.get("type") != "terminate" and not allow_unfinished:
             report["dropped_unfinished"] += 1
             continue
+        if max_episode_steps is not None and len(members) > max_episode_steps:
+            report["dropped_overlong"] += 1
+            continue
+        task = members[0].get("group_id") or members[0]["episode_id"].rsplit(":", 1)[0]
+        # Cap by whole episodes: a truncated trajectory would remove its successful termination.
+        if max_task_rows is not None and task_rows[task] + len(targets) > max_task_rows:
+            report["dropped_task_cap"] += 1
+            continue
+        task_rows[task] += len(targets)
         report["episodes"] += 1
         report["mistake_rows"] += sum(1 for row in members if row.get("mistake"))
 
@@ -152,12 +170,19 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--allow-unfinished", action="store_true",
                         help="keep episodes that do not end in terminate (they teach stopping halfway)")
+    parser.add_argument("--max-episode-steps", type=int,
+                        help="drop whole episodes longer than this; never truncate them")
+    parser.add_argument("--max-task-rows", type=int,
+                        help="per-task training-row cap, applied to whole episodes in input order")
     parser.add_argument("--images", type=Path, help="copy screenshots here (under /home/alvarez-datasets for H800)")
     # Required, not defaulted: a wrong source tag is silent and unrecoverable once datasets are mixed,
     # and it is the only record of which teacher produced a row.
     parser.add_argument("--source", required=True, help="teacher that recorded these traces, e.g. opus-teacher")
     args = parser.parse_args()
-    action_rows, thought_rows, report = build(load(args.teacher_dir), args.steps, args.allow_unfinished)
+    action_rows, thought_rows, report = build(
+        load(args.teacher_dir), args.steps, args.allow_unfinished,
+        max_episode_steps=args.max_episode_steps, max_task_rows=args.max_task_rows,
+    )
     publish(action_rows + thought_rows, args.images, args.source)
     for suffix, out in (("action", action_rows), ("thought", thought_rows)):
         if not out:

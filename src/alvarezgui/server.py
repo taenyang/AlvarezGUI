@@ -60,11 +60,13 @@ def node_resources(settings: Settings) -> dict[str, object]:
 
 def sandbox_ceiling(settings: Settings, runtime_config: Any, resources: dict[str, Any]) -> dict[str, int | None]:
     """Sandboxes each host resource allows (None: not a limit); the console limit is the smallest."""
-    if settings.runtime_backend == "docker":
-        cpus, memory_mib, network = runtime_config.cpus, runtime_config.memory_mib, None
-    elif settings.runtime_backend == "docker_emulator":
+    if settings.runtime_backend == "docker_emulator":
         slot_count = len(runtime_config.slots) or 1
         cpus, memory_mib, network = 1, 2048, slot_count  # One endpoint, one episode at a time.
+    elif settings.runtime_backend == "osworld":
+        # The desktop container's own reservations are what Docker enforces; mirror them here.
+        memory_gib = int(runtime_config.memory.rstrip("gGmM")) * (1024 if runtime_config.memory[-1] in "gG" else 1)
+        cpus, memory_mib, network = runtime_config.cpus, memory_gib, None
     else:
         cpus, memory_mib = runtime_config.vcpu_count, runtime_config.mem_size_mib
         # The pool's last /30 is reserved for building templates.
@@ -89,7 +91,7 @@ def heartbeat(settings: Settings, consumer: Consumer) -> None:
         capacity = ConsoleStore(connection).heartbeat_node(
             settings.node_id,
             NodeHeartbeat(
-                role="docker" if settings.runtime_backend in {"docker", "docker_emulator"} else "microvm",
+                role="docker" if settings.runtime_backend in {"docker_emulator", "osworld"} else "microvm",
                 address=settings.node_address,
                 capacity={"sandboxes": settings.sandbox_capacity, "max_sandboxes": ceiling},
                 resources=resources,

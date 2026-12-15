@@ -302,7 +302,7 @@ function describeAction(action) {
 async function resourcesPage() {
   const root = h("div");
   nodeUi.expanded.clear();  // Entering the page loads no sandboxes until a node is clicked.
-  view.replaceChildren(pageHeading("SYSTEM OVERVIEW / 01", "资源总览", "节点按角色与 Runtime 折叠；展开分组后点 Sandbox 数量查看实例。"), root);
+  view.replaceChildren(pageHeading("SYSTEM OVERVIEW / 01", "资源总览"), root);
   const render = async () => {
     if (root.contains(document.activeElement) && ["SELECT", "INPUT"].includes(document.activeElement.tagName)) return;
     const [data, catalog, sandboxes] = await Promise.all([
@@ -337,15 +337,14 @@ function modelSections(versions) {
   const box = h("div");
   const section = (title, hint, rows, options = {}) => [
     h("h3", {}, title, h("span", { class: "hint" }, hint)),
-    h("div", { class: "card" }, modelTable(rows, byRun, { noun: title, ...options, rerender: render })),
+    h("div", { class: "card" }, modelTable(rows, byRun, { noun: title, ...options })),
   ];
-  const render = () => box.replaceChildren(
+  box.replaceChildren(
     ...section("模型", "每个训练实验只有一个正式模型，可在 Checkpoint 列切换", models.filter((m) => !m.adapter)),
     ...section("LoRA", "只含 adapter 权重；在线策略算法 和全参数训练需先合并", models.filter((m) => m.adapter), { grouped: true }),
     ...section("Checkpoint", "训练中按保存间隔保留的中间模型；可评测，设为正式模型后进入上方模型 / LoRA 栏",
       versions.filter((m) => m.kind === "checkpoint"), { checkpoints: true, grouped: true }),
   );
-  render();
   return box;
 }
 
@@ -386,7 +385,7 @@ function checkpointCell(m, siblings) {
   return h("span", { class: "stepper" }, value);
 }
 
-function modelTable(models, byRun, { checkpoints = false, grouped = false, noun = "模型", rerender = null } = {}) {
+function modelTable(models, byRun, { checkpoints = false, grouped = false, noun = "模型" } = {}) {
   const remove = (versions, what, runId) => deleteModels(versions, { what, runId });
   const columns = [
     { label: "版本", render: (m) => h("div", { class: "row" }, h("span", { class: "mono" }, m.version),
@@ -437,44 +436,37 @@ function modelTable(models, byRun, { checkpoints = false, grouped = false, noun 
   const deleteAll = (rows) => {
     const versions = rows.filter((m) => !m.protected).map((m) => m.version);
     return versions.length ? h("button", { class: "danger", onclick: (event) => {
+      event.preventDefault();  // inside <summary>: don't toggle the group
       event.stopPropagation();
       remove(versions, `实验 ${fmt.short(rows[0].run_id)} 的全部 ${versions.length} 个 ${noun}`, rows[0].run_id);
     } }, "全部删除") : null;
   };
-  return groupedTable(columns, models, rerender, deleteAll);
+  return groupedTable(columns, models, deleteAll);
 }
 
-// Each training run's versions fold under one header row (collapsed by default) with a delete-all button.
-function groupedTable(columns, models, rerender, deleteAll) {
-  const row = (m, child = false) => h("tr", { class: child ? "group-child" : "" }, columns.map((c) => h("td", {}, c.render(m))));
+// Each training run's versions fold under a <details> group (collapsed by default), like the node groups.
+function groupedTable(columns, models, deleteAll) {
+  // In a group the run is in the summary and H800 is always "–" for these rows.
+  const cols = columns.filter((c) => c.label !== "来源" && c.label !== "H800");
   const groups = new Map();
   for (const m of models) {
-    const key = m.run_id ? `run:${m.run_id}` : `version:${m.version}`;
+    const key = m.run_id ? `run:${m.run_id}` : "imported";
     groups.set(key, [...(groups.get(key) || []), m]);
   }
-  const body = [...groups].flatMap(([key, rows]) => {
-    if (!rows[0].run_id) return [row(rows[0])];
-    const open = modelUi.expanded.has(key);
+  if (!groups.size) return table(cols, []);
+  return h("div", {}, [...groups].map(([key, rows]) => {
     const names = rows.map(checkpointName).filter(Boolean);
     const range = names.length > 1 ? ` · ${names[0]} … ${names[names.length - 1]}` : names.length ? ` · ${names[0]}` : "";
-    const toggle = () => {
-      if (open) modelUi.expanded.delete(key); else modelUi.expanded.add(key);
-      rerender();
-    };
-    return [
-      h("tr", { class: "clickable group", onclick: toggle },
-        h("td", { colSpan: columns.length - 1 }, h("div", { class: "row" },
-          // Enter / Space click the button; the click bubbles to the row's toggle.
-          h("button", { class: "caret", "aria-expanded": String(open), "aria-label": open ? "折叠" : "展开" }, open ? "▾" : "▸"),
-          h("a", { href: `#/runs/${rows[0].run_id}`, onclick: (event) => event.stopPropagation() }, `实验 ${fmt.short(rows[0].run_id)}`),
-          h("span", { class: "muted" }, `${rows.length} 个版本${range}`))),
-        h("td", {}, deleteAll(rows))),
-      ...(open ? rows.map((m) => row(m, true)) : []),
-    ];
-  });
-  return h("table", {},
-    h("thead", {}, h("tr", {}, columns.map((c) => h("th", {}, c.label)))),
-    h("tbody", {}, body.length ? body : h("tr", {}, h("td", { colSpan: columns.length, class: "muted" }, "暂无数据"))));
+    const runId = rows[0].run_id;
+    return h("details", { class: "node-group model-group", open: modelUi.expanded.has(key), ontoggle: (event) => {
+      if (event.currentTarget.open) modelUi.expanded.add(key); else modelUi.expanded.delete(key);
+    } },
+    h("summary", {}, h("span", { class: "group-title" },
+      runId ? h("a", { href: `#/runs/${runId}`, onclick: (event) => event.stopPropagation() }, `实验 ${fmt.short(runId)}`) : "导入",
+      h("span", { class: "muted" }, ` · ${rows.length} 个版本${range}`)),
+    runId ? deleteAll(rows) : null),
+    table(cols, rows));
+  }));
 }
 
 async function mergeModel(m) {
@@ -526,6 +518,7 @@ function nodesTable(nodes, sandboxes = [], refresh = null) {
       row.after(h("tr", { class: "expanded" }, h("td", { colSpan: row.children.length, class: "muted" }, "加载中…")));
       refresh?.();
     } }, `${n.active_sandboxes} / ${n.capacity.sandboxes ?? "?"}`)) },
+    { label: "集群", render: clusterCell },
     { label: "并发设置", render: concurrencyCell },
     { label: "最近心跳", render: (n) => fmt.time(n.last_heartbeat_at) },
   ];
@@ -555,6 +548,26 @@ function ceilingReason(node, key) {
     return `按每个 sandbox 的配额估算：${known.map(([k, v]) => `${CEILING_PARTS[k] || k} ${v}`).join("、")}，取最小值`;
   }
   return "由节点启动参数设定（H800 为 launcher 的 --max-runs / --max-serving，队列配额无法读取）";
+}
+
+// H800 launcher with several kubeconfigs: the choice is stored like a limit and applied on its next heartbeat.
+function clusterCell(node) {
+  const r = node.resources, max = node.capacity.max_cluster;
+  if (typeof max !== "number" || !r.clusters) return h("span", { class: "muted" }, r.cluster || "–");
+  const select = h("select", { "aria-label": "切换集群", onchange: async () => {
+    const name = r.clusters[select.value - 1];
+    if (!confirm(`切换到集群 ${name}？\n运行中的训练/评测结束后才会切换；已上线的模型会在新集群重新拉起（期间短暂不可用）。`)) {
+      select.value = node.capacity.cluster; return;
+    }
+    select.disabled = true;
+    try {
+      await api(`/api/v1/nodes/${encodeURIComponent(node.node_id)}/limits`, { method: "PUT", body: JSON.stringify({ cluster: Number(select.value) }) });
+    } catch (error) { alert(`切换失败：${error.message}`); select.value = node.capacity.cluster; }
+    select.disabled = false;
+  } }, r.clusters.map((name, i) => h("option", { value: i + 1, selected: node.capacity.cluster === i + 1 }, name)));
+  return h("div", {}, select,
+    h("div", { class: "secondary" }, `当前 ${r.cluster}`),
+    r.cluster_pending ? h("div", { class: "muted" }, `待切换到 ${r.cluster_pending}：等运行中的训练/评测结束`) : null);
 }
 
 function concurrencyCell(node) {
@@ -706,7 +719,7 @@ async function runsPage() {
   const list = h("div", { class: "card" });
   const form = runForm(catalog);
   view.replaceChildren(
-    pageHeading("TRAINING LAB / 03", "训练实验", "配置在线 rollout、选择 runtime，并跟踪 reward、梯度和产出 checkpoint。"),
+    pageHeading("TRAINING LAB / 03", "训练实验"),
     form,
     h("h3", {}, "实验列表"),
     list,
@@ -739,6 +752,11 @@ function taskSetLabel(set) {
 
 // An evaluation's tasks, short: the task set's name when they are exactly one set, else the first few and a count.
 // The full list stays available as the hover title.
+// One line in the cell; the full text is in the title.
+function truncated(text, full = text) {
+  return h("span", { title: full, style: "display:block; max-width:22ch; white-space:nowrap; overflow:hidden; text-overflow:ellipsis" }, text);
+}
+
 function taskSummary(tasks, taskSets = [], shown = 3) {
   const images = tasks.map((t) => t.app_image);
   const full = images.join(", ");
@@ -749,7 +767,7 @@ function taskSummary(tasks, taskSets = [], shown = 3) {
   const names = app ? images.map((image) => image.slice(app.length + 1)) : images;
   const listed = names.length <= shown ? names.join(", ") : `${names.slice(0, shown).join(", ")} … 共 ${names.length} 题`;
   const text = set ? taskSetLabel(set) : app ? `${app}: ${listed}` : listed;
-  return h("span", { title: full }, text);
+  return truncated(text, full);
 }
 
 function field(label, input, hint) {
@@ -759,8 +777,8 @@ function field(label, input, hint) {
 function runtimeLabel(backend) {
   return {
     firecracker: "Firecracker · Android microVM",
-    docker: "Docker · redroid container",
     docker_emulator: "Docker Emulator · Camera/SMS",
+    osworld: "Docker · OSWorld desktop",
   }[backend] || backend;
 }
 
@@ -1108,7 +1126,7 @@ function uploadDialog(title, url, fields) {
 }
 
 async function dataPage() {
-  const catalog = await api("/api/v1/catalog");
+  const [catalog, policy] = await Promise.all([api("/api/v1/catalog"), api("/api/v1/teacher-data-policy")]);
   const viewer = h("div");
   const enc = encodeURIComponent;
   const namePattern = "[A-Za-z0-9][A-Za-z0-9._\\-]*";
@@ -1129,7 +1147,9 @@ async function dataPage() {
     ["用途", h("select", { name: "purpose" }, h("option", { value: "train" }, "训练"), h("option", { value: "eval" }, "评测"))],
   ]);
   view.replaceChildren(
-    pageHeading("DATA REGISTRY / 02", "数据管理", "SFT 使用离线轨迹数据集；在线策略算法 每轮从题目集抽题在线 rollout，训练后在评测题目集上自动评测。"),
+    pageHeading("DATA REGISTRY / 02", "数据管理"),
+    h("h3", {}, "教师数据策略"),
+    policyCard(policy),
     h("h3", {}, "离线轨迹数据集"),
     h("div", { class: "card" }, tableWithFooter([
       { label: "版本", render: (d) => h("span", { class: "mono" }, d.dataset_version) },
@@ -1161,6 +1181,53 @@ async function dataPage() {
   );
 }
 
+// How teacher trajectories are produced and checked; thresholds come from the same file the audit script reads.
+function policyCard(policy) {
+  return h("div", { class: "card" },
+    h("p", {}, h("span", { class: "mono" }, policy.version), ` · ${policy.updated} · ${policy.summary}`),
+    policy.stages.map((stage) => h("details", {},
+      h("summary", {}, `${stage.title}`, h("span", { class: "muted" }, ` — ${stage.owner}`)),
+      h("ul", {}, stage.rules.map((rule) => h("li", {}, rule))),
+      stage.thresholds ? h("dl", { class: "kv" }, Object.entries(stage.thresholds).map(([key, value]) =>
+        [h("dt", {}, key), h("dd", { class: "mono" }, String(value))])) : null)));
+}
+
+// The build's quality-control report: base, every added episode with its source and gate verdicts, and what was dropped.
+async function qcReport(version) {
+  let qc;
+  try { qc = await api(`/api/v1/datasets/${encodeURIComponent(version)}/qc`); } catch (error) {
+    return h("p", { class: "muted" }, error.message.includes("no qc report") ? "该数据集早于教师数据策略，没有质检报告。" : `读取质检报告失败：${error.message}`);
+  }
+  const count = (rows, key) => Object.entries(rows.reduce((acc, row) => ({ ...acc, [row[key]]: (acc[row[key]] || 0) + 1 }), {}))
+    .map(([k, n]) => `${k} ${n}`).join(" · ");
+  const gate3 = qc.gate3 ? JSON.stringify(qc.gate3) : "待同场成对评测";
+  return h("div", { class: "card" },
+    h("dl", { class: "kv" },
+      h("dt", {}, "策略"), h("dd", { class: "mono" }, qc.policy_version),
+      h("dt", {}, "底座"), h("dd", {}, h("span", { class: "mono" }, qc.base.dataset_version), ` 原样 ${fmt.num(qc.base.rows, 0)} 行`),
+      h("dt", {}, "新增"), h("dd", {}, `${qc.episodes} 条 episode，${fmt.num(qc.rows - qc.base.rows, 0)} 行；合计 ${fmt.num(qc.rows, 0)} 行`),
+      h("dt", {}, "来源"), h("dd", {}, count(qc.added.map((a) => ({ k: `${a.round}/${a.teacher}` })), "k")),
+      h("dt", {}, "第一关"), h("dd", {}, count(qc.added, "gate1")),
+      h("dt", {}, "第二关"), h("dd", {}, count(qc.added, "gate2")),
+      h("dt", {}, "未收录"), h("dd", {}, count(qc.dropped, "reason") || "无"),
+      h("dt", {}, "第三关"), h("dd", {}, gate3)),
+    h("details", {}, h("summary", {}, `新增 episode（${qc.added.length}）`), table([
+      { label: "episode", render: (a) => h("span", { class: "mono" }, a.episode_id) },
+      { label: "来源", render: (a) => `${a.round} / ${a.teacher}${a.lane ? ` / ${a.lane}` : ""}` },
+      { label: "行数", num: true, key: "rows" },
+      { label: "第一关", key: "gate1" },
+      { label: "第二关", key: "gate2" },
+      { label: "改写 thought", num: true, key: "thought_rewrites" },
+    ], qc.added)),
+    h("details", {}, h("summary", {}, `未收录（${qc.dropped.length}）`), table([
+      { label: "episode", render: (d) => h("span", { class: "mono" }, d.episode_id) },
+      { label: "原因", key: "reason" },
+      { label: "第一关", render: (d) => d.gate1 || "—" },
+      { label: "第二关", render: (d) => d.gate2 || "—" },
+      { label: "问题", render: (d) => (d.issues || []).join("；") },
+    ], qc.dropped)));
+}
+
 // Every field of each sample; the image loads through the control plane, so it works for GPU-host paths.
 async function datasetViewer(root, version, offset = 0, limit = 20) {
   root.replaceChildren(h("p", { class: "muted" }, "加载中…"));
@@ -1175,7 +1242,8 @@ async function datasetViewer(root, version, offset = 0, limit = 20) {
     h("button", { disabled: last >= page.total, onclick: () => datasetViewer(root, version, offset + limit, limit) }, "下一页"),
     h("button", { onclick: () => root.replaceChildren() }, "收起"));
   const base = `/api/v1/datasets/${encodeURIComponent(version)}/rows`;
-  root.replaceChildren(h("h3", {}, "数据集内容"), pager, h("div", { class: "samples" }, page.rows.map((row) => {
+  const report = offset === 0 ? [h("h3", {}, "质检报告"), await qcReport(version)] : [];
+  root.replaceChildren(...report, h("h3", {}, "数据集内容"), pager, h("div", { class: "samples" }, page.rows.map((row) => {
     const { index, image, conversations, ...rest } = row;
     return h("div", { class: "card step" },
       h("div", { class: "shot" }, image ? h("img", { src: `${base}/${index}/image`, alt: `样本 ${index} 截图`, loading: "lazy", title: image }) : h("div", { class: "thumb" })),
@@ -1214,7 +1282,7 @@ function taskSetDetails(set) {
 async function evaluationsPage() {
   const catalog = await api("/api/v1/catalog");
   const list = h("div", { class: "card" });
-  view.replaceChildren(pageHeading("EVALUATION DECK / 04", "模型评测", "用相同任务、seed 和 runtime 对比基础模型与训练产出，结果可回放、可追溯。"), evalForm(catalog), h("h3", {}, "评测记录"), list);
+  view.replaceChildren(pageHeading("EVALUATION DECK / 04", "模型评测"), evalForm(catalog), h("h3", {}, "评测记录"), list);
   await poll(async () => {
     const rows = await api("/api/v1/evaluations");
     list.replaceChildren(table([
@@ -1223,7 +1291,7 @@ async function evaluationsPage() {
         h("div", { class: "muted mono" }, fmt.short(e.eval_id))) },
       { label: "Runtime", render: (e) => e.runtime_backend || "unknown" },
       { label: "推理", render: (e) => inferenceLabel(e) },
-      { label: "模型", render: (e) => e.model_versions.join(" vs ") },
+      { label: "模型", render: (e) => truncated(e.model_versions.join(", ")) },
       { label: "任务", render: (e) => taskSummary(e.task_set, catalog.task_sets) },
       { label: "状态", render: (e) => badge(e.status) },
       { label: "成功 / trial", num: true, render: (e) => `${e.successes} / ${e.trials}` },
@@ -1247,10 +1315,10 @@ function evalForm(catalog) {
   const boxes = (rows) => h("div", { class: "checks" }, rows.map((m) => h("label", {}, modelBoxes[models.indexOf(m)], modelLabel(m))));
   const checkpoints = models.filter((m) => m.kind === "checkpoint");
   const evalSets = catalog.task_sets.filter((s) => s.purpose === "eval");
-  const defaultTaskSet = defaultBackend === "docker_emulator"
-    ? "android_world-docker-emulator-eval" : "android_world-eval";
+  const preferredSet = (backend) => backend === "docker_emulator"
+    ? "android_world-docker-emulator-eval" : backend === "osworld" ? "osworld-eval" : "android_world-eval";
   const taskSelect = h("select", {}, evalSets.map((s) => h(
-    "option", { value: s.name, selected: s.name === defaultTaskSet }, taskSetLabel(s))));
+    "option", { value: s.name, selected: s.name === preferredSet(defaultBackend) }, taskSetLabel(s))));
   const selectedTasks = () => evalSets.find((s) => s.name === taskSelect.value).tasks;
   const instruction = h("textarea", {});
   const updateInstruction = () => {
@@ -1262,11 +1330,10 @@ function evalForm(catalog) {
   updateInstruction();
   taskSelect.addEventListener("change", updateInstruction);
   runtimeBackend.addEventListener("change", () => {
-    if (runtimeBackend.value === "docker_emulator") {
-      taskSelect.value = "android_world-docker-emulator-eval";
-    } else if (taskSelect.value === "android_world-docker-emulator-eval") {
-      taskSelect.value = "android_world-eval";
-    }
+    const target = preferredSet(runtimeBackend.value);
+    // An empty osworld set is not offered; leave the current selection rather than pick an invalid one.
+    if (evalSets.some((s) => s.name === target)) taskSelect.value = target;
+    else if (taskSelect.value === "android_world-docker-emulator-eval") taskSelect.value = "android_world-eval";
     updateInstruction();
   });
   const trials = h("input", { type: "number", min: 1, max: 50, value: 1 });
@@ -1299,7 +1366,7 @@ function evalForm(catalog) {
     checkpoints.length ? h("details", {}, h("summary", { class: "secondary" }, `Checkpoint（${checkpoints.length} 个）`), boxes(checkpoints)) : null),
   field("评测名称", name, "可选，不填时自动生成"),
   field("Runtime", runtimeBackend, "Firecracker：Android microVM；Docker：Redroid；Docker Emulator：官方 Emulator，Camera/SMS 9 题，每实例串行，可多实例扩展。不同 runtime 的截图和成功率不能直接比"),
-  field("题目集", taskSelect, "只能选评测题目集，每题都会跑。选择 Docker Emulator 时自动切到 Camera/SMS 9 题；切回 Firecracker 时恢复原 100 题"),
+  field("题目集", taskSelect, "只能选评测题目集，每题都会跑。选择 Docker Emulator 时自动切到 Camera/SMS 9 题；切回 Firecracker 时恢复原 97 题"),
   field("每题 trial 次数", trials, "temperature 0 时同一题重复结果基本相同，默认 1；要更多样本就换更大的题目集。temperature > 0 时才值得重复，对比成功率建议每模型总 trial ≥ 20"),
   field("最大步数", maxSteps, "到步数还没完成记为失败。AndroidWorld 的操作题常见 10–40 步，默认 50 与训练后自动评测一致"),
   field("temperature", temperature, "0 为贪心解码，结果可复现，模型之间可以直接比较；> 0 时按采样评估，需要多次 trial"),
@@ -1344,7 +1411,9 @@ function evalSummary(ev, open, rerender) {
 }
 
 function taskLabel(spec) {
-  return spec.app_image.startsWith("android_world:") ? spec.app_image.split(":")[1] : `${spec.task_type} · ${spec.app_image}`;
+  if (spec.app_image.startsWith("android_world:")) return spec.app_image.split(":")[1];
+  if (spec.app_image.startsWith("osworld:")) return spec.app_image.slice("osworld:".length);
+  return `${spec.task_type} · ${spec.app_image}`;
 }
 
 // One model's tasks, each a <details> listing its trials in seed order ("第 n 次" = n-th seed of the evaluation).
@@ -1533,7 +1602,7 @@ function deviceCreateForm(catalog) {
 
 async function devicesPage() {
   const root = h("div");
-  view.replaceChildren(pageHeading("DEVICE LAB / 05", "真机实测", "从 sandbox 启动一台 Android 手机：在网页上直接点、输入 prompt 让模型操作。会话存活于本节点进程，平台重启即失。"), root);
+  view.replaceChildren(pageHeading("DEVICE LAB / 05", "真机实测"), root);
   const catalog = await api("/api/v1/catalog");
   const render = async () => {
     // Never rebuild the form under a field the operator is filling in (same guard as resourcesPage).
@@ -1542,7 +1611,7 @@ async function devicesPage() {
     try { devices = await api("/api/v1/devices"); } catch (error) { devices = []; failure = error; }
     root.replaceChildren(
       deviceCreateForm(catalog),
-      failure ? h("p", { class: "error-text" }, `读取设备列表失败：${failure.message}（服务过旧时重启 alvarez-platform）`) : null,
+      failure ? h("p", { class: "error-text" }, `读取设备列表失败：${failure.message}（服务过旧时重启 alvarez-platform）`) : "",
       h("h3", {}, "进行中的会话"),
       devices.length ? table([
         { label: "画面", render: (d) => h("img", { class: "thumb", loading: "lazy", alt: "当前画面", src: deviceScreenUrl(d.sandbox_id, d.screen_hash), onerror: (e) => { e.target.style.visibility = "hidden"; } }) },
@@ -1602,8 +1671,22 @@ async function deviceDetailPage(sandboxId) {
     }
     frame.querySelector(".device-overlay")?.replaceChildren(actionOverlay(action));  // show where the tap landed
     const result = await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/action`, { action });
-    if (result) lastHash = "";
+    if (result) showFrame(result.screen_hash, true);  // the response carries the new frame; don't wait for the poll
     return result;
+  };
+
+  // Swap the <img> only when the frame changed: re-creating it every tick would flash and kill drags.
+  // `clear` drops the tap marker even when the action left the screen unchanged.
+  const showFrame = (hash, clear = false) => {
+    hash = hash || "";
+    if (hash === lastHash) {
+      if (clear) frame.querySelector(".device-overlay")?.replaceChildren();
+      return;
+    }
+    lastHash = hash;
+    const img = h("img", { src: deviceScreenUrl(sandboxId, hash), alt: "手机屏幕" });
+    bindFrame(img);
+    frame.replaceChildren(img, h("div", { class: "device-overlay" }));
   };
 
   const bindFrame = (img) => {
@@ -1622,14 +1705,13 @@ async function deviceDetailPage(sandboxId) {
     img.addEventListener("dragstart", (event) => event.preventDefault());
   };
 
-  const controls = h("div", { class: "row", style: "margin-top:10px" },
+  const controls = h("div", { class: "row" },
     h("button", { onclick: () => sendAction({ type: "back" }) }, "返回"),
     h("button", { onclick: () => sendAction({ type: "home" }) }, "Home"),
     h("button", { onclick: () => sendAction({ type: "enter" }) }, "回车"),
     h("button", { title: "录制 wait Action", onclick: () => sendAction({ type: "wait", duration_ms: 1000 }) }, "等待 1 秒"),
     h("input", { type: "text", maxlength: 200, placeholder: "输入文本，回车发送", style: "min-width:200px",
       onkeydown: (event) => { if (event.key === "Enter" && event.target.value) { sendAction({ type: "text", text: event.target.value }); event.target.value = ""; } } }),
-    h("button", { class: "primary", title: "仅刷新截图，没有对应模型 Action，不写入教师轨迹", onclick: async () => { if (await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/refresh`) !== null) lastHash = ""; } }, "刷新画面"),
     h("button", { title: "结束任务（terminate）；教师轨迹必须以它收尾", onclick: () => sendAction({ type: "terminate", reason: "done" }) }, "完成任务"),
     h("button", { class: "primary", title: "仅保存轨迹，没有对应模型 Action；输出到 var/teacher-console，供 build_teacher_dataset.py 生成 SFT 数据", onclick: async () => {
       if (replaying) { message.replaceChildren(h("p", { class: "error-text" }, "轨迹重放完成后再保存")); return; }
@@ -1644,6 +1726,7 @@ async function deviceDetailPage(sandboxId) {
         traceSelect.value = episode;
       }
     } }, "保存教师轨迹"),
+    h("button", { class: "primary", title: "仅刷新截图，没有对应模型 Action，不写入教师轨迹", onclick: async () => { const snap = await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/refresh`); if (snap) showFrame(snap.screen_hash); } }, "刷新画面"),
     h("span", { class: "hint" }, "点击=Tap · 拖动=Swipe · 长按≥0.5秒=Long press；蓝色为辅助操作，刷新/保存不追加轨迹步骤"));
 
   const recordings = await api("/api/v1/device-recordings");
@@ -1670,7 +1753,7 @@ async function deviceDetailPage(sandboxId) {
       traceSelect.disabled = replayButton.disabled = false;
     }
   } }, "读取并重放轨迹");
-  const replayControls = h("div", { class: "row", style: "margin-top:10px" }, traceSelect, replayButton,
+  const replayControls = h("div", { class: "row" }, traceSelect, replayButton,
     h("span", { class: "hint" }, "读取服务端 var/teacher-console 中已保存的轨迹；动作会依次执行并重新截图记录"));
 
   const catalog = await api("/api/v1/catalog");
@@ -1707,11 +1790,10 @@ async function deviceDetailPage(sandboxId) {
   const phoneStop = h("button", { class: "danger", disabled: true, onclick: async () => {
     if (await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/phone-agent/stop`)) lastHash = "";
   } }, "停止手机 Agent");
-  const apkFile = h("input", { type: "file", accept: ".apk,application/vnd.android.package-archive" });
-  const apkInstall = h("button", { onclick: async () => {
+  // Hidden picker: the install button opens it and choosing a file starts the upload.
+  const apkFile = h("input", { type: "file", hidden: true, accept: ".apk,application/vnd.android.package-archive", onchange: async () => {
     const file = apkFile.files[0];
-    if (!file) { message.replaceChildren(h("p", { class: "error-text" }, "先选择要安装的 APK 文件")); return; }
-    if (running || replaying || apkInstalling) return;
+    if (!file || running || replaying || apkInstalling) return;
     apkInstalling = true;
     apkInstall.disabled = true;
     apkInstall.textContent = "安装中…";
@@ -1724,16 +1806,17 @@ async function deviceDetailPage(sandboxId) {
       const result = await response.json().catch(() => ({ detail: "安装接口返回异常" }));
       if (!response.ok) throw new Error(result.detail || `HTTP ${response.status}`);
       message.replaceChildren(h("p", {}, `APK 安装成功：${result.filename}（仅安装，未启动）`));
-      apkFile.value = "";
       lastHash = "";
     } catch (error) {
       message.replaceChildren(h("p", { class: "error-text" }, error.message));
     } finally {
       apkInstalling = false;
+      apkFile.value = "";  // so picking the same file again still fires change
       apkInstall.textContent = "安装 APK（仅安装）";
       apkInstall.disabled = false;
     }
-  } }, "安装 APK（仅安装）");
+  } });
+  const apkInstall = h("button", { onclick: () => { if (!(running || replaying || apkInstalling)) apkFile.click(); } }, "安装 APK（仅安装）");
   const agentCard = h("div", { class: "card" }, h("h3", {}, "模型操作"),
     h("div", { class: "form" },
       field("模型", modelSelect, models.length ? "从模型服务里选已上线的版本；LoRA / Checkpoint 在对应分组里" : "模型服务里还没有可用版本，先到资源页上线"),
@@ -1747,8 +1830,11 @@ async function deviceDetailPage(sandboxId) {
     h("div", { class: "row" }, h("a", { href: "#/devices" }, "← 真机实测"), h("h2", {}, `设备 ${sandboxId}`), h("div", { class: "spacer" }),
       actionButton("销毁手机", `销毁 ${sandboxId}？`, () => api(`/api/v1/devices/${encodeURIComponent(sandboxId)}/destroy`, { method: "POST" }), "#/devices")),
     h("div", { class: "device-grid" },
-      h("div", {}, statusLine, frame, controls, replayControls),
-      agentCard),
+      h("div", {}, statusLine, frame),
+      h("div", { class: "device-side" },
+        h("div", { class: "card" }, h("h3", {}, "手动操作"), controls),
+        h("div", { class: "card" }, h("h3", {}, "轨迹重放"), replayControls),
+        agentCard)),
     h("h3", {}, "执行记录"), stepsBox);
 
   await poll(async () => {
@@ -1756,16 +1842,10 @@ async function deviceDetailPage(sandboxId) {
     const phoneActive = d.phone_agent_active === true;
     running = d.status === "running" || phoneActive;
     statusLine.replaceChildren(deviceBadge(d.status),
-      phoneActive ? h("span", { class: "badge warning" }, "APK Agent 运行中") : null,
+      phoneActive ? h("span", { class: "badge warning" }, "APK Agent 运行中") : "",
       h("span", { class: "muted" }, `${d.runtime_backend} · ${d.screen.width}×${d.screen.height} · 第 ${d.step_count} / ${d.max_steps} 步 · ${d.task_kind === "free" ? "自由模式" : d.task_kind}`),
-      d.error ? h("span", { class: "error-text" }, d.error) : null);
-    // Swap the <img> only when the frame changed: re-creating it every tick would flash and kill drags.
-    if ((d.screen_hash || "") !== lastHash) {
-      lastHash = d.screen_hash || "";
-      const img = h("img", { src: deviceScreenUrl(sandboxId, d.screen_hash), alt: "手机屏幕" });
-      bindFrame(img);
-      frame.replaceChildren(img, h("div", { class: "device-overlay" }));
-    }
+      d.error ? h("span", { class: "error-text" }, d.error) : "");
+    showFrame(d.screen_hash);
     stepsBox.replaceChildren(d.steps.length ? h("div", { class: "card" }, h("ol", { class: "devsteps" },
       d.steps.map((s) => h("li", {},
         h("div", { class: "row" }, h("strong", {}, `#${s.step}`), deviceSourceBadge(s.source),
@@ -1775,7 +1855,7 @@ async function deviceDetailPage(sandboxId) {
           s.latency_ms != null ? h("span", { class: "muted" }, fmt.ms(s.latency_ms)) : null,
           h("span", { class: "spacer" }),
           h("button", { class: "danger", disabled: running || replaying, title: "只删除记录，不会撤销手机已执行的操作", onclick: async () => {
-            if (replaying || !confirm(`删除第 ${s.step} 步？此操作不会撤销手机上的动作。`)) return;
+            if (replaying) return;
             await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/steps/${s.step}/delete`);
           } }, "删除")),
         s.thought ? h("div", { class: "secondary" }, s.thought) : null,
@@ -1795,11 +1875,10 @@ async function deviceDetailPage(sandboxId) {
 
 // ---------------------------------------------------------------- guide
 
-function pageHeading(kicker, title, description) {
+function pageHeading(kicker, title) {
   return h("div", { class: "page-heading" },
     h("div", { class: "eyebrow" }, kicker),
-    h("h2", {}, title),
-    h("p", {}, description));
+    h("h2", {}, title));
 }
 
 // The guide is the repository README (served by /console/readme), so the two stay in sync.

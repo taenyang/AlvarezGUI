@@ -389,8 +389,8 @@ class DeviceLab:
         return session
 
     def _phone_base_url(self, session: DeviceSession) -> str:
-        if session.runtime_backend not in {"firecracker", "docker"}:
-            raise HTTPException(status_code=409, detail="APK Agent currently supports firecracker and docker Device Lab")
+        if session.runtime_backend != "firecracker":
+            raise HTTPException(status_code=409, detail="APK Agent currently supports firecracker Device Lab")
         if session.runtime_backend == "firecracker" and not self.require_runtime().config.network_enabled:
             raise HTTPException(status_code=409, detail="APK Agent requires sandbox networking")
         host = self.require_runtime().phone_agent_host(session.sandbox_id)

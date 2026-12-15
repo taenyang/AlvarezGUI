@@ -337,11 +337,44 @@ class TrainingAgent:
         })
 
     def publish(self, run: dict[str, Any], version: str) -> None:
-        """Make ``version`` the run's model, drop checkpoints outside the retention interval, evaluate."""
+        """Make ``version`` the run's model, merge its adapter once, drop old checkpoints, evaluate."""
         self.cp.call("POST", f"/api/v1/model-versions/{quote(version, safe='')}/promote")
         self.log(run["run_id"], f"{version} is the run's model")
         self.prune_checkpoints(run, version)
-        self.queue_evaluation(run, version)
+        merged = self.merge_once(run, version)
+        if merged == version:
+            self.queue_evaluation(run, version)
+        elif (body := self.evaluation_request(run, merged)) is not None:
+            # The merged version is registered only once its pod finishes (~10 min); the launcher's tick
+            # submits this request then. Writing it here keeps a launcher restart from losing the evaluation.
+            pending = self.work_root / run["run_id"] / "auto-eval.json"
+            pending.parent.mkdir(parents=True, exist_ok=True)
+            pending.write_text(json.dumps({"body": body, "idempotency_key": f"{run['run_id']}:auto-eval"}))
+
+    def merge_once(self, run: dict[str, Any], version: str) -> str:
+        """Merge the run's LoRA adapter into full weights; return the version evaluations should use.
+
+        Each evaluation otherwise merges the adapter into its own serving directory (about 10 min and 66 GB
+        for v15) and throws the copy away. Best effort: any failure returns the adapter, which the
+        evaluation's own merge still serves, so a merge problem never costs the run its evaluation.
+        """
+        target = f"{version}-merged"
+        try:
+            model = self.cp.call("GET", f"/internal/v1/model-versions/{quote(version, safe='')}")
+            if not model["adapter"]:
+                return version
+            self.cp.call("POST", f"/api/v1/model-versions/{quote(version, safe='')}/merge",
+                         {"target_version": target})
+            self.log(run["run_id"], f"merging {version} -> {target}")
+            return target
+        except HTTPError as exc:
+            if exc.code == 409:  # already merged, or a merge into the same target is queued
+                return target
+            self.log(run["run_id"], f"merge skipped, evaluations will merge {version} themselves: {exc}")
+            return version
+        except (OSError, KeyError) as exc:
+            self.log(run["run_id"], f"merge skipped, evaluations will merge {version} themselves: {exc}")
+            return version
 
     def prune_checkpoints(self, run: dict[str, Any], keep: str) -> None:
         """Best effort: a checkpoint that cannot be deleted stays listed and can be deleted by hand."""
@@ -368,30 +401,33 @@ class TrainingAgent:
             metrics = json.loads((path / "metrics.json").read_text())
             self.register(run, path, metrics, f"e{path.name.removeprefix('epoch-')}")
 
-    def queue_evaluation(self, run: dict[str, Any], version: str) -> None:
+    def evaluation_request(self, run: dict[str, Any], version: str) -> dict[str, Any] | None:
         config = run["config"]
         tasks = config.get("eval_tasks")  # Never the training pool: train and evaluation sets stay apart.
-        if config.get("eval_trials") and tasks:
-            evaluation = self.cp.call(
-                "POST",
-                "/api/v1/evaluations",
-                {
-                    # Only the trained model: the base scores the same on every run with the same eval set
-                    # (7/84 in all four 12-02 AndroidWorld evals) and doubled each evaluation's H800 time.
-                    # Compare against the base with a manual evaluation when one is needed.
-                    "model_versions": [version],
-                    "tasks": tasks,
-                    "trials_per_task": config["eval_trials"],
-                    "max_steps": config["max_steps"],
-                    "temperature": 0.0,
-                    "seed": config.get("seed", 0),
-                    "run_id": run["run_id"],
-                    "runtime_backend": run.get("runtime_backend", "firecracker"),
-                    "accelerator": "h800",
-                },
-                {"Idempotency-Key": f"{run['run_id']}:auto-eval"},
-            )
-            self.log(run["run_id"], f"queued evaluation {evaluation['eval_id']} of {version}")
+        if not (config.get("eval_trials") and tasks):
+            return None
+        return {
+            # Only the trained model: the base scores the same on every run with the same eval set
+            # (7/84 in all four 12-02 AndroidWorld evals) and doubled each evaluation's H800 time.
+            # Compare against the base with a manual evaluation when one is needed.
+            "model_versions": [version],
+            "tasks": tasks,
+            "trials_per_task": config["eval_trials"],
+            "max_steps": config["max_steps"],
+            "temperature": 0.0,
+            "seed": config.get("seed", 0),
+            "run_id": run["run_id"],
+            "runtime_backend": run.get("runtime_backend", "firecracker"),
+            "accelerator": "h800",
+        }
+
+    def queue_evaluation(self, run: dict[str, Any], version: str) -> None:
+        body = self.evaluation_request(run, version)
+        if body is None:
+            return
+        evaluation = self.cp.call("POST", "/api/v1/evaluations", body,
+                                  {"Idempotency-Key": f"{run['run_id']}:auto-eval"})
+        self.log(run["run_id"], f"queued evaluation {evaluation['eval_id']} of {version}")
 
     def request_rollouts(self, run: dict[str, Any], round_number: int, policy_version: str) -> None:
         """Queue one round of rollout groups; task idempotency keys make a repeated request a no-op."""

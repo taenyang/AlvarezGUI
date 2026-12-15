@@ -1,6 +1,6 @@
 # Firecracker 模板快照克隆启动方案
 
-- 状态：已实现，2026-11-20 22:15 部署（线上模板 `var/microvm/templates/eb6ea93f1d26febb`）。FIRECRACKER_TEMPLATE_ENABLED 默认打开；第 2 节的 FORWARD 加固已做。原型记录和实现、部署结果见 [WORKLOG.md](../WORKLOG.md) 的"模板快照克隆启动原型"和"模板快照克隆启动实现"。与本文的差异：冷页缓存实测要预读 `memory.bin` 和 `rootfs.ext4` 两个文件；命名空间名按 COW 路径哈希；guest 内部网段 `192.168.250.0/30` 写死在代码里，没有做成 `FIRECRACKER_GUEST_CIDR` 配置（11-21 精简时去掉，改它就要重做模板，没有需要改的场景）。
+- 状态：已实现，2026-11-20 22:15 部署（本机当前模板 `var/microvm/templates/93b4ddd1a742175a`）。FIRECRACKER_TEMPLATE_ENABLED 默认打开；第 2 节的 FORWARD 加固已做。原型记录和实现、部署结果见 [WORKLOG.md](../WORKLOG.md) 的"模板快照克隆启动原型"和"模板快照克隆启动实现"。与本文的差异：冷页缓存实测要预读 `memory.bin` 和 `rootfs.ext4` 两个文件；命名空间名按 COW 路径哈希；guest 内部网段 `192.168.250.0/30` 写死在代码里（改它就要重做模板）；guest 出站除 fixture 端口外还放行控制面 `console_port`（Device Lab APK 用）。
 - 原型脚本：`var/microvm-template-poc/poc-scripts/`（`poc.py` 主流程，`clock.py` 时钟，`crash.py` 崩溃后 ADB）。原型模板已在部署后删除。
 - 预计工作量：3–4 小时（实现 1.5–2 小时，单测 45 分钟，真实验证 1–1.5 小时，文档与部署 30 分钟）。部署要先确认没有运行中的任务。
 
@@ -38,7 +38,7 @@
 - rootfs 镜像解析后的路径、大小、`mtime_ns`（10 GB 不做内容哈希）；
 - `vcpu_count`、`mem_size_mib`、`boot_args`、guest 内部网段、guest ADB/screen bridge 端口。
 
-制作流程（新方法 `FirecrackerAndroidRuntime.build_template(settle_seconds=90)`，入口脚本 `scripts/build_firecracker_template.py --env-file var/platform.env`，写法参照 `scripts/sokoban_binding_runtime.py`）：
+制作流程（新方法 `FirecrackerAndroidRuntime.build_template(settle_seconds=90)`，入口脚本 `scripts/build_firecracker_template.py --env-file var/platform.env`）：
 1. 用普通冷启动路径（同样的命名空间网络）启动 `template-builder`。
 2. 就绪后等 `settle_seconds`。之前的启动日志里 `apexd` 在后台跑了约 70 秒，不等的话每个克隆都要重跑一遍。`# ponytail: 固定等待，改成检测 load 稳定再快照如果 90 秒不够或太长`。
 3. pause，`adb disconnect`，`/snapshot/create` Full 写到 `templates/<id>.building/`，停进程。
@@ -49,7 +49,7 @@
 
 worker 每次 `create()` 用缓存的二进制哈希和 rootfs 的 `stat` 重新算 id，检查目录是否存在，所以 worker 运行中制作好的模板，下一个 sandbox 就会用上，不需要重启。
 
-旧模板不自动删除（每份 6.3 GB，只在 rootfs/内核/Firecracker/VM 配置变化时才重做）。制作脚本最后列出其他模板目录，由人确认没有 sandbox 在用后手动删除。`# ponytail: 手动 GC，模板变化频繁时再按 COW 引用自动清理`。
+旧模板不自动删除（每份约 8 GB，只在 rootfs/内核/Firecracker/VM 配置变化时才重做）。制作脚本最后列出其他模板目录，由人确认没有 sandbox 在用后手动删除。`# ponytail: 手动 GC，模板变化频繁时再按 COW 引用自动清理`。
 
 ### 2. 网络：每个 sandbox 一个命名空间
 
@@ -61,9 +61,9 @@ alv-<hash8> (veth)  ──────  veth0                alvtap0 (TAP) ─�
 endpoint.host_ip/30         endpoint.guest_ip/30  内部网关 IP/30     内部 guest IP/30
 ```
 
-- 地址池不变：`FIRECRACKER_NETWORK_HOST_IP/PREFIX_LEN`（生产 `192.168.100.0/24`）切成 /30。宿主机仍连 `endpoint.guest_ip`，所以 `_adb_target`、screen bridge、`_network_endpoint` 的含义不变。宿主机 veth 名沿用 `_tap_name()`。
+- 地址池不变：`FIRECRACKER_NETWORK_HOST_IP/PREFIX_LEN`（生产 `192.168.100.0/24`）切成 /30。宿主机仍连 `endpoint.guest_ip`，所以 `_adb_target`、screen bridge、`_network_endpoint` 的含义不变。宿主机 veth 与命名空间同名（`_netns_name()`）。
 - 地址池保留最后一个 /30 给 `template-builder`。制作脚本是另一个进程，地址分配器在进程内，不保留的话可能和 worker 的 sandbox 撞地址。
-- guest 内部网段是新配置 `FIRECRACKER_GUEST_CIDR`，默认 `192.168.250.0/30`（网关 .1，guest .2），写进模板 id。`_check_assets` 拒绝与地址池重叠的值，否则命名空间里 veth0 和 TAP 的路由会冲突。
+- guest 内部网段固定为 `192.168.250.0/30`（网关 .1，guest .2），写进模板 id。`_check_assets` 拒绝与它重叠的地址池，否则命名空间里 veth0 和 TAP 的路由会冲突。
 - `_boot_args()` 变成常量：`ip=<内部 guest>::<内部网关>:255.255.255.252::eth0:off`。
 - 冷启动的 `PUT /network-interfaces` 用固定的 `host_dev_name=alvtap0`。
 
@@ -88,11 +88,11 @@ iptables -t nat -A PREROUTING  -i alvtap0 -d <内部网关> -p tcp --dport <fixt
 iptables -t nat -A POSTROUTING -o veth0 -j SNAT --to-source <endpoint.guest_ip>
 ```
 
-- fixture 端口从 `shopping_fixture_url`/`sokoban_fixture_url` 解析（现在都是 18090）；fixture HTTP 服务已绑定 `0.0.0.0`（`server.py` 的 `serve_fixture`），宿主机 veth 地址可达。
+- fixture 端口从 `shopping_fixture_url`/`sokoban_fixture_url` 解析（现在都是 18090），另加 `console_port`（8600）；fixture HTTP 服务已绑定 `0.0.0.0`（`server.py` 的 `serve_fixture`），宿主机 veth 地址可达。
 - `_fixture_url()` 改写为 `http://<内部网关>:<端口>/...`。
 - 清理：`ip netns del alv-<hash8>`（连同命名空间里的 veth 端和 TAP），再 `ip link del alv-<hash8>`（通常已随对端消失）。
-- ADB 端口：`_setup_network` 时从 20000–59999 随机选一个当前 `adb devices` 里没有的 `<endpoint.guest_ip>:<port>`，存在 runtime 里；`_adb_target`、`_adb_connect`、`_adb_disconnect` 都用它（`_adb_disconnect` 现在拼的是 `guest_adb_port`，要改）。正常 destroy 会先断开 ADB，不留条目；崩溃留下的 offline 条目只能等 `alvarez-adb-host-runtime` 容器重启才清掉。
-- 可选加固（会改变现有行为，实现前要确认）：现在 guest 能访问宿主机 TAP 地址上的任何服务。命名空间里可以只放行 fixture：`-A FORWARD -i alvtap0 -m state --state ESTABLISHED,RELATED -j ACCEPT`、`-A FORWARD -i alvtap0 -p tcp -d <endpoint.host_ip> --dport <fixture 端口> -j ACCEPT`、`-A FORWARD -i alvtap0 -j DROP`。
+- ADB 端口：`_setup_network` 时从 20000–59999 随机选一个当前 `adb devices` 里没有的 `<endpoint.guest_ip>:<port>`，存在 runtime 里；`_adb_target`、`_adb_connect`、`_adb_disconnect` 都用它。正常 destroy 会先断开 ADB，不留条目；崩溃留下的 offline 条目只能等 `alvarez-adb-host-runtime` 容器重启才清掉。
+- 加固：命名空间里只放行 fixture：`-A FORWARD -i alvtap0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT`、`-A FORWARD -i alvtap0 -p tcp -d <endpoint.host_ip> --dport <fixture 端口> -j ACCEPT`、`-A FORWARD -i alvtap0 -j DROP`。
 
 ### 3. 磁盘
 
@@ -125,7 +125,7 @@ if template:
 
 - 克隆失败（load 报错或未就绪）：记日志，把这个 `template_id` 标成本进程内不可用，清理后对同一个 sandbox 冷启动一次。之后的 create 不再试这个模板，直到重新制作出新 id。这样坏模板不会让每个任务都先失败一次。
 - 时钟只精确到秒。`# ponytail: 秒级校正，需要毫秒时改用 guest 内 chrony/PHC`。restore 后同样校正（快照到恢复之间 guest 时间也停住了）。
-- 新配置 `FIRECRACKER_TEMPLATE_ENABLED`（建议默认 `true`：有模板就用，没有就冷启动）。设成 `false` 可以不改代码退回冷启动。
+- 配置 `FIRECRACKER_TEMPLATE_ENABLED`（默认 `true`：有模板就用，没有就冷启动）。设成 `false` 可以不改代码退回冷启动。
 - 模板只在 `network_enabled=True` 时使用（生产配置）。`network_enabled=False` 的 ADB serial 路径保持原样。
 
 ### 5. snapshot / restore
@@ -134,14 +134,14 @@ if template:
 
 ### 6. 崩溃残留
 
-现在的 `_remove_orphan_disks` 按 COW 文件的 flock 判断"属主进程已死"。扩展成 `_remove_orphans`：对每个无人持锁的 COW，除了删 dm 设备和 COW，还按 sandbox id 算出命名空间名，`ip netns pids` 里如果还有 Firecracker 就 kill，然后 `ip netns del`、`ip link del`。名字都由 sandbox id 哈希得到，不需要额外记录。
+`_remove_orphans` 按 COW 文件的 flock 判断"属主进程已死"：对每个无人持锁的 COW，除了删 dm 设备和 COW，还按 sandbox id 算出命名空间名，`ip netns pids` 里如果还有 Firecracker 就 kill，然后 `ip netns del`、`ip link del`。名字都由 sandbox id 哈希得到，不需要额外记录。
 
 ### 7. 代码改动清单
 
 | 位置 | 改动 |
 |---|---|
-| `node_agent/firecracker.py` | `FirecrackerConfig` 加 `template_enabled`、`guest_cidr`；`create` 按第 4 节；`_setup_network`/`_cleanup_network` 换成命名空间；`_boot_args`、`_fixture_url`、`_adb_target`、`_adb_connect`、`_adb_disconnect` 用新地址和端口；`_start_process` 带 bind mount；`_prepare_rootfs` 加 origin；`_remove_orphans`；新增 `build_template`、`_usable_template`、`_template_id`、`_set_guest_clock`；`_allocate_network_endpoint` 保留最后一个 /30；`_check_assets` 校验网段不重叠 |
-| `config.py`、`node_agent/factory.py` | `FIRECRACKER_TEMPLATE_ENABLED`、`FIRECRACKER_GUEST_CIDR` 两个配置透传 |
+| `node_agent/firecracker.py` | `FirecrackerConfig` 加 `template_enabled`；`create` 按第 4 节；`_setup_network`/`_cleanup_network` 换成命名空间；`_boot_args`、`_fixture_url`、`_adb_target`、`_adb_connect`、`_adb_disconnect` 用新地址和端口；`_start_process` 带 bind mount；`_prepare_rootfs` 加 origin；`_remove_orphans`；新增 `build_template`、`_usable_template`、`_template_id`、`_set_guest_clock`；`_allocate_network_endpoint` 保留最后一个 /30；`_check_assets` 校验网段不重叠 |
+| `config.py`、`node_agent/factory.py` | `FIRECRACKER_TEMPLATE_ENABLED` 配置透传 |
 | `scripts/build_firecracker_template.py` | 新建，制作模板并列出旧模板 |
 | `tests/test_firecracker.py` | 见第 8 节 |
 | `docs/adr/0001-local-environment.md` | 命名空间网络、模板制作、模板不可修改、手动 GC |
@@ -185,6 +185,5 @@ if template:
 - bind mount 方案依赖 `ip netns exec` 为命令新建挂载命名空间（本机 iproute2-ss170501 已验证）。升级到带 `drive_overrides` 的 Firecracker 后可以去掉。
 - 模板内存靠页缓存共享。宿主机内存紧张时页被回收，克隆缺页会去读机械盘。
 - 崩溃留下的 ADB offline 条目会在共享 ADB 容器里累积，只有重启容器才清掉。
-- 模板 6.3 GB，rootfs、内核、Firecracker 或 VM 配置变化都要重做，旧模板手动删除。
+- 模板约 8 GB，rootfs、内核、Firecracker 或 VM 配置变化都要重做，旧模板手动删除。
 - 克隆的内存占用降到约 730 MB，资源总览的 sandbox 上限估算（按每个 2 GB 内存）会偏保守。是否调整不在本次范围。
-- 第 2 节的 FORWARD 加固已确认并实现（2026-11-20）；实现用 `-m conntrack --ctstate`（与 `-m state` 等价）。

@@ -13,11 +13,11 @@ flowchart LR
     P --> G["H800 Pod<br/>train(algorithm=sft)"]
     G --> C["output/final<br/>adapter + policy_config"]
     C --> R["注册模型版本"]
-    R --> E["自动评测<br/>android_world-eval"]
-    C --> S["可选：merge_adapter<br/>合并成完整权重给 sglang"]
+    R --> S["自动合并 LoRA<br/>&lt;version&gt;-merged"]
+    S --> E["自动评测<br/>android_world-eval"]
 ```
 
-控制台点「新建训练实验」→ 算法选 `sft` → 控制面校验并写入 training run → `alvarez-h800-launcher` 认领、按基座权重大小申请卡数、把源码快照和数据集暂存到 CFS → Pod 里 `train()` 跑完 → 注册模型、可选合并、按 `eval_set` 起评测 Pod。
+控制台点「新建训练实验」→ 算法选 `sft` → 控制面校验并写入 training run → `alvarez-h800-launcher` 认领、按基座权重大小申请卡数、把源码快照和数据集暂存到 CFS → Pod 里 `train()` 跑完 → 注册模型；LoRA 版本自动合并成 `<version>-merged`（控制面主机上的 Docker 容器，不占 H800），注册后按 `eval_set` 对合并版本起评测 Pod。
 
 ## 2. 数据契约
 
@@ -32,7 +32,7 @@ flowchart LR
   "image": "/home/alvarez-datasets/teacher-v2/images/AudioRecorderRecordAudio-1-000.png",
   "conversations": [
     {"role": "user", "content": "<instruction + 动作 schema + history>"},
-    {"role": "assistant", "content": "{\"thought\":\"...\",\"type\":\"tap\",\"x\":524,\"y\":1201}"}
+    {"role": "assistant", "content": "{\"thought\":\"...\",\"type\":\"tap\",\"x\":499,\"y\":816}"}
   ],
   "reward": {"total": 0.0, "success": false, "reward_version": "android-world-v1"},
   "done": false,
@@ -42,12 +42,12 @@ flowchart LR
   "instruction": "Record an audio clip using Audio Recorder app and save it.\nTap/swipe ...",
   "history": [],
   "history_steps": 8,
-  "source": "teacher",
+  "source": "opus-teacher",
   "screen": "1080x2400"
 }
 ```
 
-`load_dataset` 逐行执行以下检查，任何一条不过就整批拒绝，不会跳过坏行：
+`load_dataset`（逐行）和 `validate_rows`（训练前整批）执行以下检查，任何一条不过就整批拒绝，不会跳过坏行：
 
 | 检查 | 拒绝原因 |
 |---|---|
@@ -60,7 +60,7 @@ flowchart LR
 | 行上 `mistake: true` 的行不能当训练目标 | mistake 只该出现在 history 里，当目标等于教模型犯错 |
 | 所有行的 `history_steps` 一致，且 `len(history)` 不超过它 | 服务端按 `policy_config.history_steps` 回放历史，行内不一致就会在线上看到不同的历史长度 |
 
-`invalid_output: true` 的行是例外：它是被拒绝的 rollout 输出，只用于在线 RL 的负 advantage，SFT 不会接收（它过不了解析检查，除非在在线训练里显式标记）。
+`invalid_output: true` 的行是例外：它是被拒绝的 rollout 输出，只用于在线 RL 的负 advantage，SFT 不会接收（`validate_rows` 只允许策略算法训练这类行）。
 
 数据来自教师录制，构建流程见 README 的[数据从哪来](../README.md#数据从哪来)。核心规则：`mistake` 步留在 history、不进目标；不以 `terminate` 结尾的 episode 整条丢弃。
 
@@ -71,7 +71,7 @@ flowchart LR
 | 协议 | 目标格式 | max_tokens |
 |---|---|---|
 | `action-v1` | `{"type":"tap","x":int,"y":int}` 等 | 128 |
-| `thought-action-v1` | 同样，但必须以 `"thought"` 开头，≤30 词 | 256 |
+| `thought-action-v1` | 同样，但必须带非空 `"thought"`，≤30 词 | 256 |
 
 thought 版的 thought 会**进入它自己的历史**：下一行的 history 里带上这一步的 thought，模型能看到自己之前为什么这么做。这样多步推理是连贯的，代价是历史更长、显存更高。
 
@@ -110,8 +110,8 @@ LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0, bias="none",
 | 语言注意力层的全部 Linear | LoRA r=16 / α=32 | 是（FP32 adapter） |
 | 视觉编码器 | — | 冻结 |
 | 语言 MLP、embedding、norm、lm_head | — | 冻结 |
-| converter / merger（`model.merger.mlp.0` 或 `model.visual.merger`） | 约 26M | 是（全量 `modules_to_save`） |
-| 可选顶部 N 层语言层 | 每层约 20M | 是（`--train-top-layers`，单独学习率 1e-6） |
+| converter / merger（`model.merger.mlp.0` 或 `model.visual.merger`） | 26M（1B）、31M（两个 35B）、40M（Qwen3-VL-8B） | 是（全量 `modules_to_save`） |
+| 可选顶部 N 层语言层 | 每层 22M（1B）、193M（8B）、843M（35B） | 是（`--train-top-layers`，单独学习率 1e-6） |
 
 注意力层的名字由 family 决定，这是架构差异里最容易写错的一处：Qwen3.5 / Qwen3.6 的文本塔 40 层里，10 层是 `self_attn`、30 层是 `linear_attn`，**两类的所有 Linear 都要挂上**，只挂一个会漏掉大部分层。MiniCPM-V 4.7 同理。`_language_attention_targets` 在真实 module tree 上枚举，`_lora_model` 会拒绝空目标。
 
@@ -121,21 +121,22 @@ LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0, bias="none",
 
 ### 全参数
 
-`finetuning_method="full"` 放开全部参数。它是给 1B/8B 在小数据上做对照用的：AndroidWorld 4053 行的规模下，全参数比 LoRA 更容易过拟合，当前主线配方都是 LoRA。
+`finetuning_method="full"` 放开全部参数。它是给 1B/8B 在小数据上做对照用的：AndroidWorld 几千行（`teacher-v8-thought` 为 8498 行）的规模下，全参数比 LoRA 更容易过拟合，当前主线配方都是 LoRA。
 
 ### 常见超参
 
-| 参数 | 默认 | AndroidWorld 主线用法 |
+| 参数 | `train()` 默认 | AndroidWorld 主线用法 |
 |---|---|---|
-| `learning_rate` | 1e-5 | 5e-5（LoRA + merger）；全参数用 1e-6 量级 |
-| `epochs` | 1 | 2 |
+| `learning_rate` | 1e-5 | 从当前最佳 adapter 续训 2e-5（v15）；从头训 5e-5（v8，LoRA + merger）；全参数用 1e-6 量级 |
+| `epochs` | 1 | 续训 1；从头训 2 |
 | `gradient_accumulation` | 1 | 32（有效 batch 32） |
 | `batch_size` | 1 | 1–4（micro-batch） |
 | `cache_preprocessed` | 关 | 开 |
 | `gradient_checkpointing` | 开 | 开（8B）；35B 视显存 |
 | `shuffle` | 关 | 开（按 seed + epoch 生成置换，续训可复现） |
-| `max_grad_norm` | 不裁剪 | **1.0**（当前 v8 主线；每次更新前裁剪梯度 L2 范数，指标图保留裁剪前的值） |
-| `save_every` | 不存 | 1（保留 epoch-1；Console 对应 `checkpoint_every`） |
+| `max_grad_norm` | 不裁剪 | **1.0**（v8 起的主线；每次更新前裁剪梯度 L2 范数，指标图保留裁剪前的值） |
+| `save_every` | 不存 | 从头训 1（保留 epoch-1；Console 对应 `checkpoint_every`） |
+| `resume_every_updates` | 不存 | 10（每 10 次 update 存一次续训状态） |
 
 ## 5. 多卡与显存
 
@@ -158,12 +159,12 @@ LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0, bias="none",
 
 H800 是 best-effort 资源，Pod 随时可能被抢占，所以 SFT 必须能续。
 
-- `checkpoint_dir` 开启，每个完整 epoch 用 Accelerate 保存模型、optimizer、RNG 和 sampler 状态，外加配方摘要、累计 loss / update / step。
-- 只保留最近两份完成状态；用临时目录 + 原子 rename 发布，所以「写了半个」的状态不会被当成可续的。
+- `checkpoint_dir` 开启（launcher 对 SFT 固定设为 run 目录下的 `resume/`），每个 epoch 结束、以及每 `resume_every_updates` 次 optimizer update 保存一次 `step-<N>/`：只存可训练参数（LoRA、`modules_to_save`，全参数时是全部权重）、optimizer、RNG，外加配方摘要、累计 loss / update 和本 epoch 已训 batch 数。冻结的基座（或续训起点 adapter）恢复时照常重新加载，不复制。
+- 只保留最新一份完成状态；用临时目录 + 原子 rename 发布，所以「写了半个」的状态不会被当成可续的。
 - 同目录只允许一个写入进程；基础模型和 processor 必须保持不变。
-- `epochs` 始终表示**总目标轮数**，包括已完成的。续训时被抢占的那一轮会重做，不会多训一轮。
+- `epochs` 始终表示**总目标轮数**，包括已完成的。epoch 中途恢复时跳过已训的 batch，只重做上次保存之后的部分，不会多训一轮。
 - `shuffle` 的置换只由 `seed` 和 epoch 号决定，所以续训重放的是同一个顺序。
-- 配方（学习率、累积、LoRA 开关、输出格式、multiview、merger、顶部层、macros）写进恢复目录，参数不一致会拒绝续训。
+- 配方（基座、学习率、累积、LoRA 开关、输出格式、seed、multiview、merger、顶部层、batch、预处理缓存、梯度检查点、shuffle、数据集与图片的 SHA-256）写进恢复目录，不一致会拒绝续训。
 - `elapsed_seconds` 只统计**本次调用**的训练/导出时间，不含模型和状态加载，也不含之前调用。看整次训练耗时要自己把日志里的多次调用加起来，这一点和 `metrics.json` 的字面意思不同。
 
 目前断言在多 Accelerate 进程下不支持：`checkpoint_dir` 和 `batch_size > 1` 都要求单进程。
@@ -178,7 +179,7 @@ H800 是 best-effort 资源，Pod 随时可能被抢占，所以 SFT 必须能�
 ├── metrics.json
 └── （processor / tokenizer 文件）
 <output_dir>/../epoch-<N>/          # save_every 时每个中间 epoch
-<checkpoint_dir>/                   # 续训状态，只保留最近两份
+<checkpoint_dir>/step-<N>/           # 续训状态，只保留最新一份
 ```
 
 `policy_config.json` 是训练和服务的契约，字段：
@@ -209,22 +210,28 @@ AndroidWorld 的分数跨天不可复现：初始状态按「今天」生成，5
 
 ### AndroidWorld 上的已验证结果
 
-当前模型是 Qwen3.6-35B-A3B + `teacher-v8-thought`，训练 run 为 `run_sft_teacher-v8-thought_20261206-221018`。最新评测 `eval_988088465f064509a5ba762914d6ec1b` 覆盖 84 题 × seed 0–2，temperature 0，共 252 trial，基础设施错误 0：
+当前最佳模型是 `sft-v15-cont-final`：以 v8 LoRA `run_sft_teacher-v8-thought_20261206-221018-final` 为底座，在 `teacher-v15-cont`（2500 行 = 新题 256 行 ×3 + v8 每题 20% episode 回放 1732 行）上续训，lr 2e-5、1 epoch，训练 run 为 `run_sft_teacher-v15-cont_20261214-164043`。与 v8 的两次同请求成对评测（97 题，每题参数 seed 1000000，基础设施 error 0）：
 
-| 模型 | pass@1 | pass@3 | 非法输出 |
-|---|---:|---:|---:|
-| **`run_sft_teacher-v8-thought_20261206-221018-final`** | **106/252（42.1%）** | **47/84（56.0%）** | 2 |
+| 评测 | v8 pass@1 | v8 pass@k | v15 pass@1 | v15 pass@k |
+|---|---:|---:|---:|---:|
+| `eval_73da1d08`（2 trial） | 103/194 | 59/97 | **110/194** | **64/97** |
+| `eval_3aae88ba`（4 trial） | 206/388 | 62/97 | **222/387** | **70/97** |
+| `eval_2bc94d26`（95 题，4 trial） | 201/380 | 62/95 | **213/380** | **69/95** |
 
-未训练的 **Qwen3.6-35B-A3B base 基线为 7/84**（`eval_458328d6…`）。base 与 v8 不在同一个评测请求中，只保留作基座参照，不直接计算提升幅度。v8 在 System 上为 12/12、SportsTracker 为 9/18；SimpleCalendar 为 25/51、SaveCopy 为 0/3，Recipe 为 7/36、Tasks 为 12/18。
+3 道目标题（FilesDeleteFile / ClockTimerEntry / SystemCopyToClipboard）两次合计 v8 1/18、v15 11/18；其余 94 题没有掉分。Firecracker 正式评测集现为 95 题（两道依赖相机的题在 Docker Emulator 上跑），`eval_2bc94d26` 是四节点代码一致后的 95 题基线，以后按它比较；前两次评测里 Browser 三题和 ClockStopWatchRunning 的分数受节点间代码不一致影响，不当作模型差异。
 
-这次成功不能脱离梯度裁剪单独归因于新数据。同一份 v8 数据、同一学习率和 epoch 数，未裁剪的 `run_sft_teacher-v8-thought_20261206-040357` 在约 14k sample step 起发生优化失稳，raw grad norm 最高 1677，最终单次评测仅 1/84。加入 `max_grad_norm=1.0` 后：
+未训练的 **Qwen3.6-35B-A3B base 基线为 7/84**（`eval_458328d6…`），只作基座参照，不直接计算提升幅度。
+
+v8 是从头训练的底座：`teacher-v8-thought`，2 epoch、lr 5e-5，`eval_988088465f064509a5ba762914d6ec1b`（84 题 × seed 0–2）pass@1 106/252、pass@3 47/84。
+
+v8 的成功不能脱离梯度裁剪单独归因于新数据。同一份 v8 数据、同一学习率和 epoch 数，未裁剪的 `run_sft_teacher-v8-thought_20261206-040357` 在约 14k sample step 起发生优化失稳，raw grad norm 最高 1677，最终单次评测仅 1/84。加入 `max_grad_norm=1.0` 后：
 
 - raw grad norm 中位数 1.56、最大 4.55，没有 >20 的更新；指标图记录的是裁剪前的值。
 - 14001–16996 步平均 loss 0.377，没有再现未裁剪 run 的后段上升。
 - 2 epoch 共 16996 sample step / 532 次更新，最终平均 loss 0.467；训练 11597 秒，含预处理与导出 13297 秒，2 张 H800。
 - `checkpoint_every=1` 同时保留了 epoch-1 和 final；epoch-1 是 8498 步 / 266 次更新。
 
-`teacher-v8-thought` 共 8498 行 / 504 episode，由多轮教师正例与 recovery 构成，包含 51 条 r4 Kimi 教师成功 episode。Recipe 每题最多保留 3 条差异性正例，短任务家族行 ×2；Console 只注册这一版数据集。
+`teacher-v8-thought` 共 8498 行 / 504 episode，由多轮教师正例与 recovery 构成，包含 51 条 r4 Kimi 教师成功 episode。Recipe 每题最多保留 3 条差异性正例，短任务家族行 ×2。
 
 ## 9. 加一个新基座
 

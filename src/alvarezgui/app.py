@@ -671,7 +671,7 @@ def create_app(
         # Destroy goes through task cancellation so the lease owner (the consumer) tears the VM down.
         with connection.transaction():
             row = connection.execute(
-                "SELECT task_id FROM tasks WHERE sandbox_id = %s AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator')",
+                "SELECT task_id FROM tasks WHERE sandbox_id = %s AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')",
                 (sandbox_id,),
             ).fetchone()
         if row is None:
@@ -751,6 +751,21 @@ def create_app(
         if not _valid_png(payload):
             raise HTTPException(status_code=404, detail="image is not a PNG")
         return Response(content=payload, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+
+    @app.get("/api/v1/teacher-data-policy")
+    def teacher_data_policy() -> dict[str, Any]:
+        return json.loads(Path(__file__).with_name("teacher_data_policy.json").read_text())
+
+    @app.get("/api/v1/datasets/{version}/qc")
+    def get_dataset_qc(version: str, connection: psycopg.Connection = Depends(database)) -> dict[str, Any]:
+        """The quality-control report the build wrote beside train.jsonl; datasets built before the policy have none."""
+        row = next((d for d in RegistryStore(connection).list_datasets() if d["dataset_version"] == version), None)
+        if row is None:
+            raise HTTPException(status_code=404, detail="dataset not found")
+        try:
+            return json.loads(serving_file(str(Path(unquote(urlparse(row["source"]).path)).with_name("qc.json"))))
+        except OSError:
+            raise HTTPException(status_code=404, detail="dataset has no qc report") from None
 
     @app.get("/api/v1/datasets/{version}/download")
     def download_dataset(version: str, connection: psycopg.Connection = Depends(database)) -> FileResponse:
