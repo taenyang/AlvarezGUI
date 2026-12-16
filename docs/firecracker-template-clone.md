@@ -88,7 +88,7 @@ iptables -t nat -A PREROUTING  -i alvtap0 -d <内部网关> -p tcp --dport <fixt
 iptables -t nat -A POSTROUTING -o veth0 -j SNAT --to-source <endpoint.guest_ip>
 ```
 
-- fixture 端口从 `shopping_fixture_url`/`sokoban_fixture_url` 解析（现在都是 18090），另加 `console_port`（8600）；fixture HTTP 服务已绑定 `0.0.0.0`（`server.py` 的 `serve_fixture`），宿主机 veth 地址可达。
+- fixture 端口从 `shopping_fixture_url` 解析（默认 18090），另加 `console_port`（8600）；fixture HTTP 服务已绑定 `0.0.0.0`（`server.py` 的 `serve_fixture`），宿主机 veth 地址可达。
 - `_fixture_url()` 改写为 `http://<内部网关>:<端口>/...`。
 - 清理：`ip netns del alv-<hash8>`（连同命名空间里的 veth 端和 TAP），再 `ip link del alv-<hash8>`（通常已随对端消失）。
 - ADB 端口：`_setup_network` 时从 20000–59999 随机选一个当前 `adb devices` 里没有的 `<endpoint.guest_ip>:<port>`，存在 runtime 里；`_adb_target`、`_adb_connect`、`_adb_disconnect` 都用它。正常 destroy 会先断开 ADB，不留条目；崩溃留下的 offline 条目只能等 `alvarez-adb-host-runtime` 容器重启才清掉。
@@ -160,7 +160,7 @@ if template:
 | 项目 | 通过标准 |
 |---|---|
 | 制作模板 | 脚本成功，`manifest.json` 正确，耗时约 2–3 分钟 |
-| 4 个克隆并发 | 全部在 2 秒内就绪；settings、shopping、sokoban 各跑一次，reward 判定正常；A 写的文件 B 看不到；时钟偏差 ≤ 1 秒 |
+| 4 个克隆并发 | 全部在 2 秒内就绪；settings、shopping 各跑一次，reward 判定正常；A 写的文件 B 看不到；时钟偏差 ≤ 1 秒 |
 | 克隆后 snapshot→restore | restore 在 2 秒内就绪，文件保留，时钟已校正 |
 | 模板不在页缓存 | 对模板两个文件 `posix_fadvise(DONTNEED)` 后第一个克隆的就绪时间；超过 5 秒就在 worker 启动时后台顺序读一遍 `memory.bin`（机械盘约 15 秒） |
 | 16 个克隆并发 | 全部就绪，记录总耗时、宿主机内存减少量、COW 大小 |
@@ -168,7 +168,7 @@ if template:
 | 回退 | 模板目录不存在时冷启动正常（新网络路径）；模板文件损坏（用副本测）时冷启动一次且后续跳过 |
 | 清理 | destroy 后无命名空间、veth、dm、COW 残留，ADB 无本次新增条目 |
 
-部署后：在线上跑一次 `sokoban-validation`（8 题）Firecracker 评测，确认端到端正常，记录 sandbox 分配耗时。
+部署后：在线上跑一次 `android_world-eval-easy` Firecracker 评测，确认端到端正常，记录 sandbox 分配耗时。
 
 ## 9. 部署与回滚
 

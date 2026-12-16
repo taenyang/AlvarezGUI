@@ -36,6 +36,15 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 GUEST_PORT = 5000
 # A click returns before the UI repaints; without this the next /screenshot shows the old frame.
 SETTLE_SECONDS = 0.3
+# Upstream PythonController's prefix: disable the corner failsafe and fix Linux shift detection,
+# so pyautogui.write() types symbols like "|" and "?" correctly.
+PYAUTOGUI_PREFIX = (
+    "import pyautogui; import time; import platform; "
+    "pyautogui.FAILSAFE = False; "
+    "_osworld_linux_shift_chars = '~!@#$%^&*()_+' + chr(123) + chr(125) + '|:\">?'; "
+    "pyautogui.isShiftCharacter = lambda character: character.isupper() or "
+    "character in _osworld_linux_shift_chars; "
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +65,7 @@ class OsworldConfig:
     # The image boots the desktop as a QEMU guest; without this disk it has nothing to boot.
     vm_image: Path | None = None
     disk_size: str = "32G"
+    download_proxy: str = ""
 
 
 class OsworldRuntime:
@@ -225,10 +235,15 @@ class OsworldRuntime:
         sandbox = self._get(sandbox_id)
         if sandbox.state not in {SandboxState.READY, SandboxState.RUNNING}:
             raise InvalidStateError(f"cannot execute action in {sandbox.state}")
-        action = validate_action(
-            {key: value for key, value in action.items() if key != "thought"}
-            if isinstance(action, dict) else action
-        )
+        try:
+            action = validate_action(
+                {key: value for key, value in action.items() if key != "thought"}
+                if isinstance(action, dict) else action,
+                "desktop",
+            )
+        except ValueError:
+            # A phone-only action (back, home): outside the task's controls, so an invalid step.
+            return {"done": False, "reward": {**_reward(0.0), "invalid_action": True}}
         if action["type"] == "terminate":
             return {"done": True, "reward": _reward(self._evaluate(sandbox_id))}
         if action["type"] == "wait":
@@ -241,7 +256,7 @@ class OsworldRuntime:
             return {"done": False, "reward": {**_reward(0.0), "invalid_action": True}}
         try:
             for command in commands:
-                self._command(sandbox_id, command)
+                self._pyautogui(sandbox_id, command)
         except RuntimeOperationError:
             # The guest refused the command (bad key name, pyautogui error): same outcome as an
             # action the task's controls do not offer.
@@ -288,8 +303,10 @@ class OsworldRuntime:
     def _fetch(self, url: str, target: Path) -> Path:
         """Fetch on the host: the guest desktop needs no internet access of its own."""
         partial = target.with_name(target.name + ".part")
+        proxy = self.config.download_proxy
         try:
-            with self._session.get(url, stream=True, timeout=self.config.api_timeout) as response:
+            with self._session.get(url, stream=True, timeout=self.config.api_timeout,
+                                   proxies={"http": proxy, "https": proxy} if proxy else None) as response:
                 response.raise_for_status()
                 with partial.open("wb") as handle:
                     for chunk in response.iter_content(chunk_size=1 << 16):
@@ -434,6 +451,14 @@ class OsworldRuntime:
             raise RuntimeOperationError(f"guest {path} failed: {exc}") from exc
         # A missing guest file scores 0 through the metric; it is not an environment failure.
         return response.content if response.status_code == 200 else None
+
+    def _pyautogui(self, sandbox_id: str, code: str) -> None:
+        """/execute runs a process, not Python: wrap the snippet the way upstream's controller does.
+        A bare string with shell=False is shlex-split into argv and fails to exec."""
+        result = self._post(sandbox_id, "/execute",
+                            {"command": ["python", "-c", PYAUTOGUI_PREFIX + code], "shell": False}) or {}
+        if isinstance(result, dict) and result.get("returncode", 0) != 0:
+            raise RuntimeOperationError(f"guest pyautogui failed: {str(result.get('error'))[-240:]}")
 
     def _command(self, sandbox_id: str, code: str, *, shell: bool = False) -> str:
         result = self._post(sandbox_id, "/execute", {"command": code, "shell": shell}) or {}

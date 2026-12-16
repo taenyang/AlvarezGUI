@@ -69,26 +69,61 @@ class SglangAdapterTest(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             with tempfile.TemporaryDirectory() as directory:
-                Path(directory, "policy_config.json").write_text(json.dumps({"visual_views": "full+board-crop", "coordinate_space": "normalized-1000"}))
+                Path(directory, "policy_config.json").write_text(json.dumps({"visual_views": "full", "coordinate_space": "normalized-1000"}))
                 Path(directory, "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
                 service = SglangService("v", directory, f"http://127.0.0.1:{server.server_address[1]}")
                 request = InferenceRequest(request_id="r", model_version="v", instruction="solve",
                                            image_uri="data:image/png;base64," + png, temperature=1.0, seed=7)
                 FakeSglang.reply = '{"type": "swipe", "x1": 1, "y1": 2, "x2": 3, "y2": 4, "duration_ms": 200}'
-                with patch("alvarezgui.policy_training._board_crop_image", side_effect=lambda image: image):
-                    response = service.infer(request)
+                response = service.infer(request)
                 body = FakeSglang.bodies[-1]
                 self.assertEqual(response.action["type"], "swipe")
                 self.assertAlmostEqual(response.entropy, 0.6931471805599453)
                 self.assertEqual([part["type"] for part in body["messages"][0]["content"]],
-                                 ["image_url", "image_url", "text"])
+                                 ["image_url", "text"])
                 self.assertEqual((body["temperature"], body["seed"], body["max_tokens"]), (1.0, 7, 128))
                 self.assertFalse(body["chat_template_kwargs"]["enable_thinking"])
                 FakeSglang.reply = "up"
-                with patch("alvarezgui.policy_training._board_crop_image", side_effect=lambda image: image), \
-                        self.assertRaises(InvalidActionOutputError) as error:
+                with self.assertRaises(InvalidActionOutputError) as error:
                     service.infer(request)
                 self.assertEqual((error.exception.raw_output, error.exception.output_format), ("up", "action-v1"))
+        finally:
+            server.shutdown()
+
+    @unittest.skipUnless(importlib.util.find_spec("PIL"), "needs Pillow (run in the H800 image or /home/alvarez-model-env)")
+    def test_base_model_serves_the_requests_action_space_and_a_checkpoint_only_its_own(self):
+        from PIL import Image
+
+        buffer = BytesIO()
+        Image.new("RGB", (4, 4)).save(buffer, format="PNG")
+        image_uri = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FakeSglang)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            with tempfile.TemporaryDirectory() as base, tempfile.TemporaryDirectory() as trained:
+                for directory in (base, trained):
+                    Path(directory, "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
+                Path(trained, "policy_config.json").write_text(json.dumps(
+                    {"output_format": "action-v1", "coordinate_space": "normalized-1000"}))
+                desktop = InferenceRequest(request_id="r", model_version="v", instruction="open it",
+                                           image_uri=image_uri, action_space="desktop")
+                FakeSglang.reply = '{"type":"double_click","x":1,"y":2}'
+                response = SglangService("v", base, url).infer(desktop)
+                prompt = FakeSglang.bodies[-1]["messages"][0]["content"][-1]["text"]
+                self.assertEqual(response.output_format, "desktop-action-v1")
+                self.assertEqual(response.action["type"], "double_click")
+                self.assertIn('"type":"hotkey"', prompt)
+                self.assertNotIn('"type":"back"', prompt)
+                # The same base model on a phone task keeps the phone protocol and rejects desktop actions.
+                with self.assertRaises(InvalidActionOutputError):
+                    SglangService("v", base, url).infer(desktop.model_copy(update={"action_space": "android"}))
+                # A trained phone checkpoint is refused outright: a wiring error, never an output retry.
+                sent = len(FakeSglang.bodies)
+                with self.assertRaises(ValueError) as error:
+                    SglangService("v", trained, url).infer(desktop)
+                self.assertNotIsInstance(error.exception, InvalidActionOutputError)
+                self.assertEqual(len(FakeSglang.bodies), sent)
         finally:
             server.shutdown()
 
@@ -128,7 +163,7 @@ class SglangAdapterTest(unittest.TestCase):
 
     def test_sampling_params_come_from_the_checkpoints_generation_config(self):
         """transformers' generate() reads generation_config.json; sglang must send the same values or the
-        two backends sample from different distributions (observed: 33.9% vs 12.5% invalid at temperature 1)."""
+        two backends sample from different distributions."""
         from PIL import Image
 
         buffer = BytesIO()
@@ -166,7 +201,7 @@ class SglangAdapterTest(unittest.TestCase):
                 (path / "config.json").write_text(json.dumps({"model_type": model_type}))
                 self.assertEqual(sglang_servable(path), servable, model_type)
             (path / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
-            (path / "policy_config.json").write_text(json.dumps({"inference_mode": "perception_direction", "coordinate_space": "normalized-1000"}))
+            (path / "policy_config.json").write_text(json.dumps({"inference_mode": "custom", "coordinate_space": "normalized-1000"}))
             self.assertFalse(sglang_servable(path))  # Custom inference heads stay on HF.
             (path / "policy_config.json").unlink()
             (path / "adapter_config.json").write_text("{}")
@@ -376,60 +411,56 @@ class StartRetryTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory, "cfs")
-            base = root / "alvarez-checkpoints/merged/sokoban-sd1-merged"  # Same shape as the real base model.
+            base = root / "alvarez-checkpoints/merged/policy-merged"  # Same shape as the real base model.
             base.mkdir(parents=True)
             (base / "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
             (base / "model.safetensors").write_bytes(b"")
             launcher = FakeLauncher(root, Path(directory, "gpu"), MagicMock())
             work = root / "alvarez-runs/run_abc/round-0"
             launcher.rollout_service_ready({"run_id": "run_abc"},
-                                           {"policy_version": "sokoban-sd1-merged", "policy_path": str(base)}, work)
+                                           {"policy_version": "policy-merged", "policy_path": str(base)}, work)
             self.assertEqual(json.loads((work / "serve/spec.json").read_text())["backend"], "sglang")
             launcher.stop_rollout_service("run_abc", work)
             self.assertTrue((base / "config.json").exists())
 
 
 class EvaluationServingTest(unittest.TestCase):
-    def test_backend_per_model_merged_copy_and_cleanup(self):
+    def test_backend_per_full_model_and_cleanup(self):
         from unittest.mock import MagicMock
 
         from tests.test_h800_launcher import FakeLauncher
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory, "cfs")
-            full, lora, qwen, other = (root / "alvarez-checkpoints" / name for name in ("full", "lora", "qwen", "other"))
-            for path in (full, lora, qwen, other):
+            full, qwen, other = (root / "alvarez-checkpoints" / name for name in ("full", "qwen", "other"))
+            for path in (full, qwen, other):
                 path.mkdir(parents=True)
             (full / "config.json").write_text(json.dumps({"model_type": "minicpmv4_7"}))
             (full / "model.safetensors").write_bytes(b"")
-            (lora / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": str(full)}))
             (qwen / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
             (qwen / "model.safetensors").write_bytes(b"")
             (other / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
             (other / "model.safetensors").write_bytes(b"")
-            (other / "perception_config.json").write_text("{}")  # Perception heads: HF only.
+            (other / "policy_config.json").write_text(json.dumps({"visual_views": "unknown"}))
             launcher = FakeLauncher(root, Path(directory, "gpu"), MagicMock())
             launcher.serving_model = lambda version: root / "alvarez-checkpoints" / version
-            launcher.start_serving({"eval_id": "eval_1", "model_versions": ["full", "lora", "qwen", "other"]})
+            launcher.start_serving({"eval_id": "eval_1", "model_versions": ["full", "qwen", "other"]})
             work = root / "alvarez-serving/eval_1"
             # One pod per model, each with its own spec, script, token and deployment.
-            specs = [json.loads((work / f"models/{index}/spec.json").read_text()) for index in range(4)]
-            self.assertEqual([spec["model_version"] for spec in specs], ["full", "lora", "qwen", "other"])
+            specs = [json.loads((work / f"models/{index}/spec.json").read_text()) for index in range(3)]
+            self.assertEqual([spec["model_version"] for spec in specs], ["full", "qwen", "other"])
             self.assertTrue(all(spec["sglang_args"] == ["--enable-deterministic-inference"] for spec in specs))
             models = {spec["model_version"]: spec["models"][spec["model_version"]] for spec in specs}
             self.assertEqual({version: entry["backend"] for version, entry in models.items()},
-                             {"full": "sglang", "lora": "sglang", "qwen": "sglang", "other": "hf"})
-            self.assertEqual(models["lora"]["merged_copy"], str(work / "merged/lora"))
+                             {"full": "sglang", "qwen": "sglang", "other": "hf"})
             self.assertIn("sglang-adapter", (work / "models/0/pod.sh").read_text())
-            self.assertIn("sglang-adapter", (work / "models/2/pod.sh").read_text())  # Qwen3-VL on sglang too.
-            self.assertIn("serve-pod", (work / "models/3/pod.sh").read_text())  # HF model, HF pod.
-            self.assertEqual(sorted(launcher.deployments), [f"alvarez-eval-1-m{index}" for index in range(4)])
-            tokens = {(work / f"models/{index}/token").read_text() for index in range(4)}
-            self.assertEqual(len(tokens), 4)
-            (work / "merged/lora").mkdir(parents=True)
+            self.assertIn("sglang-adapter", (work / "models/1/pod.sh").read_text())  # Qwen3-VL on sglang too.
+            self.assertIn("serve-pod", (work / "models/2/pod.sh").read_text())  # HF model, HF pod.
+            self.assertEqual(sorted(launcher.deployments), [f"alvarez-eval-1-m{index}" for index in range(3)])
+            tokens = {(work / f"models/{index}/token").read_text() for index in range(3)}
+            self.assertEqual(len(tokens), 3)
             launcher.stop_serving("eval_1", work, "done")
-            self.assertFalse((work / "merged/lora").exists())
-            self.assertTrue((full / "config.json").exists() and (lora / "adapter_config.json").exists())
+            self.assertTrue((full / "config.json").exists() and (qwen / "config.json").exists())
 
     def test_run_routes_by_version_and_checks_memory(self):
         from alvarezgui import sglang_adapter

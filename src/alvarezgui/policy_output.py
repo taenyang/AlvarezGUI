@@ -8,7 +8,35 @@ from typing import Any
 from alvarezgui.action import COORDINATE_SCALE, validate_action
 
 
-OUTPUT_FORMATS = ("action-v1", "thought-action-v1")
+OUTPUT_FORMATS = ("action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1")
+# Each format fixes the prompt, the action space and the token budget. The desktop pair is the osworld
+# protocol: same JSON shape, but a Linux desktop's actions. Keeping them separate formats (not a flag)
+# means a checkpoint, its training rows and serving can never mix the two action spaces.
+FORMAT_ACTION_SPACES = {
+    "action-v1": "android", "thought-action-v1": "android",
+    "desktop-action-v1": "desktop", "desktop-thought-action-v1": "desktop",
+}
+THOUGHT_FORMATS = frozenset({"thought-action-v1", "desktop-thought-action-v1"})
+# A base model learns its format from the prompt, so serving picks one from the task's action space
+# and the checkpoint's family (thought or not).
+_FORMAT_FOR = {("android", False): "action-v1", ("android", True): "thought-action-v1",
+               ("desktop", False): "desktop-action-v1", ("desktop", True): "desktop-thought-action-v1"}
+
+
+def invalid_policy_output(error: str) -> bool:
+    """Match decoder/invalid-control errors, not unrelated HTTP 422 validation failures."""
+    detail = error.removeprefix("model service returned HTTP 422: ")
+    return any(detail == prefix or detail.startswith((prefix + ";", prefix + ":"))
+               for prefix in ("invalid action output", *(f"invalid {fmt} output" for fmt in OUTPUT_FORMATS)))
+
+
+def format_for(action_space: str, thought: bool) -> str:
+    return _FORMAT_FOR[(action_space, thought)]
+
+
+def action_space_for(task_type: str) -> str:
+    """The device a task runs on; every other task type is a phone."""
+    return "desktop" if task_type == "osworld" else "android"
 # thought-action-v1 adds one leading "thought" key: the policy states what it sees and intends before
 # acting, and that sentence then appears in its own history. The action keys are identical, so a
 # thought checkpoint executes through the same runtime as an action-v1 one.
@@ -32,9 +60,35 @@ POLICY_SUFFIXES = {
         '{"thought":"...","type":"wait","duration_ms":integer}, or {"thought":"...","type":"terminate","reason":"..."}. '
         "Never output a key named action, an action list, parentheses, Markdown, or text outside the JSON."
     ),
+    "desktop-action-v1": (
+        "Coordinates are normalized to the screenshot: integers 0..999 on each axis, (0,0) top-left and (999,999) bottom-right, whatever the screen resolution.\n"
+        "Return exactly one JSON object and nothing else. Use exactly one of these schemas: "
+        '{"type":"tap","x":integer,"y":integer}, {"type":"double_click","x":integer,"y":integer}, '
+        '{"type":"right_click","x":integer,"y":integer}, '
+        '{"type":"swipe","x1":integer,"y1":integer,"x2":integer,"y2":integer,"duration_ms":integer}, '
+        '{"type":"scroll","x":integer,"y":integer,"dy":integer}, {"type":"text","text":"..."}, '
+        '{"type":"hotkey","keys":["ctrl","s"]}, {"type":"enter"}, '
+        '{"type":"wait","duration_ms":integer}, or {"type":"terminate","reason":"..."}. '
+        "tap is a left click, swipe drags with the left button, and scroll dy counts wheel notches (positive scrolls down). "
+        "Never output a key named action, an action list, parentheses, Markdown, or explanation."
+    ),
+    "desktop-thought-action-v1": (
+        "Coordinates are normalized to the screenshot: integers 0..999 on each axis, (0,0) top-left and (999,999) bottom-right, whatever the screen resolution.\n"
+        "Return exactly one JSON object and nothing else, starting with a \"thought\" key of at most 30 words "
+        "that says what you see and what you intend. Use exactly one of these schemas: "
+        '{"thought":"...","type":"tap","x":integer,"y":integer}, {"thought":"...","type":"double_click","x":integer,"y":integer}, '
+        '{"thought":"...","type":"right_click","x":integer,"y":integer}, '
+        '{"thought":"...","type":"swipe","x1":integer,"y1":integer,"x2":integer,"y2":integer,"duration_ms":integer}, '
+        '{"thought":"...","type":"scroll","x":integer,"y":integer,"dy":integer}, {"thought":"...","type":"text","text":"..."}, '
+        '{"thought":"...","type":"hotkey","keys":["ctrl","s"]}, {"thought":"...","type":"enter"}, '
+        '{"thought":"...","type":"wait","duration_ms":integer}, or {"thought":"...","type":"terminate","reason":"..."}. '
+        "tap is a left click, swipe drags with the left button, and scroll dy counts wheel notches (positive scrolls down). "
+        "Never output a key named action, an action list, parentheses, Markdown, or text outside the JSON."
+    ),
 }
 # A thought costs tokens before the action; action-v1 keeps its 128 so existing checkpoints are untouched.
-MAX_TOKENS = {"action-v1": 128, "thought-action-v1": 256}
+MAX_TOKENS = {"action-v1": 128, "thought-action-v1": 256,
+              "desktop-action-v1": 128, "desktop-thought-action-v1": 256}
 
 
 # Most previous actions a request carries; a checkpoint's policy_config ``history_steps`` picks how many it uses.
@@ -47,16 +101,17 @@ THOUGHT_MAX_WORDS = 30
 HISTORY_ANNOTATIONS = ("thought", "screen_changed", "foreground")
 
 
-def format_history_action(action: dict[str, Any], history_outcomes: bool = False) -> str:
+def format_history_action(action: dict[str, Any], history_outcomes: bool = False,
+                          space: str = "android") -> str:
     """One previous action as the prompt shows it: why it was taken and what it was.
 
     ``history_outcomes`` is opt-in per checkpoint: serving the foreground package to a checkpoint that
     never saw it made the model copy the annotation into its reply (22/84 AndroidWorld episodes, 12-01).
     """
     if not isinstance(action, dict):
-        return json.dumps(validate_action(action), separators=(",", ":"), ensure_ascii=False)
+        return json.dumps(validate_action(action, space), separators=(",", ":"), ensure_ascii=False)
     bare = {key: item for key, item in action.items() if key not in HISTORY_ANNOTATIONS}
-    rendered = json.dumps(validate_action(bare), separators=(",", ":"), ensure_ascii=False)
+    rendered = json.dumps(validate_action(bare, space), separators=(",", ":"), ensure_ascii=False)
     thought = action.get("thought")
     if isinstance(thought, str) and thought.strip():
         rendered = f"{thought.strip()} {rendered}"
@@ -101,7 +156,8 @@ def policy_instruction(instruction: str, output_format: str = "action-v1",
     past = ""
     if history:
         past = "Previous actions in this task, oldest first:\n" + "".join(
-            f"{format_history_action(action, history_outcomes)}\n" for action in history)
+            f"{format_history_action(action, history_outcomes, FORMAT_ACTION_SPACES[output_format])}\n"
+            for action in history)
     return f"{instruction}\n{past}{POLICY_SUFFIXES[output_format]}{hint or ''}"
 
 
@@ -153,14 +209,14 @@ def parse_policy_output(raw_output: str, output_format: str = "action-v1") -> di
     if not isinstance(action_value, dict) or not isinstance(action_value.get("type"), str):
         raise ValueError("action must be an object with a string type")
     thought = None
-    if output_format == "thought-action-v1":
+    if output_format in THOUGHT_FORMATS:
         thought = action_value.get("thought")
         if not isinstance(thought, str) or not thought.strip():
-            raise ValueError("thought-action-v1 requires a non-empty thought")
+            raise ValueError(f"{output_format} requires a non-empty thought")
         action_value = {key: item for key, item in action_value.items() if key != "thought"}
     elif "thought" in action_value:
-        raise ValueError("action-v1 does not allow a thought key")
-    action = validate_action(action_value)
+        raise ValueError(f"{output_format} does not allow a thought key")
+    action = validate_action(action_value, FORMAT_ACTION_SPACES[output_format])
     for key in ("x", "y", "x1", "y1", "x2", "y2", "duration_ms"):
         if key in action_value and type(action_value[key]) is not int:
             raise ValueError(f"{key} must be an integer")

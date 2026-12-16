@@ -21,7 +21,7 @@ from alvarezgui.config import MAX_SANDBOXES, Settings
 from alvarezgui.db import connect
 from alvarezgui.model import InferenceRequest, InvalidActionOutputError, ModelService, ModelUnavailableError
 from alvarezgui.model_http import HttpModelService
-from alvarezgui.policy_output import MAX_HISTORY, retry_hint
+from alvarezgui.policy_output import MAX_HISTORY, action_space_for, retry_hint
 from alvarezgui.node_agent.factory import runtime_from_settings
 from alvarezgui.node_agent.runtime import (
     InvalidStateError,
@@ -481,8 +481,7 @@ class Consumer:
             if invalid is None:
                 result = self.runtime.execute(sandbox_id, action)
                 if result["reward"].get("invalid_action"):
-                    # The runtime refused an action outside the task's controls (e.g. a Sokoban tap off the
-                    # four buttons): same outcome as unparseable output.
+                    # Treat actions refused by the runtime like unparseable output.
                     invalid = f"invalid action-v1 output: {action} is outside the task controls"
             else:
                 result = {"done": False, "reward": {"total": 0.0, "success": False}}
@@ -560,6 +559,7 @@ class Consumer:
                 temperature=context.get("temperature") or 0.0,
                 timeout_ms=int(self.settings.model_request_timeout_seconds * 1000),
                 seed=_step_seed(context.get("seed"), context["current_step"]),
+                action_space=action_space_for(context.get("task_type", "")),
             )
             # A malformed reply re-asks with a hint naming the fault, up to INVALID_OUTPUT_RETRIES times:
             # a plain retry would repeat it under greedy decoding. Retries are not recorded as steps
@@ -591,7 +591,8 @@ class Consumer:
             # step (recent_actions feeds it back as history) but never hand it to the runtime, whose action
             # models forbid unknown keys.
             thought = response.action.get("thought") if isinstance(response.action, dict) else None
-            action = validate_action({k: v for k, v in response.action.items() if k != "thought"})
+            action = validate_action({k: v for k, v in response.action.items() if k != "thought"},
+                                     request.action_space)
             if isinstance(thought, str) and thought.strip():
                 action = {**action, "thought": thought}
             if not self._store_call("heartbeat_lease", lease_id, sandbox_id, self.lease_ttl):

@@ -13,10 +13,9 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from alvarezgui.action import scale_action_to_screen, validate_action
-from alvarezgui.node_agent.android_tasks import AndroidTask, resolve_android_task, sokoban_action_allowed
+from alvarezgui.node_agent.android_tasks import AndroidTask, resolve_android_task
 from alvarezgui.node_agent.runtime import (
     Capabilities,
     InvalidStateError,
@@ -65,20 +64,9 @@ class AndroidRuntime:
             return self._initialize_android_world(sandbox_id, task)
         try:
             self._adb(sandbox_id, "shell", "am", "force-stop", task.target_package)
-            if task.task_kind in {"shopping_fixture", "sokoban_fixture"}:
+            if task.task_kind == "shopping_fixture":
                 self._prepare_fixture_network(sandbox_id)
-                fixture_url = (
-                    self.config.shopping_fixture_url
-                    if task.task_kind == "shopping_fixture"
-                    else self.config.sokoban_fixture_url
-                )
-                fixture_url = self._fixture_url(sandbox_id, fixture_url)
-                if task.task_kind == "sokoban_fixture":
-                    parts = urlsplit(fixture_url)
-                    query = [(key, value) for key, value in parse_qsl(parts.query) if key != "level"]
-                    if task.sokoban_level is not None:
-                        query.append(("level", task.sokoban_level))
-                    fixture_url = urlunsplit(parts._replace(query=urlencode(query)))
+                fixture_url = self._fixture_url(sandbox_id, self.config.shopping_fixture_url)
                 self._adb(
                     sandbox_id,
                     "shell",
@@ -89,10 +77,7 @@ class AndroidRuntime:
                     "-d",
                     fixture_url,
                 )
-                self._wait_for_ui_text(
-                    sandbox_id,
-                    "Alvarez Test Shop" if task.task_kind == "shopping_fixture" else "Push the box onto the goal.",
-                )
+                self._wait_for_ui_text(sandbox_id, "Alvarez Test Shop")
             else:
                 self._adb(
                     sandbox_id,
@@ -265,15 +250,6 @@ class AndroidRuntime:
         action_type = action["type"]
         self._ui_texts.pop(sandbox_id, None)
         task = self._tasks.get(sandbox_id)
-        if (
-            task is not None
-            and task.task_kind == "sokoban_fixture"
-            and not sokoban_action_allowed(action)
-        ):
-            foreground_package, ui_text = self._task_state(sandbox_id, task)
-            reward = task.reward(foreground_package, terminated=False, ui_text=ui_text)
-            reward["invalid_action"] = True
-            return {"done": False, "reward": reward}
         if any(key in action for key in ("x", "x1")):
             if sandbox_id not in self._screen_sizes:
                 self.observe(sandbox_id)  # Normalized coordinates need the real screen size.

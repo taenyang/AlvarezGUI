@@ -9,17 +9,14 @@ from pathlib import Path
 
 from alvarezgui.model_families import MINICPM_V_4_7, QWEN3_VL
 from alvarezgui.policy_training import (
-    DatasetValidationError, _adapter_base_model, _collate_sft, _direction_head, _direction_targets,
-    _language_attention_targets, _lora_model, _masked_batch, _messages, _perception_features,
-    _perception_head_features, _pool_spatial, _save_sft_state, _sft_checkpoints,
-    _sft_dataset_digest, _sft_sample_losses, _structured_targets, _top_layer_modules,
-    _visual_features, group_advantages,
-    load_dataset, load_perception_head, main,
-    train, train_perception,
+    DatasetValidationError, _adapter_base_model, _collate_sft, _language_attention_targets,
+    _lora_model, _masked_batch, _messages, _save_sft_state, _sft_checkpoints,
+    _sft_dataset_digest, _sft_sample_losses, _top_layer_modules, group_advantages,
+    load_dataset, main, train,
 )
 
 
-class MiniCPMTrainingTest(unittest.TestCase):
+class PolicyTrainingTest(unittest.TestCase):
     def _dataset(self, directory: str, rows: list[dict]) -> Path:
         path = Path(directory) / "data.jsonl"
         path.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
@@ -71,7 +68,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 if mutation == "format":
                     row["output_format"] = "unknown"
                 elif mutation == "removed_format":
-                    row["output_format"] = "sokoban-plan-v1"
+                    row["output_format"] = "unsupported-v1"
                 else:
                     row["instruction"] = "Different instruction"
                 with self.subTest(mutation=mutation), self.assertRaises(DatasetValidationError):
@@ -83,19 +80,48 @@ class MiniCPMTrainingTest(unittest.TestCase):
                     load_dataset(self._dataset(directory, [row]))
             # A rejected rollout output loads only when marked, and only policy algorithms train on it.
             row = self._row(image)
-            row["conversations"][-1]["content"] = '{"type":"tap","x":544,980}'
+            row["conversations"][-1]["content"] = '{"type":"tap","x":400,800}'
             row["invalid_output"] = True
             self.assertEqual(len(load_dataset(self._dataset(directory, [row]))), 1)
             with patch("alvarezgui.policy_training._imports"), \
                     self.assertRaisesRegex(DatasetValidationError, "only trainable by policy"):
                 train("sft", directory, [row], Path(directory, "out"))
 
+    def test_desktop_rows_validate_with_their_own_prompt_and_never_mix_with_phone_rows(self) -> None:
+        from alvarezgui.policy_output import policy_instruction
+        from alvarezgui.policy_training import validate_rows
+
+        def desktop_row(image: Path, completion: str) -> dict:
+            history = [{"type": "double_click", "x": 3, "y": 4}]
+            return {**self._row(image), "instruction": "Open the file.", "history": history,
+                    "history_steps": 1, "output_format": "desktop-action-v1",
+                    "conversations": [
+                        {"role": "user", "content": policy_instruction("Open the file.", "desktop-action-v1", history)},
+                        {"role": "assistant", "content": completion}]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory, "screen.png")
+            image.write_bytes(b"png")
+            good = desktop_row(image, '{"type":"hotkey","keys":["ctrl","s"]}')
+            self.assertEqual(len(load_dataset(self._dataset(directory, [good]))), 1)
+            validate_rows([good], "desktop-action-v1")
+            # A phone action is not a desktop target, and a desktop row cannot train a phone checkpoint.
+            with self.assertRaises(DatasetValidationError):
+                load_dataset(self._dataset(directory, [desktop_row(image, '{"type":"back"}')]))
+            with self.assertRaises(DatasetValidationError):
+                validate_rows([good], "action-v1")
+            # A row whose prompt was rendered for the phone protocol is caught by the exact-prompt check.
+            stale = desktop_row(image, '{"type":"enter"}')
+            stale["conversations"][0]["content"] = policy_instruction("Open the file.", "action-v1")
+            with self.assertRaises(DatasetValidationError):
+                load_dataset(self._dataset(directory, [stale]))
+
     def test_unsupported_training_and_protocol_mismatch_fail_before_imports(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch("alvarezgui.policy_training._imports") as imports:
             cases = [
                 ("sft", {"finetuning_method": "other"}),
                 ("sft", {"output_format": "other"}),
-                ("sft", {"output_format": "sokoban-plan-v1"}),  # removed protocol
+                ("sft", {"output_format": "unsupported-v1"}),  # unsupported protocol
                 ("sft", {"seed": -1}),
                 *[("sft", {"batch_size": size}) for size in (0, -1, True, 1.5, "2")],
                 ("sft", {"cache_preprocessed": "false"}),
@@ -122,7 +148,40 @@ class MiniCPMTrainingTest(unittest.TestCase):
             self.assertEqual(_adapter_base_model(directory), "original-base")
             with self.assertRaisesRegex(ValueError, "existing adapter"):
                 train("sft", directory, [self._row(Path("unused"))], directory)
+            for algorithm in ("sft", "grpo"):
+                with self.assertRaisesRegex(ValueError, "full-weight base"):
+                    train(algorithm, directory, [self._row(Path("unused"))], directory, finetuning_method="lora")
             imports.assert_not_called()
+
+    def test_internal_lora_continuation_loads_original_backbone_not_merged_weights(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory, "source")
+            source.mkdir()
+            (source / "adapter_config.json").write_text(json.dumps({
+                "peft_type": "LORA", "base_model_name_or_path": "original-backbone"}))
+            merged = str(Path(directory, "selected-full-model"))
+            Path(merged).mkdir()
+            Path(merged, "policy_config.json").write_text(json.dumps({"merged_from": str(source)}))
+            rows = [self._row(Path("unused"))]
+            with self.assertRaisesRegex(ValueError, "requires the original adapter"):
+                train("sft", merged, rows, directory, finetuning_method="lora")
+            with self.assertRaisesRegex(ValueError, "requires LoRA SFT"):
+                train("sft", merged, rows, directory, continuation_adapter=str(source))
+            with self.assertRaisesRegex(ValueError, "must point to a LoRA"):
+                train("sft", merged, rows, directory, finetuning_method="lora", continuation_adapter=merged)
+            torch, accelerator, model_cls, processor_cls = Mock(), Mock(), Mock(), Mock()
+            with patch.dict("sys.modules", {"accelerate.utils": SimpleNamespace(set_seed=Mock())}), \
+                    patch("alvarezgui.policy_training._imports", return_value=(torch, accelerator, model_cls, processor_cls)), \
+                    patch("alvarezgui.policy_training.prepare_model", side_effect=lambda model: model), \
+                    patch("alvarezgui.policy_training.model_family"), \
+                    patch("alvarezgui.policy_training._lora_model", side_effect=RuntimeError("stop at PEFT")) as load:
+                with self.assertRaisesRegex(RuntimeError, "stop at PEFT"):
+                    train("sft", merged, rows, directory, finetuning_method="lora", train_merger_mlp=True,
+                          continuation_adapter=str(source))
+            self.assertEqual(model_cls.from_pretrained.call_args.args, ("original-backbone",))
+            processor_cls.from_pretrained.assert_called_once_with(str(source))
+            self.assertEqual(load.call_args.args[2], str(source))
+            self.assertTrue(load.call_args.kwargs["train_merger_mlp"])
 
     def test_masking_preserves_completion_tokens_and_masks_prompt_and_padding(self) -> None:
         try:
@@ -206,38 +265,6 @@ class MiniCPMTrainingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Qwen3-VL SFT processor keys"):
             _collate_sft(samples[1:], processor, torch, family=QWEN3_VL)
 
-    def test_visual_features_pool_direct_encoder_output(self) -> None:
-        try:
-            import torch
-        except ImportError:
-            self.skipTest("requires torch")
-
-        class TinyVision(torch.nn.Module):
-            def get_vision_embedding(self, pixel_values, image_bound=None, tgt_sizes=None):
-                return pixel_values
-
-        batch = {
-            "input_ids": torch.zeros((1, 3), dtype=torch.long),
-            "pixel_values": torch.tensor([[[1.0, 2.0], [3.0, 4.0]]]),
-        }
-        features = _visual_features(TinyVision(), batch, torch)
-        torch.testing.assert_close(features, torch.tensor([[2.0, 3.0]]))
-
-    def test_spatial_pooling_keeps_encoder_slices_and_token_bins(self) -> None:
-        try:
-            import torch
-        except ImportError:
-            self.skipTest("requires torch")
-
-        slices = [torch.arange(8, dtype=torch.float32).reshape(4, 2),
-                  torch.arange(8, dtype=torch.float32).reshape(4, 2) + 10]
-        features = _pool_spatial(slices, torch, batch_size=1, tokens=2)
-        self.assertEqual(features.shape, (1, 8))
-        torch.testing.assert_close(
-            features,
-            torch.tensor([[1.0, 2.0, 5.0, 6.0, 11.0, 12.0, 15.0, 16.0]]),
-        )
-
     def test_messages_keep_both_images_before_policy_text(self) -> None:
         messages = _messages({"conversations": [
             {"role": "user", "content": "Choose an action."},
@@ -245,181 +272,6 @@ class MiniCPMTrainingTest(unittest.TestCase):
         ]}, (object(), object()))
         self.assertEqual(len(messages[0]["content"]), 3)
         self.assertEqual(messages[0]["content"][-1], {"type": "text", "text": "Choose an action."})
-
-    def test_perception_multiview_concatenates_full_and_board_crop(self) -> None:
-        try:
-            import torch
-            from PIL import Image
-        except ImportError:
-            self.skipTest("requires torch and pillow")
-
-        row = {"image": "/tmp/screen.png", "conversations": []}
-        images = []
-
-        def prepare(_processor, _row, *, family, prompt_only, image):
-            images.append(image)
-            return {"input_ids": torch.zeros((1, 1), dtype=torch.long)}, 1
-
-        with patch("alvarezgui.policy_training._read_image", return_value=Image.new("RGB", (720, 1280))), \
-                patch("alvarezgui.policy_training._prepare", side_effect=prepare), \
-                patch("alvarezgui.policy_training._visual_features", side_effect=(
-                    torch.ones((1, 4)), torch.ones((1, 4)) * 2
-                )):
-            features = _perception_features(Mock(), Mock(), row, torch, torch.device("cpu"), multiview=True)
-
-        self.assertEqual(features.shape, (1, 8))
-        self.assertEqual([image.size for image in images], [(720, 1280), (720, 1280)])
-        torch.testing.assert_close(features, torch.tensor([[1., 1., 1., 1., 2., 2., 2., 2.]]))
-
-        images.clear()
-        with patch("alvarezgui.policy_training._read_image", return_value=Image.new("RGB", (720, 1280))), \
-                patch("alvarezgui.policy_training._prepare", side_effect=prepare), \
-                patch("alvarezgui.policy_training._visual_features", return_value=torch.ones((1, 4)) * 2) as encode:
-            routed = _perception_head_features(
-                Mock(), Mock(), row, torch, torch.device("cpu"), iter(("direction",)), task_views=True,
-            )
-        self.assertEqual(len(images), 1)
-        encode.assert_called_once()
-        torch.testing.assert_close(routed["direction"], torch.ones((1, 4)) * 2)
-
-    def test_task_views_route_state_heads_to_expected_features(self) -> None:
-        try:
-            import torch
-        except ImportError:
-            self.skipTest("requires torch")
-
-        full = torch.ones((1, 2))
-        crop = torch.ones((1, 3))
-        with patch(
-            "alvarezgui.policy_training._perception_feature_views",
-            return_value={"full": full, "board-crop": crop},
-        ):
-            features = _perception_head_features(
-                Mock(), Mock(), {}, torch, torch.device("cpu"),
-                ("player", "box", "goal", "wall", "direction"), task_views=True,
-            )
-        self.assertIs(features["player"], full)
-        self.assertIs(features["box"], full)
-        self.assertIs(features["goal"], full)
-        self.assertIs(features["wall"], crop)
-        self.assertIs(features["direction"], crop)
-
-    def test_direction_mlp_head_has_four_outputs(self) -> None:
-        try:
-            import torch
-        except ImportError:
-            self.skipTest("requires torch")
-        head = _direction_head(torch, 5, mlp=True)
-        self.assertEqual(head[-1].out_features, 4)
-        self.assertEqual(head[0].in_features, 5)
-
-    def test_direction_targets_accept_all_optimal_moves(self) -> None:
-        self.assertEqual(_direction_targets({"direction": "right", "optimal_directions": ["up", "right"]}), (0, 3))
-        with self.assertRaises(DatasetValidationError):
-            _direction_targets({"direction": "left", "optimal_directions": ["up", "right"]})
-
-    def test_structured_targets_encode_goal_and_wall_layout(self) -> None:
-        player, box, goal, walls = _structured_targets({
-            "board": ["########", "#      #", "# @$ . #", "#      #", "#      #", "########"],
-        })
-        self.assertEqual((player, box, goal), (18, 19, 21))
-        self.assertEqual(sum(walls), 24)
-
-    def test_perception_head_checkpoint_round_trips(self) -> None:
-        try:
-            import torch
-        except ImportError:
-            self.skipTest("requires torch")
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory)
-            heads = torch.nn.ModuleDict({
-                "player": torch.nn.Linear(2, 48), "box": torch.nn.Linear(2, 48),
-            })
-            (output / "perception_config.json").write_text(json.dumps({
-                "feature_dim": 2, "classes": 48,
-            }))
-            torch.save(heads.state_dict(), output / "perception_head.pt")
-            restored = load_perception_head(output, torch)
-            for name, parameter in heads.state_dict().items():
-                torch.testing.assert_close(parameter, restored.state_dict()[name])
-
-    def test_routed_perception_checkpoint_restores_head_dimensions(self) -> None:
-        try:
-            import torch
-        except ImportError:
-            self.skipTest("requires torch")
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory)
-            dimensions = {"player": 2, "box": 2, "goal": 2, "wall": 3, "direction": 3}
-            heads = torch.nn.ModuleDict({
-                "player": torch.nn.Linear(2, 48), "box": torch.nn.Linear(2, 48),
-                "goal": torch.nn.Linear(2, 48), "wall": torch.nn.Linear(3, 48),
-                "direction": torch.nn.Linear(3, 4),
-            })
-            (output / "perception_config.json").write_text(json.dumps({
-                "feature_dim": 2, "feature_dims": dimensions, "classes": 48,
-                "structured_state": True, "direction": True,
-            }))
-            torch.save(heads.state_dict(), output / "perception_head.pt")
-            restored = load_perception_head(output, torch)
-            self.assertEqual(restored["player"].in_features, 2)
-            self.assertEqual(restored["wall"].in_features, 3)
-            self.assertEqual(restored["direction"].in_features, 3)
-
-    def test_perception_training_freezes_backbone_and_writes_metrics(self) -> None:
-        try:
-            import torch
-            from accelerate import Accelerator
-        except ImportError:
-            self.skipTest("requires torch and accelerate")
-
-        class TinyVision(torch.nn.Module):
-            config = SimpleNamespace(model_type="minicpmv4_7")
-
-            def get_vision_embedding(self, pixel_values, image_bound=None, tgt_sizes=None):
-                return pixel_values
-
-        with tempfile.TemporaryDirectory() as directory:
-            image = Path(directory, "screen.png")
-            image.write_bytes(b"png")
-            row = self._row(image)
-            row["board"] = ["########", "#      #", "# @$ . #", "#      #", "#      #", "########"]
-            row["direction"] = "right"
-            row["feature"] = 1
-            processor = Mock()
-            model = TinyVision()
-
-            def prepared(_processor, row, family, prompt_only=False):
-                feature = torch.tensor([[[float(row["feature"]), 1.0]]], dtype=torch.bfloat16)
-                return {"input_ids": torch.zeros((1, 1), dtype=torch.long), "pixel_values": feature}, 1
-
-            imports = (
-                torch,
-                lambda **kwargs: Accelerator(cpu=True, **kwargs),
-                SimpleNamespace(from_pretrained=Mock(return_value=model)),
-                SimpleNamespace(from_pretrained=Mock(return_value=processor)),
-            )
-            output = Path(directory, "perception")
-            with patch("alvarezgui.policy_training._imports", return_value=imports), patch(
-                "alvarezgui.policy_training._prepare", side_effect=prepared
-            ):
-                metrics = train_perception(
-                    "unused-model", [row], output, epochs=1, direction=True, structured_state=True
-                )
-            self.assertEqual(metrics["algorithm"], "perception")
-            self.assertEqual(metrics["feature_dim"], 32)
-            self.assertIn(metrics["both_correct"], (0, 1))
-            self.assertIn(metrics["direction_accuracy"], (0.0, 1.0))
-            self.assertIn(metrics["goal_accuracy"], (0.0, 1.0))
-            self.assertIn(metrics["wall_exact_accuracy"], (0.0, 1.0))
-            self.assertTrue((output / "perception_head.pt").is_file())
-            self.assertTrue((output / "perception_predictions.jsonl").is_file())
-            restored = load_perception_head(output, torch)
-            self.assertEqual(restored["player"].out_features, 48)
-            self.assertEqual(restored["goal"].out_features, 48)
-            self.assertEqual(restored["wall"].out_features, 48)
-            self.assertEqual(restored["direction"].out_features, 4)
-            self.assertFalse(any(parameter.requires_grad for parameter in model.parameters()))
 
     def test_group_advantages_are_normalized_per_group(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -574,7 +426,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 SimpleNamespace(from_pretrained=Mock(return_value=processor)),
             )
             first_output = Path(directory, "adapter")
-            runs = ((base_path, first_output, True), (str(first_output), Path(directory, "resumed"), True),
+            runs = ((base_path, first_output, True),
                     (base_path, Path(directory, "repeated"), True),
                     (base_path, Path(directory, "no-checkpointing"), False))
             for source, output, checkpointing in runs:
@@ -616,7 +468,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 self.assertTrue(all(parameter.dtype == torch.float32 for parameter in restored.parameters()
                                     if parameter.requires_grad))
             for name, value in saved_models[0].named_parameters():
-                torch.testing.assert_close(value, dict(saved_models[2].named_parameters())[name], rtol=0, atol=0)
+                torch.testing.assert_close(value, dict(saved_models[1].named_parameters())[name], rtol=0, atol=0)
             adapter_config_path = first_output / "adapter_config.json"
             adapter_config = json.loads(adapter_config_path.read_text())
             adapter_config["target_modules"].append("model.vision_tower.q_proj")
@@ -634,7 +486,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
                     "alvarezgui.policy_training._masked_batch", return_value=({"features": features}, labels)
                 ), patch("alvarezgui.policy_training._lora_model", side_effect=lora_model):
                     metrics = train("grpo", source, rows, output, learning_rate=.01, finetuning_method="lora",
-                                    compute_old_logprob=True)
+                                    compute_old_logprob=True, policy_round=round_number)
                 model = saved_models[-1]
                 self.assertEqual(metrics["update_count"], 2)
                 self.assertEqual(metrics["finetuning_method"], "lora")
@@ -690,8 +542,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
             self.assertEqual(trainer.call_args.kwargs["train_top_layers"], 2)
             self.assertEqual(trainer.call_args.kwargs["top_layer_learning_rate"], 2e-6)
             for algorithm, method, count in (("sft", "full", "2"), ("sft", "lora", "-1"),
-                                             ("grpo", "lora", "2"), ("gigpo", "lora", "2"),
-                                             ("perception", "lora", "2")):
+                                             ("grpo", "lora", "2"), ("gigpo", "lora", "2")):
                 arguments[2], arguments[10], arguments[12] = algorithm, method, count
                 with self.subTest(algorithm=algorithm, method=method, count=count), patch("sys.stderr"), self.assertRaises(SystemExit):
                     main()
@@ -865,8 +716,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 self.assertEqual(tuple(trainer.call_args.kwargs[key] for key in (
                     "batch_size", "cache_preprocessed", "gradient_checkpointing", "shuffle",
                 )), expected)
-            rejected = [(algorithm, ["--shuffle"]) for algorithm in ("grpo", "gigpo", "perception")]
-            rejected += [("perception", option) for option in (["--batch-size", "2"], ["--cache-preprocessed"])]
+            rejected = [(algorithm, ["--shuffle"]) for algorithm in ("grpo", "gigpo")]
             for algorithm, option in rejected:
                 with self.subTest(algorithm=algorithm, option=option), patch(
                     "sys.argv", arguments[:2] + [algorithm] + arguments[3:] + option
@@ -888,7 +738,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
         ) as trainer, patch("builtins.print"):
             main()
             self.assertEqual(trainer.call_args.kwargs["checkpoint_dir"], "states")
-            for algorithm in ("grpo", "gigpo", "perception"):
+            for algorithm in ("grpo", "gigpo"):
                 arguments[2] = algorithm
                 with self.subTest(algorithm=algorithm), patch("sys.stderr"), self.assertRaises(SystemExit) as raised:
                     main()
@@ -944,7 +794,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
             }))
             cases = [
                 {"learning_rate": .01}, {"gradient_accumulation": 2}, {"seed": 42},
-                {"finetuning_method": "lora"}, {"multiview": True},
+                {"finetuning_method": "lora"},
                 {"batch_size": 2}, {"cache_preprocessed": True}, {"gradient_checkpointing": False},
             ]
             with patch("alvarezgui.policy_training._imports") as imports:
@@ -1116,7 +966,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
             self.assertEqual(steps, [])
             self.assertEqual(finished_metrics["loss"], expected_metrics["loss"])
 
-    def test_sft_continuing_an_adapter_resumes_mid_epoch_from_trainable_only_state(self) -> None:
+    def test_lora_sft_resumes_mid_epoch_from_trainable_only_state(self) -> None:
         try:
             import copy
             import torch
@@ -1172,7 +1022,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
             image.write_bytes(b"image")  # Resume states hash the dataset, images included.
             rows = [dict(self._row(image), id=index) for index in range(7)]
 
-            def run(source, name, epochs, checkpoints=None, on_step=None):
+            def run(source, name, epochs, checkpoints=None, on_step=None, *, adapter=None):
                 with patch("alvarezgui.policy_training._imports", return_value=imports), patch(
                     "alvarezgui.policy_training._masked_batch", return_value=({"features": features}, labels)
                 ), patch("alvarezgui.policy_training._lora_model", side_effect=lora_model), patch.object(
@@ -1180,13 +1030,13 @@ class MiniCPMTrainingTest(unittest.TestCase):
                 ), patch("builtins.print") as progress:
                     metrics = train("sft", source, rows, Path(directory, name), epochs=epochs, learning_rate=.01,
                                     gradient_accumulation=2, finetuning_method="lora", shuffle=True,
-                                    checkpoint_dir=checkpoints, resume_every_updates=2, on_step=on_step)
+                                    checkpoint_dir=checkpoints, resume_every_updates=2, on_step=on_step,
+                                    continuation_adapter=adapter)
                 return metrics, [json.loads(call.args[0]) for call in progress.call_args_list]
 
-            run(base_path, "v8-like", 1)  # The adapter the next runs continue from, like v8 final.
-            adapter = str(Path(directory, "v8-like"))
-            self.assertEqual(_adapter_base_model(adapter), base_path)
-            expected_metrics, _ = run(adapter, "uninterrupted", 2)
+            run(base_path, "source", 1)
+            adapter = str(Path(directory, "source"))
+            expected_metrics, _ = run(base_path, "uninterrupted", 2, adapter=adapter)
             expected_model, expected_optimizer = models[-1], optimizers[-1].state_dict()
 
             root = Path(directory, "states")
@@ -1196,11 +1046,11 @@ class MiniCPMTrainingTest(unittest.TestCase):
                     raise RuntimeError("preempted mid-epoch")
 
             with self.assertRaisesRegex(RuntimeError, "preempted"):
-                run(adapter, "interrupted", 2, root, preempt)
+                run(base_path, "interrupted", 2, root, preempt, adapter=adapter)
             self.assertEqual([p.name for p in _sft_checkpoints(root)], ["step-0000000011"])
             saved = torch.load(root / "step-0000000011/trainable.pt")
             self.assertTrue(saved and all(".lora_" in name for name in saved))  # No frozen base weights.
-            metrics, events = run(adapter, "resumed", 2, root)
+            metrics, events = run(base_path, "resumed", 2, root, adapter=adapter)
             self.assertEqual(events[0]["event"], "sft_resume")
             self.assertEqual((events[0]["completed_epochs"], events[0]["epoch_batches"], events[0]["step"]), (1, 4, 11))
             for key in ("loss", "step_count", "update_count"):
@@ -1216,7 +1066,7 @@ class MiniCPMTrainingTest(unittest.TestCase):
                     torch.testing.assert_close(state["state"][index][key], value, rtol=0, atol=0)
             self.assertEqual([p.name for p in _sft_checkpoints(root)], ["step-0000000014"])
             with self.assertRaisesRegex(ValueError, "resume_every_updates"):
-                train("sft", adapter, rows, Path(directory, "bad"), finetuning_method="lora", resume_every_updates=0)
+                train("sft", base_path, rows, Path(directory, "bad"), finetuning_method="lora", resume_every_updates=0)
 
     def test_save_every_publishes_intermediate_epoch_models(self) -> None:
         try:
@@ -1763,51 +1613,11 @@ class MiniCPMTrainingTest(unittest.TestCase):
                         for actual, expected in zip(result, baseline):
                             torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
 
-    def test_policy_training_uses_the_base_checkpoint_visual_views(self) -> None:
-        try:
-            import torch
-            from accelerate import Accelerator
-        except ImportError:
-            self.skipTest("requires torch and accelerate; runs on CPU without model downloads")
-
-        class TinyModel(torch.nn.Module):
-            config = SimpleNamespace(model_type="minicpmv4_7")
-
-            def __init__(self):
-                super().__init__()
-                self.weight = torch.nn.Parameter(torch.zeros(()))
-
-            def forward(self, features, use_cache=False):
-                score = self.weight * features
-                return SimpleNamespace(logits=torch.stack((score, score * 0)).repeat(1, 2, 1))
-
-        for views in ("full+board-crop", "full", None):
-            with self.subTest(views=views), tempfile.TemporaryDirectory() as directory:
-                base, output = Path(directory, "base"), Path(directory, "out")
-                base.mkdir()
-                output.mkdir()
-                if views:
-                    (base / "policy_config.json").write_text(json.dumps({"visual_views": views}))
-                rows = [{"id": index, "group_id": "g", "reward": {"total": index}, "advantage": index - .5,
-                         "conversations": self._row(Path("unused"))["conversations"]} for index in range(2)]
-                calls = []
-
-                def masked_batch(_processor, row, _torch, **kwargs):
-                    calls.append(kwargs["multiview"])
-                    return {"features": torch.tensor(1.)}, torch.tensor([[-100, 0]])
-
-                with patch("alvarezgui.policy_training._imports", return_value=(
-                    torch, lambda **kwargs: Accelerator(cpu=True, **kwargs),
-                    SimpleNamespace(from_pretrained=Mock(return_value=TinyModel())),
-                    SimpleNamespace(from_pretrained=Mock()),
-                )), patch("alvarezgui.policy_training._masked_batch", side_effect=masked_batch), patch(
-                    "alvarezgui.policy_training._checkpoint"
-                ):
-                    train("grpo", str(base), rows, output, compute_old_logprob=True, multiview=False)
-                multiview = views == "full+board-crop"
-                self.assertEqual(calls, [multiview] * 4)  # old logprobs, then the update, both like sampling
-                self.assertEqual(json.loads((output / "policy_config.json").read_text())["visual_views"],
-                                 views or "full")
+    def test_training_rejects_unsupported_checkpoint_views_before_loading_model(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "policy_config.json").write_text(json.dumps({"visual_views": "unknown"}))
+            with self.assertRaisesRegex(ValueError, "unsupported checkpoint visual views"):
+                train("grpo", directory, [], directory)
 
     def test_policy_logprobs_use_the_rollout_sampling_temperature(self) -> None:
         try:

@@ -40,6 +40,8 @@ class DockerEmulatorConfig:
     android_world_screen: str = "1080x2400@420"
     android_world_emulator: bool = True
     slots: tuple[DockerEmulatorSlot, ...] = ()
+    # A slot that failed to start or tear down sits out this long, so the next episode gets a healthy one.
+    slot_quarantine_seconds: float = 300.0
 
 
 APP_PACKAGES = {
@@ -80,6 +82,7 @@ class DockerEmulatorRuntime(AndroidRuntime):
         )
         self._free_slots = list(self._slots)
         self._slot_for: dict[str, DockerEmulatorSlot] = {}
+        self._bad_until: dict[DockerEmulatorSlot, float] = {}
         self._slot_condition = threading.Condition()
 
     def _request(self, method: str, path: str, *, base_url: str | None = None, **kwargs: Any) -> Any:
@@ -127,12 +130,39 @@ class DockerEmulatorRuntime(AndroidRuntime):
             time.sleep(1)
         raise RuntimeOperationError(f"official Emulator did not become ready: {error}")
 
-    def _release_slot(self, sandbox_id: str) -> None:
+    def _freeze(self, slot: DockerEmulatorSlot) -> None:
+        # Idle Emulators are not idle: SystemUI re-measures its hidden shade forever (0.2-0.9 core each).
+        # Frozen, a slot costs only memory; create() thaws it. Best effort: an unfrozen slot still works.
+        try:
+            self._docker("pause", slot.container_name, check=False)
+        except RuntimeOperationError:
+            pass
+
+    def _release_slot(self, sandbox_id: str, *, bad: bool = False) -> None:
+        slot = self._slot_for.get(sandbox_id)
+        if slot is not None:
+            self._freeze(slot)  # still owned by sandbox_id here, so no create() can be thawing it
         with self._slot_condition:
             slot = self._slot_for.pop(sandbox_id, None)
             if slot is not None:
+                if bad:
+                    self._bad_until[slot] = time.monotonic() + self.config.slot_quarantine_seconds
                 self._free_slots.append(slot)
                 self._slot_condition.notify()
+
+    def _take_slot(self) -> DockerEmulatorSlot:
+        """Caller holds _slot_condition. Waits for a free, non-quarantined slot."""
+        while True:
+            now = time.monotonic()
+            ready = [slot for slot in self._free_slots if self._bad_until.get(slot, 0.0) <= now]
+            if ready:
+                self._free_slots.remove(ready[0])
+                return ready[0]
+            if not self._slot_for and self._free_slots:
+                # Nothing busy will come back: every slot is quarantined, fail fast instead of hanging.
+                raise RuntimeOperationError("all official Emulator slots are quarantined after failures")
+            cooldowns = [self._bad_until[slot] - now for slot in self._free_slots]
+            self._slot_condition.wait(min(cooldowns) if cooldowns else None)
 
     def create(self, sandbox_id: str) -> Sandbox:
         _validate_id(sandbox_id)
@@ -140,19 +170,19 @@ class DockerEmulatorRuntime(AndroidRuntime):
             existing = self._sandboxes.get(sandbox_id)
             if existing is not None and existing.state is not SandboxState.STOPPED:
                 raise InvalidStateError(f"sandbox already exists: {sandbox_id}")
-            while not self._free_slots:
-                self._slot_condition.wait()
-            slot = self._free_slots.pop(0)
+            slot = self._take_slot()
             self._slot_for[sandbox_id] = slot
         sandbox = Sandbox(sandbox_id, SandboxState.BOOTING, _now())
         self._sandboxes[sandbox_id] = sandbox
         try:
-            self._docker("start", slot.container_name)
+            self._docker("unpause", slot.container_name, check=False)  # fails harmlessly if not paused
+            self._docker("start", slot.container_name)  # `docker start` refuses a paused container
             self._wait_ready(slot.base_url)
+            self._bad_until.pop(slot, None)
             return self._set_state(sandbox, SandboxState.READY)
         except Exception:
             self._sandboxes.pop(sandbox_id, None)
-            self._release_slot(sandbox_id)
+            self._release_slot(sandbox_id, bad=True)
             raise
 
     def _initialize_android_world(self, sandbox_id: str, task: Any) -> dict[str, Any]:
@@ -218,7 +248,8 @@ class DockerEmulatorRuntime(AndroidRuntime):
                 error = exc
         self._tasks.pop(sandbox_id, None)
         result = self._set_state(sandbox, SandboxState.STOPPED)
-        self._release_slot(sandbox_id)
+        # A failed teardown leaves the app state dirty; let the slot sit out instead of reusing it at once.
+        self._release_slot(sandbox_id, bad=error is not None)
         if error is not None:
             raise RuntimeOperationError(f"official Emulator teardown failed: {error}") from error
         return result

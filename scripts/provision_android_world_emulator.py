@@ -94,7 +94,8 @@ def provision_local(args: argparse.Namespace) -> None:
         inspected = run(["docker", "inspect", "-f", "{{.State.Running}}", name], capture=True, check=False)
         if inspected.returncode:
             command = [
-                "run", "-d", "--name", name, "--privileged", "--device", "/dev/kvm",
+                # 4 CPUs = the AVD's hw.cpu.ncore: ~1.5x step time of unlimited for ~40% of the CPU (12-16 sweep).
+                "run", "-d", "--name", name, "--privileged", "--device", "/dev/kvm", "--cpus", "4",
                 "--network", NETWORK, "-p", f"127.0.0.1:{port}:5000",
             ]
             for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):

@@ -81,6 +81,9 @@ class Settings(BaseSettings):
     osworld_vm_image: Path | None = Field(default=None, validation_alias="ALVAREZ_OSWORLD_VM_IMAGE")
     osworld_disk_size: str = Field(default="32G", pattern=r"^\d{1,3}[gG]$",
                                    validation_alias="ALVAREZ_OSWORLD_DISK_SIZE")
+    # Task fixtures live on huggingface.co. Only those downloads use the proxy: a process-wide
+    # HTTP(S)_PROXY would also capture the H800 model endpoint (a pod IP the proxy cannot reach).
+    osworld_download_proxy: str = Field(default="", validation_alias="ALVAREZ_OSWORLD_DOWNLOAD_PROXY")
     docker_startup_timeout_seconds: float = Field(
         default=180.0,
         gt=0,
@@ -105,12 +108,11 @@ class Settings(BaseSettings):
     guest_adb_port: int = Field(default=5555, ge=1, le=65535)
     guest_screen_bridge_port: int = Field(default=8080, ge=1, le=65535)
     shopping_fixture_url: str = "http://192.168.100.1:18090/shopping/"
-    sokoban_fixture_url: str = "http://192.168.100.1:18090/sokoban/"
     adb_binary: str = "adb"
     adb_serial_prefix: str = "alvarez-"
     # Device display for android_world tasks, "<width>x<height>@<density>". The default matches
-    # the official AndroidWorld device (Pixel 6, 1080x2400, 420 dpi). Fixture tasks (Sokoban,
-    # shop) keep the image's calibrated 720x1280@320 regardless.
+    # the official AndroidWorld device (Pixel 6, 1080x2400, 420 dpi). Fixtures keep the image's
+    # calibrated 720x1280@320 regardless.
     android_world_screen: str = Field(default="1080x2400@420", pattern=r"^\d{3,4}x\d{3,4}@\d{2,3}$")
     # http: every task infers on its H800 endpoint (evaluation pod, rollout service or online deployment).
     model_backend: str = Field(default="fake_policy", pattern="^(fake_policy|http)$")

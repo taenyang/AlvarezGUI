@@ -35,6 +35,7 @@ AlvarezGUI 是一个 GUI Agent 训练与评测平台：在隔离的 Android 沙�
 - [功能](#功能)
 - [快速开始](#快速开始)
 - [使用教程](#使用教程)
+- [RSI 迭代](#6-rsi-迭代)
 - [数据从哪来](#数据从哪来)
 - [训练设计](#训练设计)
 - [策略优化算法](#策略优化算法)
@@ -45,54 +46,56 @@ AlvarezGUI 是一个 GUI Agent 训练与评测平台：在隔离的 Android 沙�
 
 ## 整体架构
 
+架构图按职责划分，不绑定具体主机。`× N` 表示各类 Worker 可独立扩容，不代表每类实例数相同，也不是单个 Worker 的沙箱并发数。
+
 ```mermaid
-flowchart LR
-    subgraph CP["控制面（10.41.51.215）"]
-        Console["实验控制台 :8600"]
-        API["FastAPI 控制面"]
-        Sched["Scheduler"]
-        PG[("PostgreSQL<br/>任务/实验事实来源")]
-        Redis[("Redis Streams<br/>调度与 lifecycle 命令")]
-        MinIO[("MinIO<br/>截图")]
+flowchart TB
+    Console["实验控制台"] --> API
+    subgraph CP["控制面"]
+        API["FastAPI"] --> PG[("PostgreSQL<br/>任务、轨迹与实验状态")]
+        Sched["Scheduler"] <--> PG
+        Sched --> Queue[("Redis Streams<br/>按运行时分流任务")]
+        API --> RSI["RSI 迭代<br/>诊断、复核与裁决"]
+        Launcher["训练与部署 Launcher"] <--> API
     end
 
-    subgraph FC["Firecracker worker（本机 + 209/212/213，KVM）"]
-        FCW["Consumer"] --> VM["Android microVM × N"]
+    subgraph Runtime["沙箱执行池"]
+        FC["Firecracker Worker × N<br/>Android microVM"]
+        DK["Docker Emulator Worker × N<br/>官方 Android Emulator 实例池"]
+        OW["OSWorld Worker × N<br/>Ubuntu 桌面容器"]
     end
+    Queue -->|firecracker| FC
+    Queue -->|docker_emulator| DK
+    Queue -->|osworld| OW
+    Runtime -->|上传截图| MinIO[("MinIO")]
+    Runtime <-->|截图、指令与动作| Model
 
-    subgraph DK["Docker Emulator worker（4 台主机，KVM）"]
-        DW["Consumer"] --> RD["官方 Emulator slot × 2"]
+    subgraph GPU["H800 集群"]
+        Model["模型服务<br/>评测、常驻推理与 rollout"]
+        Train["训练 Worker × N<br/>按需 SFT、在线 RL"]
     end
+    Launcher -->|部署| Model
+    Launcher -->|提交训练| Train
+    Train <-->|数据集与检查点| CFS[("CFS")]
+    Launcher --> Merge["LoRA 合并容器"]
+    Merge <-->|读取增量、写入完整权重| CFS
 
-    subgraph OW["OSWorld worker（本机）"]
-        OWW["Consumer"] --> DT["Ubuntu 桌面容器（每 episode 一个）"]
-    end
-
-    subgraph H800["H800 集群（launcher 在控制面主机，状态在 CFS）"]
-        Model["模型服务（sglang / HF）<br/>评测 Pod、常驻上线 Pod、rollout 服务"]
-        TA["训练<br/>在线 RL 常驻 worker；SFT、LoRA 合并按需 Pod"]
-    end
-
-    Console --> API --> PG
-    Sched -- "alvarez:tasks:firecracker" --> Redis
-    Sched -- "alvarez:tasks:docker_emulator" --> Redis
-    Sched -- "alvarez:tasks:osworld" --> Redis
-    Redis --> FCW
-    Redis --> DW
-    Redis --> OWW
-    FCW -- 截图 --> Model
-    DW -- 截图 --> Model
-    FCW --> MinIO
-    DW --> MinIO
-    TA <--> API
+    RSI --> Teacher["教师录制 Worker × N<br/>独立 Firecracker 沙箱"]
+    Teacher <-->|截图与动作| Gateway["教师模型网关"]
+    Teacher -->|成功示范| Review["逐帧复核、联合选样与人工抽查"]
+    Review -->|发布续训集| CFS
 ```
 
-一个 episode 的执行过程：
+- **评测与在线 rollout**：Scheduler 按运行时派发任务。各执行池独立消费队列，将步骤和判分写入 PostgreSQL，截图存入 MinIO。
+- **RSI 录制**：教师录制不走评测队列。`RSI_RECORD_WORKERS` 控制每轮同时录制的题数；抽查通过后构建数据集，提交 SFT，再对新旧完整模型做同场评测。
+- **训练与部署**：Launcher 调度 H800 训练和推理。在线 RL 每个 run 使用常驻训练进程和 rollout 服务；LoRA 合并在集群外的 Docker 容器中执行，不占 H800。
+
+下面以 Firecracker 执行一个 AndroidWorld 评测 episode 为例。调度器把任务派给执行池中的一个 Worker：
 
 ```mermaid
 sequenceDiagram
     participant S as Scheduler
-    participant W as Worker
+    participant W as Firecracker Worker × N（选中其一）
     participant A as Android 沙箱
     participant M as 模型服务
     participant DB as PostgreSQL / MinIO
@@ -117,10 +120,11 @@ sequenceDiagram
 |---|---|
 | 任务与调度 | 幂等创建、查询、取消任务；PostgreSQL 持久化 task/episode/step/lease；Redis consumer group 按 backend 分流；lease 超期回收；每个节点的并发上限在控制台调，约 10 秒生效 |
 | Android runtime | **Firecracker**（默认）：microVM、模板快照克隆、pause/resume、snapshot/restore。**Docker Emulator**：复用官方 Android Emulator，每实例串行，可多实例/多机扩展。**OSWorld**：每个 episode 起一个 Ubuntu 桌面 Docker 容器，经 guest 内 HTTP 服务截图、执行动作，用任务自带的 evaluator 判分。episode 记录实际使用的 backend，不静默切换 |
-| 任务 | **AndroidWorld**：`android_world-train` / `android_world-eval`（各 95 道操作题），`android_world-eval-noop`（7 道只评测、不训练的 no-op 题），`android_world-eval-easy`（复杂度 ≤1.2 且是操作题的 18 题子集，用于快速看信号）。`android_world-docker-emulator-train/eval` 是独立的 14 道 Camera/SMS/无线电题，只能在 Docker Emulator 上跑。**OSWorld**：`osworld-eval`（235 题，只评测）。另有三个 fixture 任务用于 runtime 和调度冒烟：Settings（检查前台包）、商城（检查 `Order complete`）、推箱子（检查 `Sokoban complete`，题目集 `sokoban-train` 48 关 / `sokoban-eval` 16 关）。训练只能选训练集，评测（含训练后自动评测）只能选评测集 |
-| 模型服务 | 四个基座：MiniCPM-V-4.7-1B、Qwen3-VL-8B-Instruct、Qwen3.6-35B-A3B、MiniCPM-V-4.7-35B-A3B。要求输出单个 JSON 动作，格式错误返回 422；load/unload；LoRA 合并成完整权重（训练成功后自动合并，在本机 Docker 容器里跑，不占 H800）；上报每次生成的采样熵。全部跑在 H800：评测按模型起 Pod，也可「上线到 H800」常驻（每个版本一个 Pod，该版本的评测、rollout 和设备实验室直接复用它）。按模型权重大小自动申请卡数，35B 用 2 张 |
+| 任务 | **AndroidWorld**：`android_world-train` / `android_world-eval`（各 95 道操作题），`android_world-eval-noop`（7 道只评测、不训练的 no-op 题），`android_world-eval-easy`（复杂度 ≤1.2 且是操作题的 18 题子集，用于快速看信号）。`android_world-docker-emulator-train/eval` 是独立的 14 道 Camera/SMS/无线电题，只能在 Docker Emulator 上跑。**OSWorld**：`osworld-eval`（235 题，只评测）。另有两个 fixture 任务用于 runtime 和调度冒烟：Settings（检查前台包）、商城（检查 `Order complete`）。训练只能选训练集，评测（含训练后自动评测）只能选评测集 |
+| 模型服务 | 四个基座：MiniCPM-V-4.7-1B、Qwen3-VL-8B-Instruct、Qwen3.6-35B-A3B、MiniCPM-V-4.7-35B-A3B。要求输出单个 JSON 动作，格式错误返回 422；load/unload；LoRA 合并成完整权重（训练成功后自动合并，在独立的 Docker 容器里跑，不占 H800）；上报每次生成的采样熵。全部跑在 H800：评测按模型起 Pod，也可「上线到 H800」常驻（每个版本一个 Pod，该版本的评测、rollout 和设备实验室直接复用它）。按模型权重大小自动申请卡数，35B 用 2 张 |
 | SFT | 全参数或 LoRA（rank 16、alpha 32，覆盖全部语言注意力层，converter/merger 全量训练）、micro-batch、预处理缓存、每 epoch 打乱、按 epoch 断点续训、可选训练顶部 N 层。见 [docs/sft.md](docs/sft.md) |
 | 在线强化学习 | GRPO、DAPO、Dr. GRPO、GiGPO 共用同一套在线 rollout：每轮用上一轮策略在真实沙箱里采样，按算法计算每一步的 advantage 和 loss 权重，PPO-clip 更新；在 H800 训练，每个 run 常驻一个训练 worker 和一个 sglang rollout 服务，每轮热更新权重，pod 挂了由 livenessProbe 原地重启或 launcher 重建；运行错误用同一 seed 重试最多 3 次。见 [docs/rl.md](docs/rl.md) |
+| RSI 迭代 | 从 AndroidWorld 正式评测找出 0/4 的弱题，并发补录、复核、人工抽查，再用 SFT 续训和同场成对评测决定是否替换底座。见 [RSI 操作手册](docs/rsi.md) |
 | 评测 | 选模型（可多选）、runtime、H800 推理（每个模型一个按需 Pod，哪个模型先就绪就先跑）、单题或题目集，逐题记录成功、步数和输出格式 |
 | 模型与数据管理 | 模型 / LoRA / checkpoint 三类分开管理，每个实验一个正式模型；离线轨迹数据集注册；截图存 MinIO，每日按引用 GC |
 
@@ -135,7 +139,7 @@ cp .env.example .env
 # 2. 基础服务：PostgreSQL :15432、Redis :16379、MinIO :19000
 docker compose up -d
 
-# 3. 按顺序执行 migrations/001_*.sql … 021_*.sql（已有环境只执行新的）
+# 3. 按编号顺序执行 migrations/ 下尚未应用的 SQL，包含 023_rsi_rounds.sql 和 024_evaluation_step_budget.sql
 
 # 4. Python 环境与服务
 uv sync
@@ -154,6 +158,8 @@ uv sync
 | `MODEL_BACKEND` | `http`：每个任务用它的 H800 模型服务（评测 Pod、rollout 服务或常驻上线 Pod），没有时任务等待；`fake_policy` 只用于测试 |
 | `FIRECRACKER_TEMPLATE_ENABLED` | 默认 `true`：有模板就克隆启动，没有就冷启动 |
 | `SANDBOX_CAPACITY` | 节点默认并发，控制台可覆盖 |
+| `TEACHER_GATEWAY` / `TEACHER_API_KEY` | RSI 诊断、教师录制和复核使用的模型网关及凭据，部署时配置在未提交的 `var/platform.env` |
+| `RSI_RECORD_WORKERS` | 每轮同时录制的题数，默认 4，范围 1–8；与节点任务并发分开配置 |
 | `ALVAREZ_OSWORLD_IMAGE` / `ALVAREZ_OSWORLD_VM_IMAGE` / `ALVAREZ_OSWORLD_TASKS_DIR` | OSWorld worker 的容器镜像、Ubuntu qcow2 和上游任务定义目录 |
 
 Firecracker 首次使用前先制作模板（约 2.5 分钟，worker 运行时也可以做，下一个 sandbox 自动用上）：
@@ -164,12 +170,12 @@ Firecracker 首次使用前先制作模板（约 2.5 分钟，worker 运行时�
 
 多节点部署时，控制面用 `ALVAREZ_SERVER_MODE=control_plane`，每个 worker 用 `ALVAREZ_SERVER_MODE=worker`，配一个 backend 和唯一的 `NODE_ID`，共享同一套 PostgreSQL、Redis 和 MinIO。
 
-14 道 Camera/SMS/无线电题使用独立 worker：
+14 道 Camera/SMS/无线电题使用独立的 Docker Emulator Worker。下面以单个 Worker 管理两个实例为例：
 
 ```bash
 ALVAREZ_SERVER_MODE=worker
 RUNTIME_BACKEND=docker_emulator
-NODE_ID=node-emulator-local
+NODE_ID=node-emulator-example
 CONSOLE_PORT=8601
 FIXTURE_PORT=18091
 ALVAREZ_DOCKER_EMULATOR_SLOTS=androidworld-official=http://127.0.0.1:5000,androidworld-official-2=http://127.0.0.1:5001
@@ -178,22 +184,24 @@ SANDBOX_CAPACITY=2
 
 主控制面 8600 配置 `ALVAREZ_SCHEDULER_BACKENDS=firecracker,docker_emulator,osworld` 并作为唯一控制台，8601 仅提供 worker API。每台主机只运行一个 pool worker，由它管理多个 Emulator slot；单实例可省略 `ALVAREZ_DOCKER_EMULATOR_SLOTS`，继续使用 `ALVAREZ_DOCKER_EMULATOR_CONTAINER/URL`。控制台 capacity 可在 1 到实际 slot 数之间调整。`create()` 分配空闲 slot、`destroy()` teardown 后释放，模型推理只 pause/resume 当前 sandbox 的容器。该 backend 复用已配置的官方容器，不负责构建镜像；IPv6 网络、UIAUTOMATOR 和 SMS role 的配置记录见 `WORKLOG.md` 12-10。
 
-当前为四台主机、每主机一个 pool worker，总并发 8：本机两个 slots（5000/5001），209 两个 slots（5000/5001），212 两个 slots（5000/5001），213 两个 slots（5010/5011）。scheduler 按节点实际 backend 过滤容量，OSWorld 槽位不会计入 Emulator。扩容先增加容器/AVD/slot，再把该主机 capacity 调到不超过 slot 数。多机部署要求每台主机有 KVM、独立代码/数据目录和唯一 `NODE_ID`，共享 PostgreSQL/Redis/MinIO。
+Emulator 总并发为各可用 Worker 的有效容量之和。Scheduler 按节点实际 backend 过滤容量，OSWorld 槽位不会计入 Emulator。扩容先增加容器/AVD/slot，再把该主机 capacity 调到不超过 slot 数。多机部署要求每台主机有 KVM、独立代码/数据目录和唯一 `NODE_ID`，共享 PostgreSQL/Redis/MinIO。
 
 ### Emulator provision
 
 新 KVM 节点可用一条命令完成独立代码目录同步、镜像传输（相同 image ID 跳过）、IPv6 网络、N 个容器、SMS role/权限、健康检查和 pool worker 注册：
 
+先设置 `WORKER_HOST`（节点地址）、`SSH_KEY_PATH`（密钥路径）、`EMULATOR_SLOTS`（实例数）和 `NODE_ID`（唯一节点标识）。
+
 ```bash
 .venv/bin/python -I scripts/provision_android_world_emulator.py \
-  --ssh root@10.141.226.212 \
-  --ssh-key /root/.ssh/agentflow_ed25519 \
-  --slots 2 \
-  --node-id node-emulator-10.141.226.212 \
-  --node-address 10.141.226.212
+  --ssh "root@${WORKER_HOST}" \
+  --ssh-key "${SSH_KEY_PATH}" \
+  --slots "${EMULATOR_SLOTS}" \
+  --node-id "${NODE_ID}" \
+  --node-address "${WORKER_HOST}"
 ```
 
-默认 HTTP 从 5000 起分配，213 则使用了 5010/5011。重复执行会复用健康容器，只有全部 slot 健康后才启动 worker。当前分发的是已验证 golden image；从 upstream 可重复构建基础镜像和内部 registry 发布仍未实现。
+默认 HTTP 端口从 5000 起分配，可用 `--http-port` 指定起始端口。重复执行会复用健康容器，只有全部 slot 健康后才启动 worker。当前分发的是已验证 golden image；从 upstream 可重复构建基础镜像和内部 registry 发布仍未实现。
 
 ### 真实手机 Agent（内网测试版）
 
@@ -201,7 +209,7 @@ SANDBOX_CAPACITY=2
 
 ## 使用教程
 
-控制台有六个栏目：资源总览、数据管理、训练实验、模型评测、真机实测，另有一页内置教程（渲染的就是本文件）。
+控制台有六个栏目：资源总览、数据管理、训练实验、模型评测、真机实测、RSI 迭代。内置教程渲染的就是本文件。
 
 真机实测栏目从 sandbox 启动一台可交互的 Android 手机：在网页画面上直接点击 / 拖动 / 输入文本操作，或选一个已上线的模型、填 prompt 让它自动执行并逐步回放。会话存活于本节点进程内（`/api/v1/devices/*`），不入库，平台重启即失；每节点最多 4 台，用完手动销毁。
 
@@ -210,13 +218,14 @@ flowchart LR
     A["1 准备模型与数据<br/>资源 / 数据管理"] --> B["2 训练<br/>SFT 或在线强化学习"]
     B --> C["3 观察 rollout<br/>轨迹页逐步看截图和动作"]
     C --> D["4 评测<br/>选模型和题目集"]
-    D --> E["5 发布<br/>切换正式模型 / 合并 LoRA"]
-    E -.下一轮.-> B
+    D --> E["5 真机实测<br/>交互或回放"]
+    D --> F["6 RSI 迭代<br/>诊断弱题、补录与抽查"]
+    F -->|构建后提交 SFT| B
 ```
 
 ### 1. 准备模型与数据
 
-- **资源**页：查看各节点心跳、并发上限、运行中的 sandbox；模型分「模型」「LoRA」「Checkpoint」三栏。LoRA 训练成功后自动合并，也可以一键合并成完整权重（`POST /api/v1/model-versions/{v}/merge`，launcher 在本机起一个 Docker 容器合并到 CFS `alvarez-checkpoints/merged/`，不申请 GPU，完成后自动注册）。每行的「上线到 H800」给这个版本起一个常驻 Pod（占卡，直到手动下线），此后它的评测、rollout 和设备实验室直接复用这个服务。
+- **资源**页：查看各节点心跳、并发上限、运行中的 sandbox；模型分「模型」「LoRA」「Checkpoint」三栏。训练、评测和 RSI 迭代只接受完整权重，不可直接选择 LoRA adapter（含中间 checkpoint）。LoRA 训练成功后自动合并，也可以一键合并成完整权重（`POST /api/v1/model-versions/{v}/merge`，launcher 启动 Docker 容器合并到 CFS `alvarez-checkpoints/merged/`，不申请 GPU，完成后自动注册）。每行的「上线到 H800」给这个版本起一个常驻 Pod（占卡，直到手动下线），此后它的评测、rollout 和设备实验室直接复用这个服务。
 - **数据管理**页：查看离线轨迹数据集和题目集，能逐条看截图和对应的 prompt / 目标输出。当前数据集的构成见[数据从哪来](#数据从哪来)。
 
 ### 2. 新建训练
@@ -226,7 +235,7 @@ flowchart LR
 | 字段 | 说明 |
 |---|---|
 | 算法 | `sft`，或在线策略算法 `grpo`、`dapo`、`dr_grpo`、`gigpo`（区别见[策略优化算法](#策略优化算法)） |
-| 基础模型 | 必须与算法兼容，不兼容时创建时就会被拒绝 |
+| 基础模型 | 只选完整权重。LoRA SFT 在普通基座上新建 adapter，选择合并版则由后台追溯原 adapter 续训；全参数训练直接加载所选完整权重 |
 | SFT 专用 | 数据集、merger、输出格式、打乱 |
 | 在线算法专用 | `train_set`、`tasks_per_round`（1–16）、group 大小、轮数（1–100）、采样 temperature、`clip_epsilon`、runtime；零方差组补采 `mixed_group_resamples`、无进展重复动作惩罚 `stuck_penalty`；DAPO 另有 `clip_epsilon_high`（默认 0.28） |
 | 通用 | LoRA / 全参数、学习率、epoch、梯度累积、梯度裁剪（`max_grad_norm`）、micro-batch、预处理缓存、梯度检查点、seed |
@@ -254,9 +263,9 @@ SFT 从头训练的 AndroidWorld 配方是 `run_sft_teacher-v8-thought_20261206-
 
 200 个逐题逐 seed 配对中，SFT 独有成功 14、DAPO 独有成功 20，McNemar p=0.392，**没有可靠成功率收益**。新增 16 题上两者分别为 5/32、6/32，均只有 4/16 题在两次 trial 中至少成功一次；Browser 3、System TurnOff 2、Recipe 约束题两模型均未成功，说明接入通过不代表策略已经掌握这些题型。历史 84 题结果和未训练的 **Qwen3.6-35B-A3B base 7/84 基线**只作参照，不与本批直接计算提升幅度。
 
-当前最佳是 `sft-v15-cont`：从 v8 LoRA 续训，数据 `teacher-v15-cont`（2500 行：针对弱题补录的新题 ×3，加 v8 每题 20% episode 回放），lr 2e-5、1 epoch，其余同 v8。两次同请求对照（`eval_73da1d08`、`eval_3aae88ba`，97 题，基础设施 error 均为 0）中 pass@2 v8 为 59/97、62/97，v15 为 64/97、70/97。Firecracker 正式评测集现为 95 题，四节点代码一致后的 95 题基线 `eval_2bc94d26`（4 trial）中 v8 为 201/380 trial、pass@4 62/95，v15 为 213/380、69/95，基础设施 error 为 0。
+历史实验 `sft-v15-cont`：当时从 v8 LoRA 续训，数据 `teacher-v15-cont`（2500 行：针对弱题补录的新题 ×3，加 v8 每题 20% episode 回放），lr 2e-5、1 epoch，其余同 v8。两次同请求对照（97 题，基础设施 error 均为 0）中，`eval_73da1d08` 的 pass@2 为 v8 59/97、v15 64/97；`eval_3aae88ba` 的 pass@4 为 v8 62/97、v15 70/97。Firecracker 正式评测集现为 95 题，各节点代码一致后的 95 题基线 `eval_2bc94d26`（4 trial）中 v8 为 201/380 trial、pass@4 62/95，v15 为 213/380、69/95，基础设施 error 为 0。
 
-在线 RL 的表单默认值仍是推箱子时代调出来的（20 轮 × 8 题 × group 8），在 AndroidWorld 上没有同等规模的实测依据，第一次跑请按[策略优化算法](#怎么选)里的判断改：AndroidWorld 的最优解步数中位数远高于推箱子，`max_steps` 建议 50，`tasks_per_round` 建议 8–16（题目集只有 95 题，抽题不重复优先）。
+在线 RL 的表单默认值（20 轮 × 8 题 × group 8）在 AndroidWorld 上没有同等规模的实测依据。首次运行时，建议参考[策略优化算法](#怎么选)调整参数：`max_steps` 建议 50，`tasks_per_round` 建议 8–16（题目集只有 95 题，抽题不重复优先）。
 
 评测表单默认在 H800 上用 `android_world-eval`、每题 1 次、50 步、temperature 0，与训练后自动评测一致。每个输入框下的说明写了它的作用和取值依据。
 
@@ -280,7 +289,18 @@ SFT 从头训练的 AndroidWorld 配方是 `run_sft_teacher-v8-thought_20261206-
 
 在**真机实测**页启动一台 sandbox 手机，网页画面上直接点击、拖动即下发 tap / swipe，也可以选一个已上线的模型按生产同款 prompt 自动操作并逐步回放。目前功能还不完整，**准备作为轨迹采集的一种方式，用来补充教师数据**；接口见 `/api/v1/devices*`。
 
-### 6. API 示例
+### 6. RSI 迭代
+
+已有完整模型和正式评测，想针对弱题补数据时，打开 **RSI 迭代**（`/console/#/rsi`）。如果已有训练集，只想直接跑一次微调，使用「训练实验」即可。
+
+1. **诊断并新建一轮**：选择当前最佳完整权重和包含它的已结束评测。使用 `android_world-eval`、官方步数、温度 0、每题 4 次。只有四次都有判分且全部失败的题才进入补录清单。
+2. **核对靶题，开始录制**：确认缺失技能、直接示范和恢复示范的配额。默认 4 题并发，同题串行。录制完成后自动复核和有限补录，停在 `REVIEWED` 等待抽查。录制成功不等于入集。
+3. **抽查后构建**：打开拟入集轨迹，核对截图、动作和改写，点「确认已抽查本条」。至少确认 1 条，有恢复或降级复核时各覆盖 1 条，可重叠。**点击「构建数据集」会继续提交 H800 训练和成对评测。**
+4. **裁决**：评测结束后按题比较新旧模型。只有正式轮通过验收才会更新下一轮底座；另选底座的实验轮不会晋级。
+
+[RSI 操作手册](docs/rsi.md) 说明失败 seed 与环境重试的区别、暂停恢复、复核改判、数据集组成和晋级条件。
+
+### 7. API 示例
 
 ```bash
 # 创建任务（幂等）
@@ -296,31 +316,31 @@ curl -X POST http://<主机>:8600/api/v1/evaluations -d '{...}'
 
 ## 数据从哪来
 
-AndroidWorld 没有现成的高质量中文/英文操作轨迹，所以 SFT 数据由**教师模型在真实设备上录制**，不是求解器合成、也不是学生自己的 rollout。
+AndroidWorld 的 SFT 示范来自教师在 Firecracker 沙箱中操作真实 App。教师看截图、输出动作，环境用任务自带的 `is_successful` 判分。失败尝试用于诊断，不直接进训练集。
 
 ```mermaid
 flowchart LR
-    T["教师模型<br/>看截图逐步操作真机"] --> R["teach_android_world.py<br/>每步落盘 trajectory.jsonl + PNG"]
-    P["学生卡住<br/>collect_recoveries.py"] --> R
-    R --> B["build_teacher_dataset.py<br/>拆成 SFT 行、折标点、写 history"]
-    W["build_recovery_windows.py<br/>只保留纠正步和一步后续"] --> B
-    B --> R["多轮教师录制与 recovery<br/>Recipe 去重 + 短任务配比"]
-    R --> V8["teacher-v8-thought<br/>8498 行 / 504 episode"]
-    V8 --> G["注册数据集<br/>POST /internal/v1/datasets"]
+    T["教师看截图操作"] --> A["逐步保存 PNG 和 steps.jsonl"]
+    A -->|成功| S["trajectory.jsonl"]
+    A -->|失败| F["分析失败原因或重试"]
+    S --> Q["自动审计、逐帧复核、联合选样"]
+    Q -->|人工抽查| B["构建新增训练行"]
+    H["底座血缘中的合格历史示范"] -->|按题回放| D["train.jsonl + qc.json"]
+    B -->|新增行 ×3| D
+    D --> G["SFT 续训与同场成对评测"]
 ```
 
-- **教师录制**：`scripts/teach_android_world.py` 起一台 Firecracker sandbox，教师通过 FIFO 收到截图、发回动作，平台执行并落盘。每步带一句 ≤30 词的 thought；走错时教师自己发 `mistake` 并纠正，`mistake` 步留在 history 里但**不当训练目标**（否则等于教模型犯错）。`scripts/teacher_bench.py` 用 API 模型代替人，评的就是这条真正产数据的流水线。
+- **教师录制**：`scripts/teacher_bench.py` 调用模型，`scripts/teach_android_world.py` 驱动沙箱。手工操作可用 FIFO，批量录制走专用管道。`mistake` 标记的误操作保留在后续步骤的 history 中，不作为训练目标。
+- **RSI 补录**：只提取同题合格历史示范的操作方法，不把旧答案当新目标。正常失败和环境异常分开计数。自动审计、跨模型逐帧复核、同题联合复核和人工抽查的分工见 [RSI 操作手册](docs/rsi.md)。
 - **学生恢复**：`scripts/collect_recoveries.py` 让当前学生模型在训练用的题目上自己跑，检测到连续 3 次相同动作或回到已离开的屏幕就停机，再由教师用 `--resume` 接手。学生的步骤全部标成 `mistake` 进 history，教师目标才进训练。
 - **构建**：`scripts/build_teacher_dataset.py` 丢弃不以 `terminate` 结尾的轨迹（教「中途放弃」）、拒绝超长 thought、把 typographic 标点折成 ASCII（`’` → `'`），并把 `history_steps`（默认 8）写进每一行。教师来源必须用 `--source` 显式标注，否则混进数据集后无法追溯。
-- **审计**：入库前两关。第一关 `scripts/audit_teacher_episodes.py` 自动检查（mistake 数、重复动作、相对同题中位步数的长度、与同题其他 episode 的 thought 重合度，阈值在 `src/alvarezgui/teacher_data_policy.json`），判 keep / review / fix / reject；第二关人工看截图做语义复核，改写与画面不符的 thought。
-- **版本**：基础集 `teacher-v8-thought` 由多轮教师正例与 recovery 构成，包含 51 条 r4 Kimi 教师成功 episode；Recipe 每题最多保留 3 条差异性正例，Tasks、SportsTracker、Notes、System、AudioRecorder、SaveCopy 的行 ×2，最终 8498 行 / 504 episode，共享图片保留在早期 `teacher-v2/images`。之后先诊断弱题再补录，组装成续训集：`teacher-v15-cont`（2500 行）、`teacher-v16-cont`（3030 行），都是新题 ×3 加老题 20% episode 回放，从当前最佳 adapter 续训。数据集的训练/评测 split 见 [docs/sft.md](docs/sft.md)。
+- **版本**：基础集 `teacher-v8-thought` 由多轮教师正例与 recovery 构成，包含 51 条 r4 Kimi 教师成功 episode；Recipe 每题最多保留 3 条差异性正例，Tasks、SportsTracker、Notes、System、AudioRecorder、SaveCopy 的行 ×2，最终 8498 行 / 504 episode，共享图片保留在早期 `teacher-v2/images`。之后先诊断弱题再补录，组装成续训集：`teacher-v15-cont`（2500 行）、`teacher-v16-cont`（3030 行），都是新题 ×3 加老题 20% episode 回放。RSI 选择当前最佳完整模型，后台追溯原 LoRA adapter 续训；合并新权重后再与底座成对评测。数据集的训练/评测 split 见 [docs/sft.md](docs/sft.md)。
 
 硬约束（训练器强制执行，绕过不了）：训练行不能使用评测专用的 seed，否则之后的评测分数全部失效；thought 超过 30 词直接拒绝；`mistake` 行不能当训练目标。
 
 ## 训练设计
 
-两份设计文档：
-
+- **[docs/rsi.md](docs/rsi.md)** — 从正式评测出发，补录弱题、复核与抽查、构建续训集、验收和恢复。
 - **[docs/sft.md](docs/sft.md)** — 监督微调：数据契约、prompt 与 loss 掩码、LoRA 配方、多卡、断点续训、checkpoint 元数据、服务与评测。
 - **[docs/rl.md](docs/rl.md)** — 在线强化学习：rollout 采样、reward、advantage 与 loss 权重、常驻 Pod 状态机、失败模式，以及现在还缺什么。
 
@@ -346,7 +366,7 @@ flowchart LR
 | **GiGPO** | A_E(i) + ω · A_S(i, t)，ω=1 | 1 / Σ\|o_i\| | [1−ε, 1+ε] | 步骤级优势 A_S：同一组里画面相同的步骤（anchor state）比较折扣回报 γ^(T−t)·R_i，γ=0.95 |
 
 - 训练器把一轮里所有步骤的权重缩放到平均为 1，各步之间的相对权重不变。这样不同算法在同样的学习率下，每次参数更新的幅度相近。
-- GiGPO 的 A_E 和 A_S 都不除 std（论文里的 F_norm = 1）。anchor state 按动作前页面的无障碍文本判断；推箱子里这段文本包含整个棋盘，AndroidWorld 里是当前页面的控件文本。不用截图哈希是因为状态栏时钟会变，同一页面的截图哈希也会不同。只出现一次的状态没有可比的对象，A_S 为 0。
+- GiGPO 的 A_E 和 A_S 都不除 std（论文里的 F_norm = 1）。anchor state 按动作前页面的无障碍文本判断，在 AndroidWorld 中即当前页面的控件文本。不用截图哈希是因为状态栏时钟会变，同一页面的截图哈希也会不同。只出现一次的状态没有可比的对象，A_S 为 0。
 - 4 种算法都用 `clip_epsilon` 作为下界。上界默认：DAPO 为 0.28，其余同 `clip_epsilon`（对称）；任何算法都可以用 `clip_epsilon_high` 单独设置上界。
 
 ### 算法组件
@@ -388,7 +408,7 @@ flowchart LR
 - **GRPO**（DeepSeekMath）：每条 rollout 先在内部对步骤求平均，再在组内求平均。问题在于，advantage 为负时，越长的 rollout 每一步分到的惩罚越小。AndroidWorld 里一次 50 步的失败，每一步只受 1/50 的惩罚。
 - **DAPO**：所有步骤直接平均，长 rollout 不再被摊薄。上界放宽到 0.28，让低概率但正确的动作更容易被提高，避免熵塌缩。被步数上限截断的 rollout 可能只是「还没走完」，不当作失败惩罚。论文还有动态采样：丢掉 reward 全相同的组后继续采样，直到 batch 填满。本平台可用 `mixed_group_resamples` 做有限次整组补采，原轨迹保留，但不保证填满 batch。
 - **Dr. GRPO**：指出 GRPO 的两个偏差。除以 std 会让 reward 方差小的组（太容易或太难的题）权重偏大。除以 |o_i| 会让错误回答倾向于变长。去掉这两项后，loss 对应带均值基线的 Monte Carlo 策略梯度。
-- **GiGPO**：多步 agent 任务里，整条 rollout 只有一个 reward，同一条里每一步拿到同样的 advantage。如果几条 rollout 经过了同一个页面状态，就能比较它们在这个状态下选了不同动作后的回报，单独奖励或惩罚这一步。这一步计算只用已有的 rollout，不需要额外采样。AndroidWorld 的重复页面很多（同一个 App 的列表页、详情页），比推箱子更适合这个假设。
+- **GiGPO**：多步 agent 任务里，整条 rollout 只有一个 reward，同一条里每一步拿到同样的 advantage。如果几条 rollout 经过了同一个页面状态，就能比较它们在这个状态下选了不同动作后的回报，单独奖励或惩罚这一步。这一步计算只用已有的 rollout，不需要额外采样。AndroidWorld 的重复页面很多（同一个 App 的列表页、详情页），适合用这种方法比较动作。
 
 ### 怎么选
 
@@ -409,14 +429,14 @@ flowchart LR
 - 没有完整实现 DAPO 的动态采样（持续补采到满 batch）。`mixed_group_resamples` 只对零方差组追加有限次整组采样，因此每轮有效样本数可能多于 `tasks_per_round × group_size`，但仍不保证每组都有非零终局 advantage。
 - DAPO 的 soft overlong punishment 按 token 长度线性扣分，这里没有实现；可以用 `overlong=penalty` 给到 `max_steps` 的 rollout 一个固定的负 reward。
 - 每轮的样本训练 `epochs` 遍，每 `gradient_accumulation` 个样本做一次 optimizer step（默认 1，即每个样本一次）。论文是把一个 batch 切成 mini-batch 更新，两者的更新次数和每次的样本数不同。
-- AndroidWorld 已跑过 v8 GRPO 多轮与同请求多 checkpoint 对照；早期二值 reward 的 11 轮实验没有显示相对 SFT 的可靠收益，所以不能根据训练分布内的成功率或重复率下降宣称泛化提升。算法推荐仍需结合同请求多 seed 评测，不把推箱子或单轮 rollout 指标直接当成 AndroidWorld 泛化结论。
+- AndroidWorld 已跑过 v8 GRPO 多轮与同请求多 checkpoint 对照；早期二值 reward 的 11 轮实验没有显示相对 SFT 的可靠收益，所以不能根据训练分布内的成功率或重复率下降宣称泛化提升。算法推荐仍需结合同请求多 seed 评测，不把单轮 rollout 指标直接当成 AndroidWorld 泛化结论。
 - 带 history 的 checkpoint 已可用于在线 RL：rollout 训练行按采样 checkpoint 的 `output_format`、`history_steps` 和 `history_outcomes` 重建 prompt，训练时再从实际 rollout 行继承输出格式，保证 train/serve 协议一致。实现与限制见 [docs/rl.md](docs/rl.md)。
 
 参考：[DeepSeekMath（GRPO）](https://arxiv.org/abs/2402.03300)、[DAPO](https://arxiv.org/abs/2503.14476)、[Dr. GRPO](https://arxiv.org/abs/2503.20783)、[GiGPO](https://arxiv.org/abs/2505.10978)。
 
 ## Firecracker 优化
 
-Firecracker 是默认 runtime。下面的优化按上线顺序排列，数字都来自本机（AMD + KVM，`/home` 为机械盘）上的真实测量。
+Firecracker 是默认 runtime。下面的优化按上线顺序排列，数字均来自 AMD + KVM 测试环境（`/home` 为机械盘）的实测。
 
 ### 优化前后
 
@@ -429,9 +449,6 @@ Firecracker 是默认 runtime。下面的优化按上线顺序排列，数字都
 | 每个 sandbox 内存 | 2 GB | 就绪时 PSS 约 180 MB，做完任务 375–815 MB |
 | 16 个 sandbox 占内存 | 约 32 GB | 约 1.9 GB（MemAvailable 减少量） |
 | snapshot→restore 就绪 | 100–111 秒或失败 | 0.47–0.6 秒 |
-| 8 题评测，任务开始 | 4.6–12.1 秒，每秒派发一个 | 5.2–6.2 秒内全部开始 |
-| 单步 runtime 耗时（推箱子 fixture 实测） | 中位 7.0 秒 | 中位 2.59 秒 |
-| 8 题评测总耗时 | 232 秒 | 164 秒 |
 
 ```mermaid
 xychart-beta
@@ -441,7 +458,7 @@ xychart-beta
     bar [27, 129, 0.92, 1.81]
 ```
 
-单步耗时那一行是在推箱子 fixture 上测的（动作 + 截图 + UI dump），AndroidWorld 的每步还多一次 App 内部状态查询和 `is_successful` 判分，启动、克隆、内存这些数字与任务无关。
+表中的启动与克隆耗时不包括 AndroidWorld 每步的 App 内部状态查询和 `is_successful` 判分。
 
 ### 1. device-mapper 快照盘：不再复制 rootfs
 
@@ -509,16 +526,16 @@ restore 到就绪从 100–111 秒（或失败）降到 0.47–0.6 秒。
 | 优化 | 效果 |
 |---|---|
 | 调度批量派发：`Scheduler.run_until_idle()` 每个 tick 派发到队列空或容量满 | 评测、rollout 组的任务同一秒开始，不再每秒一个 |
-| UI dump 复用：`observe` 直接用上一次 `execute` 结尾的 dump | 推箱子 fixture 每步 execute + observe 中位 7.0 → 2.59 秒，整次评测少 29% |
+| UI dump 复用：`observe` 直接用上一次 `execute` 结尾的 dump | 减少重复读取 UI 层级的开销 |
 | 刚启动后第一个任务的重试：等 fixture 时 dump 失败继续轮询 | Firecracker 冷启动 16 并发 48 个首任务全部成功 |
-| H800 SFT：真实 micro-batch、CPU 预处理缓存、关闭梯度检查点 | 吞吐是基线的 4.2 倍（3.0 样本/秒）；当前 8B 配方仍开检查点（长截图下更稳） |
-| Qwen3-VL 改用 sglang（之前走 HF） | 单请求约 0.3 秒、连续批处理；确定性推理下重跑结果一致（HF 换个进程只有 91%） |
-| H800 rollout 改用 sglang（连续批处理） | 每轮 rollout（32 条轨迹）789–1355 秒 → 91–114 秒 |
-| H800 在线 RL 按 run 常驻 pod：训练 worker 常驻、sglang 每轮热更新权重 | 每轮固定开销约 11.8 → 1–2 分钟（热更新约 0.5 分钟，训练进程内加载和保存约 0.7 分钟）；第 9 轮规模（约 440 行）一轮约 23 → 约 11 分钟（`run_a58c3b10…` → `run_658aa22c…`） |
+| H800 SFT：真实 micro-batch、CPU 预处理缓存、关闭梯度检查点 | 减少重复计算；长截图训练仍建议开启梯度检查点以节省显存 |
+| Qwen3-VL 改用 sglang（之前走 HF） | 支持连续批处理 |
+| H800 rollout 改用 sglang（连续批处理） | 并发处理多个轨迹的推理请求 |
+| H800 在线 RL 按 run 常驻 pod：训练 worker 常驻、sglang 每轮热更新权重 | 减少每轮重新启动服务和加载权重的时间 |
 | H800 训练装 flash-linear-attention + causal-conv1d（线性注意力层的 kernel） | dr_grpo 训练快 35%（Triton 缓存热时 47 → 31 秒 / 32 行） |
 | 在线 RL 关闭梯度检查点、预处理缓存 | 训练快 21%（显存 20 → 30 GB）；old_logprob 与训练共用预处理，预处理时间减半 |
 | 策略 logprob 只对 completion 位置做 fp32 log_softmax | 每行少约 1.3 GB 显存（24.8 万词表 × 约 1300 个 prompt token） |
-| GRPO logprob 按采样 temperature 计算 | T=0.7 时训推 logprob 最大差从 1.57 降到 0.20 |
+| GRPO logprob 按采样 temperature 计算 | 使训练与采样使用相同的温度缩放 |
 | 截图直传 MinIO + 每日按引用 GC | 本地不堆积 PNG，只删 30 天以上且无引用的对象 |
 | 训练 Pod 按模型大小申请卡数：`tensor_parallel_size()` 按权重算 | 1B / 8B 一卡，两个 35B 两卡；SFT、评测、rollout 用同一函数，不会给 35B 只申请一卡然后 OOM |
 | Qwen3.6-35B-A3B 双卡 SFT 冒烟 | 权重加载 6.5 分钟、训练 0.98 样本/秒，loss 0.69 → 0.14；device 0 偶发 allocator 重试 |
@@ -537,9 +554,10 @@ restore 到就绪从 100–111 秒（或失败）降到 0.47–0.6 秒。
 
 ## 相关文档
 
+- [docs/rsi.md](docs/rsi.md) — RSI 迭代操作手册：并发录制、质量检查、成对验收、断点和排障。
 - [docs/sft.md](docs/sft.md) — 监督微调设计：数据契约、loss 掩码、LoRA、多卡、续训、服务与评测。
 - [docs/rl.md](docs/rl.md) — 在线强化学习设计：rollout、reward、advantage、常驻 Pod、失败模式。
 - [docs/firecracker-template-clone.md](docs/firecracker-template-clone.md) — 模板快照克隆的制作与排障记录。
-- [docs/adr/0001-local-environment.md](docs/adr/0001-local-environment.md) — 本机与 H800 的环境约定。
+- [docs/adr/0001-local-environment.md](docs/adr/0001-local-environment.md) — 控制面与 H800 的环境约定。
 - [WORKLOG.md](WORKLOG.md) — 按日期的实验记录、测量数字和失败结论。
 - [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) — 交付状态、部署与维护契约。

@@ -96,6 +96,53 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
             self.assertEqual(len(runtime._free_slots), 1)
             self.assertEqual(runtime._sandboxes, {})
 
+    def test_failed_slot_is_quarantined_and_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as state_dir:
+            slots = (
+                DockerEmulatorSlot("bad", "http://127.0.0.1:5000"),
+                DockerEmulatorSlot("good", "http://127.0.0.1:5001"),
+            )
+            runtime = DockerEmulatorRuntime(self.config(state_dir, slots=slots))
+            runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b"", b""))
+            runtime._request = Mock(side_effect=RuntimeOperationError("down"))
+            with self.assertRaises(RuntimeOperationError):
+                runtime.create("s1")  # takes "bad"
+            runtime._request = Mock(return_value={"status": "success"})
+            for sandbox_id in ("s2", "s3"):
+                runtime.create(sandbox_id)
+                self.assertEqual(runtime._slot_for[sandbox_id].container_name, "good")
+                runtime.destroy(sandbox_id)
+
+    def test_all_slots_quarantined_fails_fast_then_recovers(self) -> None:
+        with tempfile.TemporaryDirectory() as state_dir:
+            runtime = DockerEmulatorRuntime(self.config(state_dir))
+            runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b"", b""))
+            runtime._request = Mock(side_effect=RuntimeOperationError("down"))
+            with self.assertRaises(RuntimeOperationError):
+                runtime.create("s1")
+            with self.assertRaisesRegex(RuntimeOperationError, "quarantined"):
+                runtime.create("s2")
+            runtime._bad_until = {slot: 0.0 for slot in runtime._bad_until}  # cooldown over
+            runtime._request = Mock(return_value={"status": "success"})
+            runtime.create("s3")
+            self.assertEqual(runtime._bad_until, {})
+
+    def test_released_slot_is_frozen_and_thawed_before_start(self) -> None:
+        with tempfile.TemporaryDirectory() as state_dir:
+            slots = (
+                DockerEmulatorSlot("one", "http://127.0.0.1:5000"),
+                DockerEmulatorSlot("two", "http://127.0.0.1:5001"),
+            )
+            runtime = DockerEmulatorRuntime(self.config(state_dir, slots=slots))
+            runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b"", b""))
+            runtime._request = Mock(return_value={"status": "success"})
+            runtime.create("s")
+            self.assertEqual([c.args[:2] for c in runtime._docker.call_args_list],
+                             [("unpause", "one"), ("start", "one")])
+            runtime._docker.reset_mock()
+            runtime.destroy("s")
+            self.assertEqual([c.args[:2] for c in runtime._docker.call_args_list], [("pause", "one")])
+
     def test_pool_allocates_and_reuses_slots_across_parallel_sandboxes(self) -> None:
         with tempfile.TemporaryDirectory() as state_dir:
             slots = (

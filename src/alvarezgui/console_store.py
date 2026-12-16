@@ -15,7 +15,8 @@ from psycopg.types.json import Json
 from pydantic import BaseModel, Field, model_validator
 
 from alvarezgui.node_agent.android_tasks import default_instruction
-from alvarezgui.registry import TaskSpec, VersionNotFoundError
+from alvarezgui.policy_output import invalid_policy_output
+from alvarezgui.registry import ADAPTER_SQL, RegistryStore, TaskSpec, VersionNotFoundError
 from alvarezgui.task_store import IdempotencyConflictError, TaskCreateRequest, TaskStore
 
 ACTIVE_STATUSES = ("QUEUED", "ALLOCATING", "RUNNING_ENV", "WAITING_MODEL")
@@ -85,6 +86,9 @@ class EvaluationRequest(BaseModel):
     tasks: list[TaskSpec] = Field(min_length=1)
     trials_per_task: int = Field(default=1, ge=1, le=50)
     max_steps: int = Field(default=5, ge=1, le=80)
+    # "fixed": every task gets max_steps. "official": an AndroidWorld task gets upstream's own budget,
+    # int(10 * complexity) (10-120 steps); other task types keep max_steps.
+    step_budget: Literal["fixed", "official"] = "fixed"
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     seed: int = 0
     runtime_backend: Literal["firecracker", "docker_emulator", "osworld"] = "firecracker"
@@ -93,7 +97,7 @@ class EvaluationRequest(BaseModel):
     # None: each model serves the format it was trained on (a base model defaults to action-v1).
     # Set it to collect trajectories in thought-action-v1, which a base model learns from the prompt;
     # a fine-tuned checkpoint rejects a format other than its own.
-    output_format: Literal["action-v1", "thought-action-v1"] | None = None
+    output_format: Literal["action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1"] | None = None
     run_id: str | None = None
 
     @model_validator(mode="after")
@@ -115,6 +119,17 @@ class EvaluationRequest(BaseModel):
             elif spec.task_type == "osworld" and self.runtime_backend != "osworld":
                 raise ValueError("osworld task requires the osworld runtime")
         return self
+
+
+def task_max_steps(request: EvaluationRequest, spec: TaskSpec) -> int:
+    """The step limit one trial runs under; the evaluation's max_steps stays as recorded (the fixed value)."""
+    if request.step_budget == "official" and spec.task_type == "android_world":
+        from alvarezgui.node_agent.android_world_tasks import official_max_steps, parse_app_image
+
+        parsed = parse_app_image(spec.app_image)
+        if parsed is not None:
+            return official_max_steps(parsed[0])
+    return request.max_steps
 
 
 class ModelEndpointRequest(BaseModel):
@@ -178,7 +193,7 @@ def trial_outcome(status: str, result: dict[str, Any] | None) -> str:
     if "final_reward" in result:
         return "unsuccessful"
     error = str(result.get("error", ""))
-    if "HTTP 422" in error or "invalid action" in error.lower():
+    if invalid_policy_output(error):
         return "invalid_output"
     if "maximum task steps" in error:
         return "max_steps"
@@ -407,6 +422,8 @@ class ConsoleStore:
         fingerprint_values = dict(values)
         if request.output_format is None:
             del fingerprint_values["output_format"]
+        if request.step_budget == "fixed":  # replays of requests made before step_budget existed
+            del fingerprint_values["step_budget"]
         digest = lambda fields: hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
         fingerprint = digest(fingerprint_values)
         # Replays of requests made before later fields existed: runtime_backend (then always firecracker),
@@ -440,16 +457,7 @@ class ConsoleStore:
                     "name": existing["name"],
                     "runtime_backend": existing["runtime_backend"],
                 }, False
-            known = {
-                row["version"]
-                for row in self.connection.execute(
-                    "SELECT version FROM model_versions WHERE version = ANY(%s) AND status != 'RETIRED' FOR SHARE",
-                    (request.model_versions,),
-                ).fetchall()
-            }
-            missing = sorted(set(request.model_versions) - known)
-            if missing:
-                raise VersionNotFoundError(f"model version not found: {', '.join(missing)}")
+            RegistryStore(self.connection).require_full_weights(request.model_versions)
             runtime_backend = request.runtime_backend
             if request.run_id is not None:
                 run = self.connection.execute(
@@ -465,8 +473,8 @@ class ConsoleStore:
                 """
                 INSERT INTO evaluations (eval_id, name, run_id, model_versions, task_set, trials_per_task,
                                          max_steps, temperature, seeds, idempotency_key, request_fingerprint,
-                                         accelerator, output_format)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                         accelerator, output_format, step_budget)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     eval_id,
@@ -482,6 +490,7 @@ class ConsoleStore:
                     fingerprint,
                     request.accelerator,
                     request.output_format,
+                    request.step_budget,
                 ),
             )
             tasks = TaskStore(self.connection)
@@ -494,7 +503,7 @@ class ConsoleStore:
                                 instruction=spec.instruction or default_instruction(spec.task_type, spec.app_image),
                                 app_image=spec.app_image,
                                 policy_version=model_version,
-                                max_steps=request.max_steps,
+                                max_steps=task_max_steps(request, spec),
                                 priority=EVAL_PRIORITY,
                                 temperature=request.temperature,
                                 seed=seed,
@@ -510,7 +519,7 @@ class ConsoleStore:
             rows = self.connection.execute(
                 f"""
                 SELECT ev.eval_id, ev.name, ev.run_id, ev.model_versions, ev.task_set, ev.trials_per_task,
-                       ev.temperature, ev.created_at, ev.accelerator,
+                       ev.step_budget, ev.temperature, ev.created_at, ev.accelerator,
                        (ev.model_endpoint IS NOT NULL
                         OR cardinality({READY_MODELS_SQL}) = jsonb_array_length(ev.model_versions)) AS model_ready,
                        {READY_MODELS_SQL} AS ready_models,
@@ -539,7 +548,7 @@ class ConsoleStore:
             evaluation = self.connection.execute(
                 f"""
                 SELECT ev.eval_id, ev.name, ev.run_id, ev.model_versions, ev.task_set, ev.trials_per_task, ev.max_steps,
-                       ev.temperature, ev.seeds, ev.created_at, ev.accelerator,
+                       ev.step_budget, ev.temperature, ev.seeds, ev.created_at, ev.accelerator,
                        (ev.model_endpoint IS NOT NULL
                         OR cardinality({READY_MODELS_SQL}) = jsonb_array_length(ev.model_versions)) AS model_ready,
                        {READY_MODELS_SQL} AS ready_models,
@@ -805,7 +814,8 @@ class ConsoleStore:
                 SELECT t.eval_id, t.task_type, t.instruction, t.app_image, t.policy_version, t.max_steps,
                        t.temperature, t.seed, t.runtime_backend, t.status, t.updated_at, e.result, e.cancel_reason
                 FROM tasks AS t JOIN episodes AS e ON e.task_id = t.task_id
-                WHERE {scope[0]}
+                JOIN model_versions AS m ON m.version = t.policy_version
+                WHERE {scope[0]} AND NOT ({ADAPTER_SQL})
                 ORDER BY t.created_at
                 FOR UPDATE OF t
                 """,

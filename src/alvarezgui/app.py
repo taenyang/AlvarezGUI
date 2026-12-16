@@ -1,16 +1,24 @@
 import functools
+import hashlib
 import hmac
 import json
+import mimetypes
+import os
+import re
 import time
 import uuid
 import zlib
 import shutil
+import subprocess
+import sys
 import tempfile
+import threading
 import zipfile
 from collections.abc import Generator
 from datetime import timedelta
 from pathlib import Path, PurePosixPath
 from urllib.parse import parse_qs, unquote, urlparse
+from urllib.request import ProxyHandler, build_opener
 
 import psycopg
 import redis
@@ -84,7 +92,8 @@ from alvarezgui.db import connect, get_db
 from alvarezgui.device_lab import DeviceLab, add_device_routes
 from alvarezgui.h800_launcher import CFS_ROOT, MERGE_TARGET, cfs_checkpoint, cfs_staged_copy, serving_file
 from alvarezgui.policy_training import DatasetValidationError, _validate_row, validate_rows
-from alvarezgui.sokoban import load_levels
+from alvarezgui.rsi import (EVAL_NAMES, EVAL_TASKS, GATE3, RECORD, RsiStore, compatible_stage,
+                             outdated_champion, spot_check_error, validate_recording)
 from alvarezgui.task_store import (
     CancelRequest,
     IdempotencyConflictError,
@@ -154,18 +163,26 @@ class MergeRequest(BaseModel):
     target_version: str | None = Field(default=None, pattern=f"^{MERGE_TARGET}$")
 
 
+class RsiRoundRequest(BaseModel):
+    """A self-improvement round: diagnose a paired evaluation of `base_version`, then record its weak tasks.
+
+    The default is the current champion. Runs starting elsewhere are experiments and cannot promote.
+    """
+    base_version: str = Field(min_length=1, max_length=200)
+    prev_eval_id: str = Field(min_length=1, max_length=100)
+    auto_diagnose: bool = True  # write the targets' gaps from the failing screenshots in the background
+
+
 CONSOLE_DIR = Path(__file__).parent / "console"
 REPO_DIR = Path(__file__).resolve().parents[2]
 DOC_IMAGES_DIR = REPO_DIR / "docs" / "images"
 PHONE_INFER_PATH = "/api/v1/phone/infer"
-PUBLIC_PATHS = {"/console/login", PHONE_INFER_PATH}
+# The login page loads these before a session exists; the rest of /console/static stays behind login.
+PUBLIC_PATHS = {"/console/login", "/console/static/style.css", "/console/static/theme.js", PHONE_INFER_PATH}
 MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
 # Uploaded datasets land here; PATH_MAP mirrors it to CFS alvarez-data, so H800 staging syncs the images.
 DATASET_ROOT = Path("/home/alvarez-datasets")
 NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
-
-
-SOKOBAN_LEVELS = Path(__file__).resolve().parents[2] / "fixtures" / "sokoban" / "levels.json"
 
 
 def _valid_png(payload: bytes | bytearray) -> bool:
@@ -226,6 +243,10 @@ def create_app(
     @app.exception_handler(psycopg.errors.UndefinedTable)
     async def schema_not_ready(request: object, exc: psycopg.errors.UndefinedTable) -> JSONResponse:
         return JSONResponse(status_code=503, content={"detail": "database schema is not ready"})
+
+    @app.exception_handler(IncompatibleBaseModelError)
+    async def incompatible_model(request: Request, exc: IncompatibleBaseModelError) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -449,8 +470,6 @@ def create_app(
             )
         except VersionNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
-        except IncompatibleBaseModelError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from None
         except RegistryConflictError:
             raise HTTPException(status_code=409, detail="idempotency key conflict") from None
         response.status_code = 201 if created else 200
@@ -763,7 +782,13 @@ def create_app(
         if row is None:
             raise HTTPException(status_code=404, detail="dataset not found")
         try:
-            return json.loads(serving_file(str(Path(unquote(urlparse(row["source"]).path)).with_name("qc.json"))))
+            qc = json.loads(serving_file(str(Path(unquote(urlparse(row["source"]).path)).with_name("qc.json"))))
+            if qc.get("round_id"):
+                rnd = RsiStore(connection).get(qc["round_id"])
+                if rnd and rnd["dataset_version"] == version and rnd["decision"]:
+                    qc["gate3"] = {"eval_id": rnd["eval_id"], "verdict": rnd["decision"]["verdict"],
+                                   "promote": rnd["decision"]["promote"]}
+            return qc
         except OSError:
             raise HTTPException(status_code=404, detail="dataset has no qc report") from None
 
@@ -929,7 +954,7 @@ def create_app(
     def get_task_set(name: str) -> dict[str, Any]:
         if name not in TASK_SETS:
             raise HTTPException(status_code=404, detail="task set not found")
-        boards = {level["id"]: level["board"] for level in load_levels(SOKOBAN_LEVELS)}
+
         def goal(task: dict[str, Any]) -> str | None:  # What the seed generated, so a hand-made set can be checked.
             try:
                 return task.get("instruction") or default_instruction(task["task_type"], task["app_image"])
@@ -937,8 +962,46 @@ def create_app(
                 return None
 
         return {"name": name, **TASK_SETS[name], "tasks": [
-            {**task, "board": boards.get(task["app_image"].partition(":")[2]), "instruction": goal(task)}
+            {**task, "instruction": goal(task), "images": task_images(task)}
             for task in TASK_SETS[name]["tasks"]]}
+
+    def task_images(task: dict[str, Any]) -> list[str]:
+        """The task's own images: files its setup downloads that are pictures (osworld only)."""
+        from alvarezgui.node_agent import osworld_tasks
+
+        parsed = osworld_tasks.parse_app_image(task.get("app_image", "")) if task.get("task_type") == "osworld" else None
+        if parsed is None:
+            return []
+        try:
+            return osworld_tasks.image_urls(osworld_tasks.load_task(str(osworld_tasks.tasks_dir()), *parsed))
+        except osworld_tasks.UnsupportedOsworldTask:
+            return []
+
+    @app.get("/api/v1/task-sets/{name}/tasks/{index}/images/{image_index}")
+    def task_image(name: str, index: int, image_index: int) -> FileResponse:
+        """Proxy one task image: task fixtures live on huggingface.co, which the browser cannot reach."""
+        tasks = TASK_SETS.get(name, {}).get("tasks") or []
+        if not 0 <= index < len(tasks):
+            raise HTTPException(status_code=404, detail="task not found")
+        urls = task_images(tasks[index])
+        if not 0 <= image_index < len(urls):
+            raise HTTPException(status_code=404, detail="task image not found")
+        url = urls[image_index]
+        suffix = PurePosixPath(urlparse(url).path).suffix.lower()
+        cached = current_settings.data_dir / "task-images" / f"{hashlib.sha256(url.encode()).hexdigest()}{suffix}"
+        if not cached.is_file():
+            proxy = current_settings.osworld_download_proxy
+            handlers = [ProxyHandler({"http": proxy, "https": proxy})] if proxy else []
+            try:
+                with build_opener(*handlers).open(url, timeout=30) as response:
+                    payload = response.read()
+            except (OSError, ValueError) as exc:
+                raise HTTPException(status_code=502, detail=f"cannot fetch task image: {exc}") from None
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            partial = cached.with_name(f"{cached.name}.{uuid.uuid4().hex}.part")
+            partial.write_bytes(payload)
+            partial.replace(cached)
+        return FileResponse(cached, media_type=mimetypes.guess_type(cached.name)[0] or "application/octet-stream")
 
     @app.get("/internal/v1/model-versions/{version}")
     def get_model_version(version: str, connection: psycopg.Connection = Depends(database)) -> dict:
@@ -1338,11 +1401,365 @@ def create_app(
     def list_evaluations(connection: psycopg.Connection = Depends(database)) -> list[dict]:
         return ConsoleStore(connection).list_evaluations()
 
+    # ---- RSI rounds: diagnose -> record (scripts/rsi_round.py) -> train -> paired eval -> verdict.
+    # The console creates the round and reads its state; the long-running recording and dataset build
+    # run in scripts/rsi_round.py on this host, which writes each step back through RsiStore.
+
+    def spawn_rsi_step(round_id: str, step: str) -> dict:
+        """Run one stage of scripts/rsi_round.py in the background; it reports progress back through RsiStore."""
+        work = current_settings.data_dir / "rsi" / round_id
+        work.mkdir(parents=True, exist_ok=True)
+        pid_file = work / f"{step}.pid"
+        if pid_file.exists():
+            pid = int(pid_file.read_text() or 0)
+            try:
+                os.kill(pid, 0)
+                raise HTTPException(status_code=409, detail=f"{step} is already running (pid {pid})")
+            except ProcessLookupError:
+                pass
+        log = (work / f"{step}.log").open("a")
+        process = subprocess.Popen(
+            [sys.executable, str(REPO_DIR / "scripts/rsi_round.py"), round_id, "--from", step],
+            cwd=REPO_DIR, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            env={**os.environ, "ALVAREZ_DATA_DIR": str(current_settings.data_dir.resolve())})
+        # Reap completed children promptly: a zombie PID passes kill(pid, 0) and blocks the next stage.
+        threading.Thread(target=process.wait, daemon=True).start()
+        pid_file.write_text(str(process.pid))
+        return {"round_id": round_id, "step": step, "pid": process.pid, "log": str(log.name)}
+
+    @app.get("/api/v1/rsi/champion")
+    def rsi_champion(connection: psycopg.Connection = Depends(database)) -> dict:
+        return RsiStore(connection).champion()
+
+    @app.get("/api/v1/rsi/rounds")
+    def list_rsi_rounds(connection: psycopg.Connection = Depends(database)) -> list[dict]:
+        with connection.transaction():
+            return RsiStore(connection).list()
+
+    def require_rsi_models(connection: psycopg.Connection, *versions: str) -> None:
+        try:
+            RegistryStore(connection).require_full_weights(list(versions))
+        except VersionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+
+    @app.post("/api/v1/rsi/rounds", status_code=201)
+    def create_rsi_round(request: RsiRoundRequest, connection: psycopg.Connection = Depends(database)) -> dict:
+        with connection.transaction():
+            require_rsi_models(connection, request.base_version)
+            evaluation = connection.execute(
+                "SELECT model_versions, step_budget, trials_per_task, temperature, seeds FROM evaluations WHERE eval_id = %s", (request.prev_eval_id,)).fetchone()
+            if evaluation is None:
+                raise HTTPException(status_code=404, detail="evaluation not found")
+            if request.base_version not in evaluation["model_versions"]:
+                raise HTTPException(status_code=422, detail="base model is not part of that evaluation")
+            if (evaluation["step_budget"] != "official" or evaluation["temperature"] != 0 or
+                    evaluation["trials_per_task"] != GATE3["eval_trials"] or
+                    evaluation["seeds"] != list(range(GATE3["eval_trials"]))):
+                raise HTTPException(status_code=422, detail="诊断需要官方预算、温度 0 的四次验收评测")
+            try:
+                if ConsoleStore(connection).evaluation_task_ids(request.prev_eval_id):
+                    raise HTTPException(status_code=409, detail="evaluation is still running")
+                row = RsiStore(connection).create(request.base_version, request.prev_eval_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+        # Policy: diagnose before recording. The gaps are written from the base model's failing screenshots by a
+        # model in the background; the operator reviews and edits them in the console before starting to record.
+        if request.auto_diagnose:
+            spawn_rsi_step(row["round_id"], "diagnose")
+        return row
+
+    @app.get("/api/v1/rsi/rounds/{round_id}")
+    def get_rsi_round(round_id: str, connection: psycopg.Connection = Depends(database)) -> dict:
+        with connection.transaction():
+            row = RsiStore(connection).get(round_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="round not found")
+        return row
+
+    @app.put("/api/v1/rsi/rounds/{round_id}/targets")
+    def set_rsi_targets(round_id: str, targets: list[dict[str, Any]] = Body(),
+                        connection: psycopg.Connection = Depends(database)) -> dict:
+        """Operator edit of the recording list before recording starts (drop a task, change seed counts)."""
+        clean = []
+        for item in targets:
+            task, seeds = item.get("task"), item.get("seeds")
+            if not isinstance(task, str) or task not in EVAL_NAMES or any(t["task"] == task for t in clean):
+                raise HTTPException(status_code=422, detail=f"bad or duplicate task {task!r}")
+            if not isinstance(seeds, int) or not RECORD["min_variants"] <= seeds <= 6:
+                raise HTTPException(status_code=422, detail=f"seeds for {task} must be 2..6")
+            gap = item.get("gap", "")
+            if not isinstance(gap, str) or len(gap) > 500:
+                raise HTTPException(status_code=422, detail=f"gap for {task} must be text up to 500 chars")
+            if not isinstance(item.get("recovery", False), bool):
+                raise HTTPException(status_code=422, detail="recovery must be boolean")
+            skill = item.get("recovery_skill", "")
+            count = item.get("recovery_count", int(item.get("recovery", False)))
+            if type(count) is not int or not 0 <= count <= min(2, seeds - 1):
+                raise HTTPException(status_code=422, detail=f"{task} 恢复条数必须为 0–2，至少保留一条 clean")
+            if not isinstance(skill, str) or len(skill) > 300 or (count and len(skill.strip()) < 6):
+                raise HTTPException(status_code=422, detail=f"{task} 请填写恢复技能、可见症状和纠正方法（6–300 字符）")
+            clean.append({"task": task, "seeds": seeds, "gap": gap.strip(), "recovery": bool(count),
+                          "recovery_skill": skill.strip() if count else "", "recovery_count": count,
+                          "clean_count": seeds - count})
+        with connection.transaction():
+            row = RsiStore(connection).get(round_id, lock=True)
+            if row is None:
+                raise HTTPException(status_code=404, detail="round not found")
+            if row["status"] != "DIAGNOSED":
+                raise HTTPException(status_code=409, detail="targets are fixed once recording starts")
+            if not {t["task"] for t in clean} <= {t["task"] for t in row["targets"]}:
+                raise HTTPException(status_code=422, detail="只允许修改已诊断的靶题")
+            existing = {t["task"]: t for t in row["targets"]}
+            for target in clean:
+                original = existing[target["task"]]
+                if target["recovery_skill"] != original.get("recovery_skill", ""):
+                    for key in ("rules", "rules_for", "rules_by"):
+                        original.pop(key, None)
+                if target["gap"] != original.get("gap", ""):
+                    for key in ("evidence", "gap_from", "rules", "rules_for", "rules_by"):
+                        original.pop(key, None)
+                    original["gap_by"] = "人工" if target["gap"] else None
+                original.update(target)
+            return RsiStore(connection).update(round_id, targets=[existing[t["task"]] for t in clean])
+
+    @app.post("/api/v1/rsi/rounds/{round_id}/start")
+    def start_rsi_round(round_id: str, step: str = Query(pattern="^(diagnose|record|review|build|train)$"),
+                        connection: psycopg.Connection = Depends(database)) -> dict:
+        """Run the round's next stage on this host; the script reports progress back through RsiStore."""
+        with connection.transaction():
+            store = RsiStore(connection)
+            row = store.get(round_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail="round not found")
+            require_rsi_models(connection, row["base_version"])
+        allowed = {"diagnose": {"DIAGNOSED"}, "record": {"DIAGNOSED", "REVIEWED", "PAUSED"},
+                   "review": {"RECORDED", "REVIEWED"}, "build": {"REVIEWED"}, "train": {"BUILT"}}
+        if row["status"] not in allowed[step] and not (row["status"] == "FAILED" and not row["run_id"]):
+            raise HTTPException(status_code=409, detail=f"cannot {step} from {row['status']}")
+        if step in ("build", "train") and outdated_champion(row, store.champion()["version"]):
+            raise HTTPException(status_code=409, detail="当前最佳底座已变更，请重新建轮")
+        if step == "build":
+            path = rsi_dir(round_id) / "gate2.json"
+            report = json.loads(path.read_text()) if path.exists() else {}
+            if not all(compatible_stage(report, k) for k in ("gate1", "gate2", "joint")) or report.get("needs_joint"):
+                raise HTTPException(status_code=409, detail="复核缺失、版本或人工判定已变更，请先重新联合复核或补录")
+            if error := spot_check_error(report):
+                raise HTTPException(status_code=409, detail=error)
+        if step == "train" and not row["dataset_version"]:
+            raise HTTPException(status_code=409, detail="build a reviewed dataset first")
+        if step == "record" and not row["targets"]:
+            raise HTTPException(status_code=409, detail="没有靶题")
+        # Teacher data policy, record stage: diagnose before recording. Every target needs the specific skill or
+        # recovery the base model is missing, written after looking at its failing frames; a success rate is not one.
+        missing = [t["task"] for t in row["targets"] if not (t.get("gap") or "").strip()]
+        if step == "record" and missing:
+            raise HTTPException(status_code=409, detail={
+                "code": "GAP_MISSING", "message": "先逐帧看失败轨迹，给每道靶题写明缺的技能再录制", "tasks": missing})
+        if step == "record":
+            try:
+                validate_recording(connection, row)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+        if step == "record" and row["status"] == "PAUSED":
+            (rsi_dir(round_id) / "recording/PAUSE").unlink(missing_ok=True)
+        return spawn_rsi_step(round_id, step)
+
+    def rsi_dir(round_id: str) -> Path:
+        if not re.fullmatch(r"rsi_[0-9a-f]{16}", round_id):  # it becomes a path below data_dir
+            raise HTTPException(status_code=404, detail="round not found")
+        return current_settings.data_dir / "rsi" / round_id
+
+    def rsi_episode_rows(round_id: str, episode_id: str) -> list[dict]:
+        """One recorded episode of a round, as rsi_round.py loads it (a later teacher dir wins a shared seed)."""
+        task, _, seed = episode_id.rpartition(":")
+        if not re.fullmatch(NAME_PATTERN, task) or not seed.isdigit():
+            raise HTTPException(status_code=422, detail="bad episode id")
+        paths = sorted((rsi_dir(round_id) / "recording").glob(f"*/{task}-{seed}/trajectory.jsonl"))
+        if not paths:
+            raise HTTPException(status_code=404, detail="episode not recorded")
+        rows = [json.loads(line) for line in paths[-1].read_text().splitlines() if line.strip()]
+        return sorted((r for r in rows if r["episode_id"] == episode_id), key=lambda r: r["step_id"])
+
+    @app.get("/api/v1/rsi/rounds/{round_id}/review")
+    def rsi_review(round_id: str) -> dict:
+        """Gate 2 as the reviewer model left it, with the operator's overrides (`human`)."""
+        path = rsi_dir(round_id) / "gate2.json"
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="no gate 2 review yet")
+        return json.loads(path.read_text())
+
+    @app.put("/api/v1/rsi/rounds/{round_id}/review")
+    def rsi_review_override(round_id: str, overrides: dict[str, str | None] = Body(),
+                            connection: psycopg.Connection = Depends(database)) -> dict:
+        """Operator spot check: {episode_id: "reject" | "keep" | null}. keep takes the recording as is, null clears."""
+        with connection.transaction():
+            row = RsiStore(connection).get(round_id, lock=True)
+            if row is None:
+                raise HTTPException(status_code=404, detail="round not found")
+            if row["status"] not in {"REVIEWED", "RECORDED", "FAILED"}:
+                raise HTTPException(status_code=409, detail=f"round is {row['status']}")
+            path = rsi_dir(round_id) / "gate2.json"
+            if not path.exists():
+                raise HTTPException(status_code=404, detail="no gate 2 review yet")
+            review = json.loads(path.read_text())
+            for episode_id, choice in overrides.items():
+                if episode_id not in review["episodes"] or choice not in ("keep", "reject", None):
+                    raise HTTPException(status_code=422, detail=f"bad override {episode_id}={choice!r}")
+                entry = review["episodes"][episode_id]
+                if entry.get("human") != choice:
+                    task = episode_id.rsplit(":", 1)[0]
+                    review.get("joint", {}).pop(task, None)
+                    for eid in list(review.get("spot_checks", {})):
+                        if eid.rsplit(":", 1)[0] == task:
+                            review["spot_checks"].pop(eid)
+                    review.setdefault("needs_joint", {})[task] = True
+                entry.pop("human", None)
+                if choice:
+                    entry["human"] = choice
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(review, ensure_ascii=False, indent=1))
+            tmp.replace(path)
+            return review
+
+    @app.post("/api/v1/rsi/rounds/{round_id}/episodes/{episode_id}/checked")
+    def rsi_spot_check(round_id: str, episode_id: str, fingerprint: str = Body(embed=True),
+                       connection: psycopg.Connection = Depends(database)) -> dict:
+        """Acknowledge inspecting the exact proposed edit, without overriding it with the original."""
+        with connection.transaction():
+            row = RsiStore(connection).get(round_id, lock=True)
+            if not row or row["status"] != "REVIEWED":
+                raise HTTPException(status_code=409, detail="当前轮次不在抽查阶段")
+            path = rsi_dir(round_id) / "gate2.json"
+            report = json.loads(path.read_text()) if path.exists() else {}
+            task = episode_id.rsplit(":", 1)[0]
+            joint = report.get("joint", {}).get(task, {})
+            if (not fingerprint or joint.get("fingerprint") != fingerprint or not compatible_stage(report, "joint")
+                    or episode_id not in report.get("proposed", {})):
+                raise HTTPException(status_code=409, detail="非拟入集轨迹或复核已更新，请刷新")
+            report.setdefault("spot_checks", {})[episode_id] = fingerprint
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(report, ensure_ascii=False, indent=1))
+            tmp.replace(path)
+            return {"checked": episode_id, "remaining": spot_check_error(report)}
+
+    @app.get("/api/v1/rsi/rounds/{round_id}/episodes/{episode_id}")
+    def rsi_episode(round_id: str, episode_id: str) -> list[dict]:
+        return [{"step_id": r["step_id"], "thought": r.get("thought", ""), "mistake": bool(r.get("mistake")),
+                 "action": r["conversations"][-1]["content"] if isinstance(r.get("conversations"), list) else None}
+                for r in rsi_episode_rows(round_id, episode_id)]
+
+    @app.get("/api/v1/rsi/rounds/{round_id}/episodes/{episode_id}/frames/{step_id}")
+    def rsi_frame(round_id: str, episode_id: str, step_id: int) -> FileResponse:
+        row = next((r for r in rsi_episode_rows(round_id, episode_id) if r["step_id"] == step_id), None)
+        root = (rsi_dir(round_id) / "recording").resolve()
+        image = Path(row["image"]).resolve() if row else None
+        if image is None or not image.is_relative_to(root) or not image.is_file():
+            raise HTTPException(status_code=404, detail="frame not found")
+        return FileResponse(image, media_type="image/png")
+
+    @app.post("/api/v1/rsi/rounds/{round_id}/verdict")
+    def rsi_verdict(round_id: str, infra_checked: bool = False,
+                    connection: psycopg.Connection = Depends(database)) -> dict:
+        """Rule on the round's paired evaluation; PROMOTED moves the next round's base, otherwise it stays."""
+        with connection.transaction():
+            store = RsiStore(connection)
+            row = store.get(round_id, lock=True)
+            if row is None:
+                raise HTTPException(status_code=404, detail="round not found")
+            if row["status"] != "EVALUATING" or not (row["eval_id"] and row["model_version"]):
+                raise HTTPException(status_code=409, detail="round has no pending paired evaluation")
+            if ConsoleStore(connection).evaluation_task_ids(row["eval_id"]):
+                raise HTTPException(status_code=409, detail="evaluation is still running")
+            if infra_checked and not (row["diagnosis"].get("invalid_evaluations") and
+                                      (row["decision"] or {}).get("infra_warning")):
+                raise HTTPException(status_code=409, detail="需先排查环境并重跑评测")
+            require_rsi_models(connection, row["base_version"], row["model_version"])
+            decision = store.verdict(row["eval_id"], row["base_version"], row["model_version"],
+                                     [t["task"] for t in row["targets"]], infra_checked=infra_checked)
+            decision["infra_checked"] = infra_checked
+            if decision["invalid"]:
+                # Return normally so both the decision and the reason survive transaction commit.
+                return store.update(round_id, decision=decision, note="评测无效，排查环境后重跑成对评测")
+            champion = store.champion(lock=True)
+            parent = row["diagnosis"].get("champion", champion)
+            if row["base_version"] != champion["version"] or parent["version"] != row["base_version"]:
+                decision["promote"] = False
+                decision["reasons"].append("实验轮或当前最佳底座已变更，不替换底座")
+            return store.update(round_id, decision=decision, note=None,
+                                status="PROMOTED" if decision["promote"] else "ROLLED_BACK")
+
+    @app.post("/api/v1/rsi/rounds/{round_id}/reevaluate")
+    def rsi_reevaluate(round_id: str, connection: psycopg.Connection = Depends(database)) -> dict:
+        """Explicit operator action: a fresh pair, never splice trials across requests."""
+        with connection.transaction():
+            store = RsiStore(connection)
+            row = store.get(round_id, lock=True)
+            if row is None:
+                raise HTTPException(status_code=404, detail="round not found")
+            if row["status"] != "EVALUATING" or not (row["decision"] or {}).get("invalid"):
+                raise HTTPException(status_code=409, detail="only an invalid evaluation can be replaced")
+            console = ConsoleStore(connection)
+            if console.evaluation_task_ids(row["eval_id"]):
+                raise HTTPException(status_code=409, detail="evaluation is still running")
+            request = EvaluationRequest(model_versions=[row["base_version"], row["model_version"]],
+                                        tasks=EVAL_TASKS, trials_per_task=GATE3["eval_trials"], step_budget="official",
+                                        temperature=0.0, seed=0, run_id=row["run_id"])
+            try:
+                result, _ = console.create_evaluation(request, f"{round_id}:rerun:{row['eval_id']}")
+            except (VersionNotFoundError, RuntimeBackendRetiredError, IdempotencyConflictError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            diagnosis = row["diagnosis"]
+            diagnosis.setdefault("invalid_evaluations", []).append({"eval_id": row["eval_id"], "decision": row["decision"]})
+            return store.update(round_id, diagnosis=diagnosis, eval_id=result["eval_id"], decision=None,
+                                note="已重新提交完整成对评测")
+
+    @app.post("/api/v1/rsi/rounds/{round_id}/pause")
+    def pause_rsi_recording(round_id: str, connection: psycopg.Connection = Depends(database)) -> dict:
+        with connection.transaction():
+            row = RsiStore(connection).get(round_id, lock=True)
+            if not row or row["status"] != "RECORDING":
+                raise HTTPException(status_code=409, detail="只能暂停录制中的轮次")
+            marker = rsi_dir(round_id) / "recording/PAUSE"
+            marker.touch()
+            return RsiStore(connection).update(round_id, note="等待当前轨迹完成后暂停")
+
+    @app.post("/api/v1/rsi/rounds/{round_id}/cancel")
+    def cancel_rsi_round(round_id: str, connection: psycopg.Connection = Depends(database)) -> dict:
+        """Stop a round; the runner script polls the status and exits. Trained models and evaluations stay."""
+        with connection.transaction():
+            store = RsiStore(connection)
+            row = store.get(round_id, lock=True)
+            if row is None:
+                raise HTTPException(status_code=404, detail="round not found")
+            if row["status"] in {"PROMOTED", "ROLLED_BACK", "FAILED", "CANCELED"}:
+                raise HTTPException(status_code=409, detail="round already ended")
+            return store.update(round_id, status="CANCELED", note="canceled from the console")
+
+    @app.delete("/api/v1/rsi/rounds/{round_id}")
+    def delete_rsi_round(round_id: str, connection: psycopg.Connection = Depends(database)) -> dict:
+        """Forget a round record; datasets, runs, models and evaluations it made are deleted on their own pages."""
+        with connection.transaction():
+            store = RsiStore(connection)
+            row = store.get(round_id, lock=True)
+            if row is None:
+                raise HTTPException(status_code=404, detail="round not found")
+            if row["status"] in {"DIAGNOSING", "RECORDING", "REVIEWING", "BUILDING", "SUBMITTED"}:
+                raise HTTPException(status_code=409, detail="cancel the round before deleting it")
+            if row["status"] == "PROMOTED":
+                raise HTTPException(status_code=409, detail="保留已晋级底座的来源记录")
+            store.delete(round_id)
+        return {"round_id": round_id, "deleted": True}
+
     @app.get("/api/v1/evaluations/{eval_id}")
     def get_evaluation(eval_id: str, connection: psycopg.Connection = Depends(database)) -> dict:
         evaluation = ConsoleStore(connection).get_evaluation(eval_id)
         if evaluation is None:
             raise HTTPException(status_code=404, detail="evaluation not found")
+        if (evaluation["status"] == "FINISHED" and len(evaluation["model_versions"]) == 2 and
+                evaluation["trials_per_task"] == GATE3["old_task_trials"] and evaluation["step_budget"] == "official"
+                and evaluation["temperature"] == 0 and len(evaluation["task_set"]) == len(EVAL_TASKS)
+                and all(t["task_type"] == "android_world" for t in evaluation["task_set"])):
+            evaluation["daily_regression"] = RsiStore(connection).verdict(eval_id, *evaluation["model_versions"], daily=True)
         return evaluation
 
     add_device_routes(app, DeviceLab(current_settings, current_runtime, model_service))

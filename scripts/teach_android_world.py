@@ -24,10 +24,13 @@ sandbox (same seed, same initial state) and continue from where it stopped.
 """
 import argparse
 import dataclasses
+import fcntl
 import itertools
 import json
 import os
 import shutil
+import signal
+import sys
 import time
 import uuid
 import warnings
@@ -46,7 +49,7 @@ def emit(**payload) -> None:
     print(json.dumps(payload, ensure_ascii=False), flush=True)
 
 
-def observe(runtime, sandbox: str, attempts: int = 4) -> dict | None:
+def observe(runtime, sandbox: str, attempts: int = 4, *, optional: bool = False) -> dict | None:
     """A screenshot, retrying transient runtime errors (adb hiccup, screen bridge 503).
 
     Losing one of these used to end the session, and at the end of a solved episode it threw the whole
@@ -56,8 +59,11 @@ def observe(runtime, sandbox: str, attempts: int = 4) -> dict | None:
         try:
             return runtime.observe(sandbox)
         except RuntimeOperationError as exc:
-            emit(event="observe_failed", attempt=attempt + 1, error=str(exc)[:200])
+            # stdout is the command protocol: exactly one response, not one per retry.
+            print(f"{sandbox} observe {attempt + 1}/{attempts}: {exc}", file=sys.stderr, flush=True)
             if attempt + 1 == attempts:
+                if not optional:
+                    emit(event="observe_failed", attempt=attempts, error=str(exc)[:200])
                 return None
             time.sleep(2 * (attempt + 1))
     return None
@@ -89,16 +95,26 @@ def main(args) -> int:
             raise SystemExit(f"{out} already has a recording; use --resume or another seed")
         log.unlink(missing_ok=True)
         (out / "trajectory.jsonl").unlink(missing_ok=True)
-    runtime.create(sandbox)
+    def stop_bench(signum, _frame):
+        raise SystemExit(128 + signum)  # Unwind through runtime.destroy even during a blocked screenshot.
+
+    # Separate teacher processes otherwise can both see the same free /30 before
+    # either publishes its route. Only serialize VM creation, not task setup or steps.
+    runtime.config.state_dir.mkdir(parents=True, exist_ok=True)
+    with (runtime.config.state_dir / "teacher-create.lock").open("a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        runtime.create(sandbox)
     try:
+        if args.commands == Path("-"):
+            signal.signal(signal.SIGTERM, stop_bench)
         # Empty expected instruction: tasks whose goal is only decided during setup would fail the
         # runtime's match check, so the goal actually in effect is read back and used for every row.
         initialized = runtime.initialize_task(sandbox, "android_world", image, "")
         instruction = initialized.get("instruction") or instruction
         emit(event="ready", task=args.task, seed=args.seed, instruction=instruction, sandbox=sandbox)
-        # Opened read-write so the FIFO never reports EOF when a shell that wrote an action
-        # exits; otherwise the session would end after the first command.
-        commands = os.fdopen(os.open(args.commands, os.O_RDWR), "r", buffering=1)
+        # A dedicated bench pipe must see EOF if its parent dies. Hand-driven FIFOs
+        # stay open across the separate shell commands used to write each action.
+        commands = sys.stdin if args.commands == Path("-") else os.fdopen(os.open(args.commands, os.O_RDWR), "r")
         replayed = itertools.chain.from_iterable(
             ([json.dumps({"thought": r.get("thought", ""), "action": json.loads(r["conversations"][1]["content"])})]
              + (["mistake"] if r.get("mistake") else []))
@@ -107,20 +123,8 @@ def main(args) -> int:
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
-            is_replay = len(rows) < len(replay)
-            if is_replay:
-                time.sleep(3)  # Live steps had seconds between them; back-to-back replay taps land mid-transition.
-            observation = observe(runtime, sandbox)
-            if observation is None:
-                continue  # No screenshot, so no row to record; the teacher can look again.
-            source = urlsplit(observation["image_uri"])
-            frame = out / ("look.png" if line == "look" else f"{len(rows):03d}.png")
-            shutil.copyfile(unquote(source.path), frame)
-            if line == "look":
-                emit(event="look", step=len(rows), frame=str(frame))
-                continue
             if line == "quit":
-                emit(event="quit", frame=str(frame))
+                emit(event="quit")
                 return 1
             if line == "mistake":
                 if not rows:
@@ -131,6 +135,20 @@ def main(args) -> int:
                 if len(rows) >= len(replay):  # Mid-replay the log still holds steps rows has not reached.
                     _rewrite_log(log, rows)
                 emit(event="mistake", step=rows[-1]["step_id"])
+                continue
+            is_replay = len(rows) < len(replay)
+            if is_replay:
+                time.sleep(3)  # Live steps had seconds between them; back-to-back replay taps land mid-transition.
+            # Firecracker already retries each screen request four times. A wedged
+            # guest needs a fresh sandbox, not another queue of screencap processes.
+            observation = observe(runtime, sandbox, attempts=2 if args.commands == Path("-") else 4)
+            if observation is None:
+                continue  # No screenshot, so no row to record; the teacher can look again.
+            source = urlsplit(observation["image_uri"])
+            frame = out / ("look.png" if line == "look" else f"{len(rows):03d}.png")
+            shutil.copyfile(unquote(source.path), frame)
+            if line == "look":
+                emit(event="look", step=len(rows), frame=str(frame))
                 continue
             try:
                 action = json.loads(line)
@@ -170,12 +188,14 @@ def main(args) -> int:
                  reward=reward.get("total"), success=reward.get("success"))
             if result["done"]:
                 break
+        else:
+            return 1  # Driver disconnected, not a terminal action. Release the VM without another screenshot.
         # A trajectory whose last step is a marked mistake has no correction after it; drop that tail so
         # the file never ends on a wrong action.
         while rows and rows[-1].get("mistake"):
             rows.pop()
         solved = bool(rows and rows[-1]["reward"].get("success"))
-        final = observe(runtime, sandbox)
+        final = observe(runtime, sandbox, attempts=1, optional=True)
         if final is not None:  # Only a picture for the record; never worth losing the trajectory over.
             shutil.copyfile(unquote(urlsplit(final["image_uri"]).path), out / "final.png")
         if solved:
@@ -199,7 +219,7 @@ if __name__ == "__main__":
     parser.add_argument("--task", required=True)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--commands", type=Path, required=True, help="FIFO to read one JSON action per line")
+    parser.add_argument("--commands", type=Path, required=True, help="FIFO or - for the bench's stdin pipe")
     parser.add_argument("--rootfs", type=Path)
     parser.add_argument("--resume", action="store_true", help="replay <out>/<task>-<seed>/steps.jsonl first")
     raise SystemExit(main(parser.parse_args()))

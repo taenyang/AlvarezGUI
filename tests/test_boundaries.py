@@ -302,7 +302,7 @@ class BoundariesTest(unittest.TestCase):
             "/internal/v1/model/infer",
             {
                 "request_id": "request-1",
-                "model_version": "minicpm-fake",
+                "model_version": "fake-model",
                 "instruction": "buy",
                 "image_uri": "memory://screen",
             },
@@ -353,7 +353,7 @@ class BoundariesTest(unittest.TestCase):
             request = TrainingRunRequest(
                 algorithm="grpo", base_model="base-v1", dataset_version="dataset-v1",
                 environment_version="env", reward_version="reward",
-                config={"tasks": [{"task_type": "sokoban", "app_image": "android-sokoban-v1:train-000"}]})
+                config={"tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}]})
             # Same instant for both, which is what two concurrent submissions see.
             moment = datetime.now(timezone(timedelta(hours=8))).replace(microsecond=0)
             first = store._new_run_id(request, moment)

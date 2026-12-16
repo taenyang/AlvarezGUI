@@ -2,7 +2,6 @@ import json
 import unittest
 
 from alvarezgui.policy_output import OUTPUT_FORMATS, parse_policy_output, policy_instruction, retry_hint
-from alvarezgui.sokoban import ACTIONS
 
 
 class PolicyOutputTest(unittest.TestCase):
@@ -19,14 +18,15 @@ class PolicyOutputTest(unittest.TestCase):
             "Never output a key named action, an action list, parentheses, Markdown, or explanation."
         )
         self.assertEqual(policy_instruction("task"), expected)
-        self.assertEqual(OUTPUT_FORMATS, ("action-v1", "thought-action-v1"))
-        for removed in ("sokoban-plan-v1", "other"):
-            with self.subTest(removed=removed), self.assertRaises(ValueError):
-                policy_instruction("task", removed)
+        self.assertEqual(OUTPUT_FORMATS, ("action-v1", "thought-action-v1",
+                                          "desktop-action-v1", "desktop-thought-action-v1"))
+        with self.assertRaises(ValueError):
+            policy_instruction("task", "unknown")
 
     def test_whole_json_and_strict_action_validation(self):
-        raw = json.dumps(ACTIONS["left"])
-        self.assertEqual(parse_policy_output(" \n" + raw + "\n"), ACTIONS["left"])
+        action = {"type": "tap", "x": 300, "y": 400}
+        raw = json.dumps(action)
+        self.assertEqual(parse_policy_output(" \n" + raw + "\n"), action)
         for invalid in (
             "Answer: " + raw, "```json\n" + raw + "\n```", raw + " trailing", raw + raw,
             '[{"type":"back"}]', '{"type":"back","type":"back"}',
@@ -38,13 +38,10 @@ class PolicyOutputTest(unittest.TestCase):
         ):
             with self.subTest(raw=invalid), self.assertRaises(ValueError):
                 parse_policy_output(invalid)
-        for removed in ("sokoban-plan-v1", "unknown"):
-            with self.subTest(removed=removed), self.assertRaises(ValueError):
-                parse_policy_output(raw, removed)
-        plan = {"board": ["########"] * 6, "decision": {"direction": "left", "effect": "move"},
-                "expected_next_state": {"player": [1, 1], "box": [2, 2]}, "action": ACTIONS["left"]}
-        with self.assertRaises(ValueError):  # a plan-shaped output is no longer accepted as an action
-            parse_policy_output(json.dumps(plan))
+        with self.assertRaises(ValueError):
+            parse_policy_output(raw, "unknown")
+        with self.assertRaises(ValueError):
+            parse_policy_output(json.dumps({"action": action}))
 
 
 class RetryHintTest(unittest.TestCase):
@@ -137,3 +134,64 @@ class ThoughtActionFormatTest(unittest.TestCase):
         self.assertEqual(format_history_action({"type": "tap", "x": 1, "y": 2}), '{"type":"tap","x":1,"y":2}')
 
 
+class ActionSpaceProtocolTest(unittest.TestCase):
+    """The desktop formats are a separate protocol; adding them must not move the phone one."""
+
+    def test_android_prompts_are_byte_identical_to_the_trained_checkpoints(self):
+        import hashlib
+
+        from alvarezgui.policy_output import POLICY_SUFFIXES
+
+        # sha256 of the suffixes every existing checkpoint and dataset row was built with.
+        self.assertEqual(hashlib.sha256(POLICY_SUFFIXES["action-v1"].encode()).hexdigest(),
+                         "dec3d8df8c09198d4f43a74ba8dc7e952347dbcc366c5e1f97fdac163972a399")
+        self.assertEqual(hashlib.sha256(POLICY_SUFFIXES["thought-action-v1"].encode()).hexdigest(),
+                         "dc204404142e24344da25871603dbc46aff9f59fb04bbc91c7811549bf357d56")
+
+    def test_each_format_accepts_only_its_own_action_space(self):
+        desktop_only = ['{"type":"double_click","x":1,"y":2}', '{"type":"right_click","x":1,"y":2}',
+                        '{"type":"scroll","x":1,"y":2,"dy":3}', '{"type":"hotkey","keys":["ctrl","s"]}']
+        android_only = ['{"type":"back"}', '{"type":"home"}', '{"type":"long_press","x":1,"y":2}']
+        for raw in desktop_only:
+            parse_policy_output(raw, "desktop-action-v1")
+            with self.assertRaises(ValueError):
+                parse_policy_output(raw, "action-v1")
+        for raw in android_only:
+            parse_policy_output(raw, "action-v1")
+            with self.assertRaises(ValueError):
+                parse_policy_output(raw, "desktop-action-v1")
+        for shared in ('{"type":"tap","x":1,"y":2}', '{"type":"enter"}', '{"type":"terminate","reason":"done"}'):
+            parse_policy_output(shared, "action-v1")
+            parse_policy_output(shared, "desktop-action-v1")
+
+    def test_desktop_thought_format_requires_a_thought_like_its_phone_twin(self):
+        parse_policy_output('{"thought":"Save.","type":"hotkey","keys":["ctrl","s"]}', "desktop-thought-action-v1")
+        with self.assertRaises(ValueError):
+            parse_policy_output('{"type":"hotkey","keys":["ctrl","s"]}', "desktop-thought-action-v1")
+        with self.assertRaises(ValueError):
+            parse_policy_output('{"thought":"Save.","type":"hotkey","keys":["ctrl","s"]}', "desktop-action-v1")
+
+    def test_desktop_prompt_lists_every_desktop_action_and_no_phone_one(self):
+        from alvarezgui.action import DESKTOP_ACTIONS
+
+        for fmt in ("desktop-action-v1", "desktop-thought-action-v1"):
+            prompt = policy_instruction("Open the file.", fmt)
+            for name in DESKTOP_ACTIONS:
+                self.assertIn(f'"type":"{name}"', prompt, (fmt, name))
+            for name in ("back", "home", "long_press"):
+                self.assertNotIn(f'"type":"{name}"', prompt, (fmt, name))
+
+    def test_history_renders_in_the_formats_action_space(self):
+        prompt = policy_instruction("Open it.", "desktop-action-v1", [{"type": "double_click", "x": 3, "y": 4}])
+        self.assertIn('{"type":"double_click","x":3,"y":4}', prompt)
+        with self.assertRaises(ValueError):  # A phone row can never carry a desktop step.
+            policy_instruction("Open it.", "action-v1", [{"type": "double_click", "x": 3, "y": 4}])
+
+    def test_task_type_picks_the_action_space_and_format(self):
+        from alvarezgui.policy_output import action_space_for, format_for
+
+        self.assertEqual(action_space_for("osworld"), "desktop")
+        self.assertEqual(action_space_for("android_world"), "android")
+        self.assertEqual(format_for("desktop", False), "desktop-action-v1")
+        self.assertEqual(format_for("desktop", True), "desktop-thought-action-v1")
+        self.assertEqual(format_for("android", True), "thought-action-v1")

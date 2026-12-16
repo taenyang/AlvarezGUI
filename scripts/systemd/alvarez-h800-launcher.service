@@ -7,7 +7,8 @@ WorkingDirectory=/home/github/AlvarezGUI
 EnvironmentFile=/home/github/AlvarezGUI/var/platform.env
 ExecStart=/home/github/AlvarezGUI/.venv/bin/python -m alvarezgui.h800_launcher serve \
     --control-plane-url http://127.0.0.1:8600 --kubeconfig /home/github/h800.yaml \
-    --template-deployment ainf-run-data-cleaning-kbench-20261118-t141
+    --template-deployment ainf-run-data-cleaning-kbench-20261118-t141 \
+    --kubeconfig /home/github/h800-2.yaml --template-deployment alvarez-template
 Restart=on-failure
 RestartSec=10
 

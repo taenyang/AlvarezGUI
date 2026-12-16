@@ -23,6 +23,9 @@ class InferenceRequest(BaseModel):
     seed: int | None = None
     max_tokens: int | None = Field(default=None, ge=1, le=4_096)
     timeout_ms: int = Field(default=30_000, ge=1, le=300_000)
+    # Which device the screenshot is from. A base model is prompted in that space's format; a fine-tuned
+    # checkpoint must have been trained on it (serving refuses the mismatch instead of mis-acting).
+    action_space: Literal["android", "desktop"] = "android"
 
 
 class InferenceResponse(BaseModel):
@@ -31,7 +34,7 @@ class InferenceResponse(BaseModel):
     raw_output: str
     model_version: str
     latency_ms: int = Field(ge=0)
-    output_format: Literal["action-v1", "thought-action-v1"] = "action-v1"
+    output_format: Literal["action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1"] = "action-v1"
     # Mean per-token entropy (nats) of the distribution each output token was sampled from.
     entropy: float | None = Field(default=None, ge=0)
 
@@ -66,7 +69,7 @@ class ModelService(Protocol):
 
 @dataclass(slots=True)
 class FakeModelService:
-    """Deterministic model boundary used until MiniCPM-V is deployed."""
+    """Deterministic model boundary for tests and local runs without a model service."""
 
     supported_versions: set[str] | None = None
 

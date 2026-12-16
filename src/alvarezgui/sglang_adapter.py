@@ -31,7 +31,8 @@ from alvarezgui.model_service import (PolicyModelService, _parse_action, _read_i
                                         check_coordinate_space, serve)
 from alvarezgui.model import InferenceRequest, InferenceResponse, InvalidActionOutputError, ModelVersionNotFoundError
 from alvarezgui.model_families import model_family
-from alvarezgui.policy_output import (MAX_TOKENS, history_steps, policy_history_outcomes, policy_instruction, recent)
+from alvarezgui.policy_output import (FORMAT_ACTION_SPACES, MAX_TOKENS, THOUGHT_FORMATS, format_for, history_steps,
+                                      policy_history_outcomes, policy_instruction, recent)
 
 TOP_LOGPROBS = 20  # OpenAI-compatible maximum.
 HF_MEMORY = 0.05  # Share of an 80 GB H800 a 1B HF model takes (~4 GB).
@@ -69,16 +70,19 @@ class SglangService:
         if output_format and policy.get("output_format", output_format) != output_format:
             raise ValueError(f"{version} was trained on {policy['output_format']}; cannot serve {output_format}")
         self.output_format = output_format or policy.get("output_format", "action-v1")
-        self.visual_views = policy.get("visual_views", "full")
+        # A base model learns its format from the prompt, so it serves both action spaces in its family;
+        # a trained checkpoint serves only the one it learned.
+        self.trained = "output_format" in policy
+        if policy.get("visual_views", "full") != "full":
+            raise ValueError("unsupported checkpoint visual views")
         self.history_steps = history_steps(policy)
         self.history_outcomes = policy_history_outcomes(policy)
-        self.max_tokens = policy.get("max_tokens", MAX_TOKENS[self.output_format])
+        self.max_tokens = policy.get("max_tokens")
         # Chat template arguments are per architecture (MiniCPM-V: downsample_mode, max_slice_nums; Qwen3-VL: none).
         self.family = model_family(SimpleNamespace(**json.loads((Path(path) / "config.json").read_text())))
         # transformers' generate() reads the checkpoint's generation_config.json (these models ship
         # top_k=20, top_p=0.95); sglang's server defaults are top_k=-1, top_p=1.0. Sending the file's
-        # values keeps both backends sampling the same distribution — without them the same request
-        # gave 33.9% vs 12.5% invalid formats at temperature 1.0 (WORKLOG 11-27).
+        # values keeps both backends sampling the same distribution.
         generation = Path(path) / "generation_config.json"
         tuned = json.loads(generation.read_text()) if generation.is_file() else {}
         self.top_p: float | None = tuned.get("top_p")
@@ -92,20 +96,25 @@ class SglangService:
                 "requests": self.requests, "rejected_outputs": self.rejected,
                 "latency_p50_ms": latencies[len(latencies) // 2] if latencies else None}
 
-    def body(self, request: InferenceRequest) -> dict[str, Any]:
-        image = _read_image(request.image_uri, request.timeout_ms / 1000)
-        images = [image]
-        if self.visual_views == "full+board-crop":
-            from alvarezgui.policy_training import _board_crop_image
+    def format_for(self, request: InferenceRequest) -> str:
+        if FORMAT_ACTION_SPACES[self.output_format] == request.action_space:
+            return self.output_format
+        if self.trained:  # A wiring error, not a model output: serving answers 400, never a retry.
+            raise ValueError(f"{self.version} was trained on {self.output_format}; it cannot act in the "
+                             f"{request.action_space} action space")
+        return format_for(request.action_space, self.output_format in THOUGHT_FORMATS)
 
-            images.append(_board_crop_image(image))
-        content: list[dict[str, Any]] = [{"type": "image_url", "image_url": {"url": _data_uri(value)}} for value in images]
+    def body(self, request: InferenceRequest) -> dict[str, Any]:
+        output_format = self.format_for(request)
+        image = _read_image(request.image_uri, request.timeout_ms / 1000)
+        content: list[dict[str, Any]] = [{"type": "image_url", "image_url": {"url": _data_uri(image)}}]
         history = recent(request.history, self.history_steps)
         content.append({"type": "text",
-                        "text": policy_instruction(request.instruction, self.output_format, history, request.hint,
+                        "text": policy_instruction(request.instruction, output_format, history, request.hint,
                                                   history_outcomes=self.history_outcomes)})
         body = {"model": "default", "messages": [{"role": "user", "content": content}],
-                "temperature": request.temperature, "max_tokens": request.max_tokens or self.max_tokens,
+                "temperature": request.temperature,
+                "max_tokens": request.max_tokens or self.max_tokens or MAX_TOKENS[output_format],
                 "logprobs": True, "top_logprobs": TOP_LOGPROBS,
                 "chat_template_kwargs": self.family.chat_template_kwargs}
         if request.temperature > 0:  # Sampling knobs mean nothing under greedy decoding.
@@ -121,6 +130,7 @@ class SglangService:
         started = time.monotonic()
         if request.model_version != self.version:
             raise ModelVersionNotFoundError(request.model_version)
+        output_format = self.format_for(request)
         http = Request(f"{self.url}/v1/chat/completions", data=json.dumps(self.body(request)).encode(),
                        headers={"Content-Type": "application/json"}, method="POST")
         remaining = request.timeout_ms / 1000 - (time.monotonic() - started)
@@ -133,18 +143,18 @@ class SglangService:
         entropy = topk_entropy([token.get("top_logprobs") or [] for token in tokens])
         self.requests += 1
         try:
-            action = _parse_action(raw_output, self.output_format)
+            action = _parse_action(raw_output, output_format)
         except (InvalidActionOutputError, ValueError, TypeError) as exc:
             self.rejected += 1
             raise InvalidActionOutputError(
-                f"invalid {self.output_format} output; raw_output_preview={raw_output[:160]!r}",
-                raw_output=raw_output[:16000], output_format=self.output_format,
+                f"invalid {output_format} output; raw_output_preview={raw_output[:160]!r}",
+                raw_output=raw_output[:16000], output_format=output_format,
             ) from exc
         latency_ms = max(0, round((time.monotonic() - started) * 1000))
         self.latencies.append(latency_ms)
         return InferenceResponse(request_id=request.request_id, action=action, raw_output=raw_output,
                                  model_version=self.version, latency_ms=latency_ms,
-                                 output_format=self.output_format, entropy=entropy)
+                                 output_format=output_format, entropy=entropy)
 
 
 def _reserved_ports() -> set[int]:

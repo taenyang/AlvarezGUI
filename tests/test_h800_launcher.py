@@ -118,7 +118,7 @@ class H800LauncherTest(unittest.TestCase):
         import re
         hex_id = "run_705cf1b36f1b46c1a54324a527a12415"
         self.assertEqual(H800Launcher.deployment_name(hex_id, "round-3"), "alvarez-train-705cf1b36f1b-3")
-        readable = [H800Launcher.deployment_name(f"run_dr_grpo_sokoban-train_20261126-16532{i}") for i in range(2)]
+        readable = [H800Launcher.deployment_name(f"run_dr_grpo_android-world-train_20261126-16532{i}") for i in range(2)]
         self.assertNotEqual(*readable)
         for name in readable:
             self.assertRegex(name, r"^alvarez-train-[0-9a-f]{12}$")
@@ -261,7 +261,7 @@ class H800LauncherTest(unittest.TestCase):
             (model / "model.safetensors").write_bytes(b"")
             run = {"run_id": "run_abc", "algorithm": "grpo", "base_model": "base", "dataset_version": None,
                    "base_model_checkpoint_uri": "file:///home/alvarez-models/M",
-                   "config": {"rounds": 3, "temperature": 0.7, "tasks": [{"task_type": "sokoban", "app_image": "a"}]}}
+                   "config": {"rounds": 3, "temperature": 0.7, "tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}]}}
             claims, calls = iter([{"run": run}]), []
 
             def call(method, path, body=None, *args, **kwargs):
@@ -321,6 +321,7 @@ class H800LauncherTest(unittest.TestCase):
             self.assertEqual(endpoints()[-1], {"endpoint": None, "token": None})
             spec = json.loads((run_dir / "round-0/spec.json").read_text())
             self.assertEqual((spec["base_model"], spec["step_offset"]), (str(root / "alvarez-models/M"), 0))
+            self.assertEqual(spec["policy_round"], 0)
             self.assertEqual(spec["sampling_temperature"], 0.7)
             self.assertEqual(list(launcher.deployments), ["alvarez-train-abc-0"])
             self.assertIn(str(run_dir / "src"), (run_dir / "round-0/pod.sh").read_text())
@@ -333,6 +334,7 @@ class H800LauncherTest(unittest.TestCase):
             serve_round(2, "abc-r0")
             launcher.tick()
             spec = json.loads((run_dir / "round-2/spec.json").read_text())
+            self.assertEqual(spec["policy_round"], 2)
             self.assertEqual((spec["base_model"], spec["step_offset"]),
                              (str(root / "alvarez-checkpoints/run_abc/round-0"), 5))
             self.assertEqual(list(launcher.deployments), ["alvarez-train-abc-2"])
@@ -355,7 +357,7 @@ class H800LauncherTest(unittest.TestCase):
             (model / "model.safetensors").write_bytes(b"")
             run = {"run_id": "run_abc", "algorithm": "grpo", "base_model": "base", "dataset_version": None,
                    "base_model_checkpoint_uri": "file:///home/alvarez-models/M",
-                   "config": {"rounds": 2, "temperature": 1.0, "tasks": [{"task_type": "sokoban", "app_image": "a"}]}}
+                   "config": {"rounds": 2, "temperature": 1.0, "tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}]}}
             claims, calls = iter([{"run": run}]), []
 
             def call(method, path, body=None, *args, **kwargs):
@@ -505,6 +507,68 @@ class H800LauncherTest(unittest.TestCase):
             self.assertEqual((run_dir / "DONE").read_text(), "control plane status DELETED\n")
             launcher.agent.finish.assert_not_called()
 
+    def test_lora_sft_stages_original_adapter_but_keeps_full_base_and_eval_baseline(self) -> None:
+        from unittest.mock import patch
+        from alvarezgui.h800_launcher import run_pod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            launcher = FakeLauncher(root, root / "gpu", MagicMock())
+            backbone, source, merged = (root / name for name in ("Qwen", "original", "custom-merge"))
+            for path in (backbone, source, merged):
+                path.mkdir()
+            (backbone / "model.safetensors").touch()
+            (merged / "model.safetensors").touch()
+            (merged / "policy_config.json").write_text(json.dumps({"merged_from": str(source)}))
+            (source / "adapter_config.json").write_text(json.dumps({
+                "peft_type": "LORA", "base_model_name_or_path": str(backbone)}))
+            (source / "adapter_model.safetensors").touch()
+            dataset = root / "data.jsonl"
+            image = root / "frame.png"
+            image.touch()
+            dataset.write_text(json.dumps({"image": str(image)}) + "\n")
+            run = {"run_id": "r", "algorithm": "sft", "base_model": "custom-merge",
+                   "base_model_checkpoint_uri": merged.as_uri(), "dataset_source": dataset.as_uri(),
+                   "continuation_adapter": {"version": "original", "checkpoint_uri": source.as_uri()},
+                   "config": {"finetuning_method": "lora", "train_merger_mlp": True,
+                              "eval_baseline": "custom-merge", "learning_rate": 2e-5, "epochs": 1,
+                              "gradient_accumulation": 32, "clip_epsilon": .2, "group_size": 8}}
+            work = root / "run"
+            work.mkdir()
+            launcher.stage(run, work)
+            spec = json.loads((work / "spec.json").read_text())
+            self.assertEqual(spec["run"]["config"]["eval_baseline"], "custom-merge")
+            self.assertEqual(spec["run"]["base_model"], "custom-merge")
+            with patch("alvarezgui.policy_training.load_dataset", return_value=[{}]), \
+                    patch("alvarezgui.policy_training.train", return_value={}) as train:
+                run_pod(work)
+            self.assertEqual(train.call_args.args[1], str(merged))
+            self.assertEqual(train.call_args.kwargs["continuation_adapter"], str(source))
+            self.assertTrue(train.call_args.kwargs["train_merger_mlp"])
+            with self.assertRaisesRegex(ValueError, "missing registered"):
+                launcher.continuation_adapter({}, merged)
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                launcher.continuation_adapter({"continuation_adapter": {"checkpoint_uri": backbone.as_uri()}}, merged)
+            (source / "adapter_model.safetensors").unlink()
+            with self.assertRaisesRegex(ValueError, "missing LoRA"):
+                launcher.continuation_adapter(run, merged)
+
+    def test_unmarked_adapter_files_cannot_be_staged_for_training_or_evaluation(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory, "cfs")
+            model = root / "alvarez-checkpoints/adapter"
+            model.mkdir(parents=True)
+            (model / "adapter_config.json").write_text("{}")
+            launcher = FakeLauncher(root, Path(directory, "gpu"), MagicMock())
+            with self.assertRaisesRegex(ValueError, "full weights"):
+                launcher.training_base({"base_model_checkpoint_uri": model.as_uri()})
+            launcher.serving_model = MagicMock(return_value=model)
+            launcher.serving_failed = MagicMock()
+            with self.assertLogs(level="ERROR"):
+                launcher.start_serving({"eval_id": "eval_a", "model_versions": ["a"]})
+            self.assertIn("full weights", launcher.serving_failed.call_args.args[2])
+            self.assertFalse(launcher.deployments)
+
     def test_h800_evaluation_serving_publishes_endpoint_and_cleans_up(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root, serving = Path(directory, "cfs"), Path(directory, "gpu")
@@ -513,14 +577,11 @@ class H800LauncherTest(unittest.TestCase):
             (root / "alvarez-runs/run_x/run.json").write_text("{}")
             (root / "alvarez-runs/run_x/DONE").write_text("succeeded\n")
             (root / "alvarez-checkpoints/run_x/final").mkdir(parents=True)
-            base = root / "alvarez-models/M"
-            base.mkdir(parents=True)
-            (base / "config.json").write_text("{}")
-            (base / "model.safetensors").write_bytes(b"")  # tensor_parallel_size sizes the adapter by its base
             candidate = root / "alvarez-checkpoints/cand"
             candidate.mkdir(parents=True)
             (candidate / ".alvarez-synced").write_text("/home/alvarez-checkpoints/cand")
-            (candidate / "adapter_config.json").write_text(json.dumps({"base_model_name_or_path": "/home/alvarez-models/M"}))
+            (candidate / "config.json").write_text("{}")
+            (candidate / "model.safetensors").write_bytes(b"weights")
             uris = {"trained": "file:///home/alvarez-checkpoints/run_x/final",
                     "cand": "file:///home/alvarez-checkpoints/cand", "remote": "s3://bucket/model"}
             active, calls = [{"eval_id": "eval_1", "model_versions": ["trained", "cand"], "model_endpoint": None}], []
@@ -545,8 +606,6 @@ class H800LauncherTest(unittest.TestCase):
             self.assertEqual([json.loads((d / "spec.json").read_text())["models"] for d in (trained, cand)], [
                 {"trained": {"path": str(root / "alvarez-checkpoints/run_x/final"), "backend": "hf"}},
                 {"cand": {"path": str(root / "alvarez-checkpoints/cand"), "backend": "hf"}}])
-            staged = json.loads((root / "alvarez-checkpoints/cand/adapter_config.json").read_text())
-            self.assertEqual(staged["base_model_name_or_path"], str(root / "alvarez-models/M"))
             self.assertEqual((trained / "token").stat().st_mode & 0o777, 0o600)
             self.assertEqual(sorted(launcher.deployments), ["alvarez-eval-1-m0", "alvarez-eval-1-m1"])
             self.assertEqual(launcher.deployments["alvarez-eval-1-m0"]["metadata"]["labels"]["alvarez-run"], "eval_1")

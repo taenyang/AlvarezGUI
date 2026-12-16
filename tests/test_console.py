@@ -119,6 +119,103 @@ class ConsoleApiTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.redis.delete(self.stream)
 
+    def test_rsi_review_frames_and_spot_check(self) -> None:
+        round_id = "rsi_" + uuid.uuid4().hex[:16]
+        with tempfile.TemporaryDirectory() as tmp:
+            app = create_app(self.settings.model_copy(update={"data_dir": Path(tmp)}))
+            work = Path(tmp, "rsi", round_id)
+            episode = work / "recording" / "claude-opus-5-5" / "TaskA-7"
+            episode.mkdir(parents=True)
+            (episode / "000.png").write_bytes(b"\x89PNG frame")
+            outside = Path(tmp, "secret.png")
+            outside.write_bytes(b"secret")
+            rows = [{"episode_id": "TaskA:7", "step_id": 0, "image": str(episode / "000.png"), "thought": "t0",
+                     "conversations": [{"role": "user", "content": "i"}, {"role": "assistant", "content": "{}"}]},
+                    {"episode_id": "TaskA:7", "step_id": 1, "image": str(outside), "thought": "t1",
+                     "conversations": [{"role": "user", "content": "i"}, {"role": "assistant", "content": "{}"}]}]
+            (episode / "trajectory.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
+            from alvarezgui.rsi import STAGE_VERSIONS
+            (work / "gate2.json").write_text(json.dumps({"stage_versions": STAGE_VERSIONS,
+                "proposed": {"TaskA:7": {"recovery": True}}, "joint": {"TaskA": {"fingerprint": "abc"}},
+                "episodes": {"TaskA:7": {"verdict": "fix", "mistakes": [0]}}}))
+            with connect(self.settings) as connection:
+                connection.execute("INSERT INTO rsi_rounds (round_id, base_version, status) VALUES (%s, 'base-v1', 'REVIEWED')",
+                                   (round_id,))
+            try:
+                base = f"/api/v1/rsi/rounds/{round_id}"
+                status, _, body = call(app, "GET", f"{base}/episodes/TaskA:7", headers=bearer())
+                self.assertEqual((status, [s["thought"] for s in json.loads(body)]), (200, ["t0", "t1"]))
+                self.assertEqual(call(app, "GET", f"{base}/episodes/TaskA:7/frames/0", headers=bearer())[2], b"\x89PNG frame")
+                # A trajectory row pointing outside the round's recording is not served.
+                self.assertEqual(call(app, "GET", f"{base}/episodes/TaskA:7/frames/1", headers=bearer())[0], 404)
+                self.assertEqual(call(app, "GET", "/api/v1/rsi/rounds/..%2F..%2Fetc/review", headers=bearer())[0], 404)
+                check = f"{base}/episodes/TaskA:7/checked"
+                self.assertEqual(call(app, "POST", check, {"fingerprint": "outdated"}, bearer())[0], 409)
+                self.assertEqual(call(app, "POST", check, {"fingerprint": "abc"}, bearer())[0], 200)
+                self.assertEqual(json.loads((work / "gate2.json").read_text())["spot_checks"], {"TaskA:7": "abc"})
+                self.assertEqual(call(app, "PUT", f"{base}/review", {"TaskA:7": "maybe"}, bearer())[0], 422)
+                self.assertEqual(call(app, "PUT", f"{base}/review", {"TaskA:7": "reject"}, bearer())[0], 200)
+                self.assertEqual(json.loads((work / "gate2.json").read_text())["episodes"]["TaskA:7"]["human"], "reject")
+                self.assertFalse(json.loads((work / "gate2.json").read_text())["spot_checks"])
+                self.assertEqual(call(app, "POST", check, {"fingerprint": "abc"}, bearer())[0], 409)
+                call(app, "PUT", f"{base}/review", {"TaskA:7": None}, bearer())
+                self.assertNotIn("human", json.loads((work / "gate2.json").read_text())["episodes"]["TaskA:7"])
+            finally:
+                with connect(self.settings) as connection:
+                    connection.execute("DELETE FROM rsi_rounds WHERE round_id = %s", (round_id,))
+
+    def test_rsi_invalid_pair_reruns_then_promotes_only_once(self) -> None:
+        from alvarezgui.rsi import EVAL_TASKS, GATE3, POLICY
+        rid = "rsi_" + uuid.uuid4().hex[:16]
+        url = f"/api/v1/rsi/rounds/{rid}"
+        def post(step):
+            status, _, payload = call(self.app, "POST", f"{url}/{step}", headers=bearer())
+            return status, json.loads(payload)
+
+        with connect(self.settings) as db:
+            db.execute("INSERT INTO rsi_rounds (round_id, base_version, model_version, status, eval_id) "
+                       "VALUES (%s, 'base-v1', 'grpo-v1', 'EVALUATING', 'missing')", (rid,))
+        try:
+            with patch.dict(POLICY, initial_champion="base-v1"):
+                status, invalid = post("verdict")
+                self.assertEqual((status, invalid["status"]), (200, "EVALUATING"))
+                self.assertTrue(invalid["decision"]["invalid"])
+                status, rerun = post("reevaluate")
+                self.assertEqual(status, 200, rerun)
+                self.assertEqual(rerun["diagnosis"]["invalid_evaluations"][0]["eval_id"], "missing")
+                self.assertEqual(post("reevaluate")[0], 409)
+                self.assertEqual(post("verdict")[0], 409)
+                with connect(self.settings) as db:
+                    result = db.execute("UPDATE tasks SET status = CASE WHEN policy_version = 'grpo-v1' "
+                                        "THEN 'SUCCEEDED' ELSE 'FAILED' END WHERE eval_id = %s", (rerun["eval_id"],))
+                    self.assertEqual(result.rowcount, 2 * len(EVAL_TASKS) * GATE3["eval_trials"])
+                    db.execute("UPDATE episodes e SET status = t.status, result = jsonb_build_object('final_reward', "
+                               "jsonb_build_object('success', t.status = 'SUCCEEDED')) FROM tasks t "
+                               "WHERE e.task_id = t.task_id AND t.eval_id = %s", (rerun["eval_id"],))
+                    db.execute("UPDATE tasks SET status = 'CANCELED' WHERE eval_id = %s AND app_image = %s AND seed = 0",
+                               (rerun["eval_id"], EVAL_TASKS[0]["app_image"]))
+                with patch.dict(GATE3, infra_batch_trials=2):
+                    status, suspended = post("verdict")
+                    self.assertTrue(suspended["decision"]["infra_warning"])
+                    self.assertEqual(suspended["status"], "EVALUATING")
+                    status, final = post("verdict?infra_checked=true")
+                self.assertEqual((status, final["status"]), (200, "PROMOTED"), final["decision"]["reasons"])
+                self.assertEqual(final["decision"]["tasks"]["compared"], len(EVAL_TASKS) - 1)
+                self.assertEqual(post("verdict")[0], 409)
+                champion = json.loads(call(self.app, "GET", "/api/v1/rsi/champion", headers=bearer())[2])
+                self.assertEqual(champion["version"], "grpo-v1")
+                self.assertEqual(call(self.app, "DELETE", url, headers=bearer())[0], 409)
+                # A non-champion base is allowed and becomes an experiment round: the verdict never promotes it.
+                body = {"base_version": "base-v1", "prev_eval_id": rerun["eval_id"], "auto_diagnose": False}
+                status, _, payload = call(self.app, "POST", "/api/v1/rsi/rounds", body, bearer())
+                self.assertEqual(status, 201, payload)
+                extra = json.loads(payload)["round_id"]
+                with connect(self.settings) as db:
+                    db.execute("DELETE FROM rsi_rounds WHERE round_id = %s", (extra,))
+        finally:
+            with connect(self.settings) as db:
+                db.execute("DELETE FROM rsi_rounds WHERE round_id = %s", (rid,))
+
     def test_task_creation_shares_model_version_read_lock(self) -> None:
         request = TaskCreateRequest(task_type="shopping", instruction="i", app_image="android-shop-v1",
                                     policy_version="base-v1", max_steps=1)
@@ -198,6 +295,9 @@ class ConsoleApiTest(unittest.TestCase):
         self.assertEqual(call(self.app, "DELETE", "/api/v1/model-versions/grpo-v1")[0], 401)
         self.assertEqual(call(self.app, "POST", "/internal/v1/training/claim")[0], 401)
         self.assertEqual(call(self.app, "GET", "/console/login")[0], 200)
+        # Login page assets must load without a session (e.g. stale cookie after restart).
+        self.assertEqual(call(self.app, "GET", "/console/static/theme.js")[0], 200)
+        self.assertEqual(call(self.app, "GET", "/console/static/app.js")[0], 303)
 
         form = {"Content-Type": "application/x-www-form-urlencoded"}
         status, headers, _ = call(self.app, "POST", "/console/login", urlencode({"password": "nope"}).encode(), form)
@@ -381,13 +481,13 @@ class ConsoleApiTest(unittest.TestCase):
         self.assertEqual(call(self.app, "POST", "/api/v1/training/runs", grpo, bearer(**{"Idempotency-Key": "grpo"}))[0], 201)
         self.assertEqual(claim()["algorithm"], "grpo")
 
-    def test_dataset_rows_images_and_task_set_boards_are_browsable(self) -> None:
+    def test_dataset_rows_images_and_task_details_are_browsable(self) -> None:
         png = b"\x89PNG\r\n\x1a\n" + b"".join(
             len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
             for kind, data in ((b"IHDR", b"\x00\x00\x00\x01\x00\x00\x00\x01\x08\x00\x00\x00\x00"), (b"IDAT", b"x"), (b"IEND", b"")))
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "0.png").write_bytes(png)
-            rows = [{"id": f"r{i}", "image": f"{tmp}/0.png", "conversations": [], "board": ["#"]} for i in range(3)]
+            rows = [{"id": f"r{i}", "image": f"{tmp}/0.png", "conversations": []} for i in range(3)]
             (Path(tmp) / "train.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
             with connect(self.settings) as connection:
                 RegistryStore(connection).register_dataset(DatasetRequest(
@@ -405,9 +505,53 @@ class ConsoleApiTest(unittest.TestCase):
         policy = json.loads(call(self.app, "GET", "/api/v1/teacher-data-policy", headers=bearer())[2])
         self.assertEqual([s["key"] for s in policy["stages"]], ["record", "gate1", "gate2", "assemble", "gate3"])
         self.assertEqual(call(self.app, "GET", "/api/v1/datasets/missing/rows", headers=bearer())[0], 404)
-        task_set = json.loads(call(self.app, "GET", "/api/v1/task-sets/sokoban-eval", headers=bearer())[2])
-        self.assertEqual(len(task_set["tasks"]), 16)  # validation + test levels
-        self.assertEqual(len(task_set["tasks"][0]["board"]), 6)
+        task_set = json.loads(call(self.app, "GET", "/api/v1/task-sets/android_world-eval", headers=bearer())[2])
+        self.assertEqual(len(task_set["tasks"]), 95)
+        self.assertTrue(all(task["task_type"] == "android_world" for task in task_set["tasks"]))
+
+    def test_task_set_detail_shows_task_images_through_the_control_plane(self) -> None:
+        from alvarezgui.node_agent.android_tasks import TASK_SETS
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks = Path(tmp, "tasks", "domain")
+            tasks.mkdir(parents=True)
+            (tasks / "task1.json").write_text(json.dumps({
+                "instruction": "Set the image to Palette-Based.",
+                "config": [{"type": "download", "parameters": {"files": [
+                    {"url": "https://huggingface.co/x/computer.png", "path": "/home/user/computer.png"},
+                    {"url": "https://huggingface.co/x/notes.txt", "path": "/home/user/notes.txt"}]}}],
+                "evaluator": {"func": "exact_match", "result": "a", "expected": "b"}}))
+            # Same variable the runtime reads (osworld_tasks.tasks_dir), so the console shows what runs.
+            env = patch.dict("os.environ", {"ALVAREZ_OSWORLD_TASKS_DIR": str(tasks.parent)})
+            env.start()
+            self.addCleanup(env.stop)
+            app = create_app(self.settings.model_copy(update={"data_dir": Path(tmp, "data")}))
+            TASK_SETS["osworld-images-test"] = {"label": "图", "purpose": "eval", "tasks": [
+                {"task_type": "osworld", "app_image": "osworld:domain/task1"}]}
+            self.addCleanup(TASK_SETS.pop, "osworld-images-test", None)
+            detail = json.loads(call(app, "GET", "/api/v1/task-sets/osworld-images-test", headers=bearer())[2])
+            self.assertEqual(detail["tasks"][0]["instruction"], "Set the image to Palette-Based.")
+            self.assertEqual(detail["tasks"][0]["images"], ["https://huggingface.co/x/computer.png"])
+
+            png = b"\x89PNG\r\n\x1a\n"
+            response = MagicMock()
+            response.__enter__.return_value.read.return_value = png
+            opener = MagicMock()
+            opener.open.return_value = response
+            with patch("alvarezgui.app.build_opener", return_value=opener):
+                status, headers, payload = call(
+                    app, "GET", "/api/v1/task-sets/osworld-images-test/tasks/0/images/0", headers=bearer())
+            self.assertEqual((status, payload, headers["content-type"]), (200, png, "image/png"))
+            opener.open.assert_called_once_with("https://huggingface.co/x/computer.png", timeout=30)
+            # Cached: a second request is served without touching the network.
+            opener.open.reset_mock()
+            self.assertEqual(call(app, "GET", "/api/v1/task-sets/osworld-images-test/tasks/0/images/0",
+                                  headers=bearer())[0], 200)
+            opener.open.assert_not_called()
+            self.assertEqual(call(app, "GET", "/api/v1/task-sets/osworld-images-test/tasks/1/images/0",
+                                  headers=bearer())[0], 404)
+            self.assertEqual(call(app, "GET", "/api/v1/task-sets/osworld-images-test/tasks/0/images/1",
+                                  headers=bearer())[0], 404)
 
     def test_dataset_and_task_set_download_upload_delete_round_trip(self) -> None:
         def multipart(fields: dict[str, str], filename: str, payload: bytes):
@@ -463,12 +607,12 @@ class ConsoleApiTest(unittest.TestCase):
             self.assertEqual(call(app, "DELETE", "/api/v1/datasets/src-v1", headers=bearer())[0], 200)
             self.assertTrue(Path(tmp, "src.jsonl").exists())  # Not an upload: its files stay.
 
-            status, _, exported = call(app, "GET", "/api/v1/task-sets/sokoban-eval/download", headers=bearer())
-            self.assertEqual((status, len(json.loads(exported)["tasks"])), (200, 16))
+            status, _, exported = call(app, "GET", "/api/v1/task-sets/android_world-eval/download", headers=bearer())
+            self.assertEqual((status, len(json.loads(exported)["tasks"])), (200, 95))
             body, headers = multipart({"name": "mine", "label": "my set", "purpose": "eval"}, "t.json", exported)
             self.assertEqual(call(app, "POST", "/api/v1/task-sets/upload", body, headers)[0], 200)
             sets = {s["name"]: s for s in json.loads(call(app, "GET", "/api/v1/catalog", headers=bearer())[2])["task_sets"]}
-            self.assertEqual((len(sets["mine"]["tasks"]), sets["mine"]["custom"]), (16, True))
+            self.assertEqual((len(sets["mine"]["tasks"]), sets["mine"]["custom"]), (95, True))
             self.assertTrue(Path(tmp, "task-sets/mine.json").is_file())  # Reloaded by create_app after a restart.
             bad, headers = multipart({"name": "bad", "label": "x", "purpose": "eval"}, "t.json",
                                      b'[{"task_type": "nope", "app_image": "nope"}]')
@@ -483,21 +627,22 @@ class ConsoleApiTest(unittest.TestCase):
             detail = json.loads(call(app, "GET", "/api/v1/task-sets/fresh", headers=bearer())[2])
             self.assertIn("folder_7", detail["tasks"][0]["instruction"])
             self.assertEqual(call(app, "DELETE", "/api/v1/task-sets/fresh", headers=bearer())[0], 200)
-            self.assertEqual(call(app, "DELETE", "/api/v1/task-sets/sokoban-eval", headers=bearer())[0], 409)
+            self.assertEqual(call(app, "DELETE", "/api/v1/task-sets/android_world-eval", headers=bearer())[0], 409)
             self.assertEqual(call(app, "DELETE", "/api/v1/task-sets/mine", headers=bearer())[0], 200)
             self.assertFalse(Path(tmp, "task-sets/mine.json").exists())
 
-    def test_adapter_base_is_flagged_and_rejected_at_creation_unless_lora_sft(self) -> None:
+    def test_adapters_are_managed_but_cannot_start_training_evaluation_or_rsi(self) -> None:
         with connect(self.settings) as connection:
             store = RegistryStore(connection)
             store.register_dataset(DatasetRequest(
                 dataset_version="data-v1", source="file:///data.jsonl", schema_version="android-sft-v1", sample_count=1))
             store.register_model(ModelVersionRequest(version="lora-v1", base_model="base-v1",
+                                                     checkpoint_uri="file:///models/adapter",
                                                      metrics={"finetuning_method": "lora"}))
         catalog = json.loads(call(self.app, "GET", "/api/v1/catalog", headers=bearer())[2])
         self.assertEqual({m["version"]: m["adapter"] for m in catalog["model_versions"]},
                          {"base-v1": False, "grpo-v1": False, "lora-v1": True})
-        self.assertEqual(len(next(s for s in catalog["task_sets"] if s["name"] == "sokoban-train")["tasks"]), 48)
+        self.assertEqual(len(next(s for s in catalog["task_sets"] if s["name"] == "android_world-train")["tasks"]), 95)
         tasks = [{"task_type": "shopping", "app_image": "android-shop-v1"}]
         create = lambda body, key: call(self.app, "POST", "/api/v1/training/runs", {
             "environment_version": "env", "reward_version": "reward", **body}, bearer(**{"Idempotency-Key": key}))
@@ -511,13 +656,80 @@ class ConsoleApiTest(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT count(*) AS n FROM training_runs").fetchone()["n"], 0)
         lora_sft = {"algorithm": "sft", "base_model": "lora-v1", "dataset_version": "data-v1",
                     "config": {"finetuning_method": "lora"}}
-        self.assertEqual(create(lora_sft, "lora-sft")[0], 201)
+        self.assertEqual(create(lora_sft, "lora-sft")[0], 422)
+        with connect(self.settings) as connection:
+            RegistryStore(connection).register_model(ModelVersionRequest(
+                version="full-v1", base_model="lora-v1", checkpoint_uri="file:///models/full",
+                metrics={"merged_from": "lora-v1"}))
+        merged = dict(lora_sft, base_model="full-v1")
+        self.assertEqual(create(dict(merged, config={"eval_baseline": "lora-v1"}), "baseline")[0], 422)
+        merged["config"] = {"finetuning_method": "lora", "eval_baseline": "full-v1"}
+        status, _, payload = create(merged, "merged-sft")
+        self.assertEqual(status, 201)
+        self.assertNotIn("continuation_adapter", json.loads(payload))
+        claimed = json.loads(call(self.app, "POST", "/internal/v1/training/claim", headers=bearer())[2])["run"]
+        self.assertEqual(claimed["base_model"], "full-v1")
+        self.assertEqual(claimed["config"]["eval_baseline"], "full-v1")
+        self.assertEqual(claimed["base_model_checkpoint_uri"], "file:///models/full")
+        self.assertEqual(claimed["continuation_adapter"], {"version": "lora-v1", "checkpoint_uri": "file:///models/adapter"})
+        for versions in (["lora-v1"], ["full-v1", "lora-v1"]):
+            status, _, payload = call(self.app, "POST", "/api/v1/evaluations",
+                                      {"model_versions": versions, "tasks": tasks},
+                                      bearer(**{"Idempotency-Key": "adapter-eval"}))
+            self.assertEqual(status, 422)
+            self.assertIn("lora-v1", json.loads(payload)["detail"])
+        with connect(self.settings) as connection:
+            self.assertEqual(connection.execute("SELECT count(*) AS n FROM evaluations").fetchone()["n"], 0)
+            self.assertEqual(connection.execute("SELECT count(*) AS n FROM training_runs").fetchone()["n"], 1)
+        status, _, payload = call(self.app, "POST", "/api/v1/evaluations",
+                                  {"model_versions": ["full-v1"], "tasks": tasks, "step_budget": "official",
+                                   "trials_per_task": 4}, bearer(**{"Idempotency-Key": "full-eval"}))
+        self.assertEqual(status, 201)
+        eval_id = json.loads(payload)["eval_id"]
+        # Simulate an old evaluation that used an adapter before this restriction was introduced.
+        with connect(self.settings) as connection:
+            connection.execute("UPDATE evaluations SET model_versions = %s::jsonb WHERE eval_id = %s",
+                               (json.dumps(["lora-v1"]), eval_id))
+            connection.execute("UPDATE tasks SET policy_version = 'lora-v1', status = 'FAILED' WHERE eval_id = %s",
+                               (eval_id,))
+            self.assertEqual(ConsoleStore(connection).retry_errored_trials(eval_id), [])
+        status, _, payload = call(self.app, "POST", "/api/v1/rsi/rounds",
+                                  {"base_version": "lora-v1", "prev_eval_id": eval_id, "auto_diagnose": False}, bearer())
+        self.assertEqual(status, 422)
+        self.assertIn("lora-v1", json.loads(payload)["detail"])
+
+    def test_training_claim_only_resolves_lora_sft_and_fails_closed_on_missing_source(self) -> None:
+        with connect(self.settings) as db:
+            store = RegistryStore(db)
+            store.register_dataset(DatasetRequest(dataset_version="data", source="file:///data.jsonl",
+                                                  schema_version="android-sft-v1", sample_count=1))
+            store.register_model(ModelVersionRequest(version="source", base_model="base-v1",
+                                                     checkpoint_uri="file:///models/source",
+                                                     metrics={"finetuning_method": "lora"}))
+            store.register_model(ModelVersionRequest(version="custom", base_model="source",
+                                                     metrics={"merged_from": "source"}))
+            def submit(key, base, method):
+                return store.create_training_run(TrainingRunRequest(
+                    algorithm="sft", base_model=base, dataset_version="data", environment_version="env",
+                    reward_version="reward", config=TrainingConfig(finetuning_method=method)), key)[0]
+
+            submit("fresh", "base-v1", "lora")
+            self.assertIsNone(store.claim_next_training_run().get("continuation_adapter"))
+            submit("full", "custom", "full")
+            self.assertIsNone(store.claim_next_training_run().get("continuation_adapter"))
+            queued = submit("queued", "custom", "lora")
+            db.execute("UPDATE model_versions SET status = 'RETIRED' WHERE version = 'source'")
+            self.assertIsNone(store.claim_next_training_run())
+            self.assertEqual(store.get_training_run(queued["run_id"])["status"], "FAILED")
+            from alvarezgui.registry import IncompatibleBaseModelError
+            with self.assertRaisesRegex(IncompatibleBaseModelError, "source"):
+                submit("unavailable", "custom", "lora")
 
     def test_merge_queues_an_h800_job_for_the_launcher(self) -> None:
         with connect(self.settings) as connection:
             RegistryStore(connection).register_model(ModelVersionRequest(
                 version="lora-v1", base_model="base-v1", status="READY",
-                metrics={"finetuning_method": "lora", "visual_views": "full+board-crop", "loss": 0.1}))
+                metrics={"finetuning_method": "lora", "visual_views": "full", "loss": 0.1}))
         merge = lambda version, target=None: call(self.app, "POST", f"/api/v1/model-versions/{version}/merge",
                                                   {"target_version": target}, bearer())
         with tempfile.TemporaryDirectory() as directory, patch("alvarezgui.app.CFS_ROOT", Path(directory)):
@@ -529,7 +741,7 @@ class ConsoleApiTest(unittest.TestCase):
             self.assertEqual((status, json.loads(payload)["version"]), (202, "lora-v1-merged"))
             request = json.loads(Path(directory, "alvarez-merges/lora-v1-merged/request.json").read_text())
             self.assertEqual(request, {"version": "lora-v1", "target": "lora-v1-merged",
-                                       "metrics": {"visual_views": "full+board-crop", "merged_from": "lora-v1"}})
+                                       "metrics": {"visual_views": "full", "merged_from": "lora-v1"}})
             status, _, payload = merge("lora-v1")
             self.assertEqual((status, json.loads(payload)["detail"]["code"]), (409, "MERGE_PENDING"))
 
@@ -600,6 +812,7 @@ class ConsoleApiTest(unittest.TestCase):
         evaluation.pop("runtime_backend")
         evaluation.pop("accelerator")
         evaluation.pop("output_format")
+        evaluation.pop("step_budget")  # added 12-16; a legacy request never carried it
         legacy_fingerprint = hashlib.sha256(json.dumps(evaluation, sort_keys=True).encode()).hexdigest()
         eval_id = json.loads(payload)["eval_id"]
         with connect(self.settings) as connection:
@@ -656,9 +869,9 @@ class ConsoleApiTest(unittest.TestCase):
 
     def test_evaluation_runtime_backend_is_persisted_on_trials(self) -> None:
         body = {
-            "name": "sokoban docker check",
+            "name": "shopping docker check",
             "model_versions": ["base-v1"],
-            "tasks": [{"task_type": "sokoban", "app_image": "android-sokoban-v1"}],
+            "tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}],
             "runtime_backend": "docker_emulator",
         }
         status, _, payload = call(
@@ -675,7 +888,7 @@ class ConsoleApiTest(unittest.TestCase):
                 "SELECT runtime_backend FROM tasks WHERE eval_id = %s",
                 (eval_id,),
             ).fetchone()
-        self.assertEqual((json.loads(payload)["name"], row["runtime_backend"]), ("sokoban docker check", "docker_emulator"))
+        self.assertEqual((json.loads(payload)["name"], row["runtime_backend"]), ("shopping docker check", "docker_emulator"))
 
     def test_h800_evaluation_waits_for_published_endpoint_and_uses_it(self) -> None:
         body = {"model_versions": ["base-v1"], "tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}],
@@ -1464,11 +1677,11 @@ class ConsolePureTest(unittest.TestCase):
             with self.subTest(backend=backend):
                 cp = MagicMock()
                 cp.call.side_effect = lambda method, path, *args: (
-                    {"model_versions": []} if path == "/api/v1/catalog" else {"eval_id": "eval-test"})
+                    {"model_versions": []} if path == "/api/v1/catalog" else {"eval_id": "eval-test", "adapter": False})
                 agent = TrainingAgent(cp, work_root=Path("/tmp"))
                 run = {"run_id": "run-sft", "algorithm": "sft", "base_model": "base-v1",
                        "config": {"eval_trials": 2, "max_steps": 10, "eval_tasks": [
-                           {"task_type": "sokoban", "app_image": "android-sokoban-v1:validation-007"}]}}
+                           {"task_type": "android_world", "app_image": "android_world:MarkorCreateFolder:1000000"}]}}
                 if backend is not None:
                     run["runtime_backend"] = backend
                 agent.publish(run, "sft-final")
@@ -1495,6 +1708,8 @@ class ConsolePureTest(unittest.TestCase):
         def call(method, path, body=None, headers=None):
             if path == "/api/v1/catalog":
                 return {"model_versions": versions}
+            if path.startswith("/internal/v1/model-versions/"):
+                return {"adapter": False}
             if not path.startswith("/api/v1/model-versions/"):
                 return {"eval_id": "e"}
             if method == "DELETE":
@@ -1536,6 +1751,8 @@ class ConsolePureTest(unittest.TestCase):
             pending = json.loads((Path(directory) / "run_x" / "auto-eval.json").read_text())
             self.assertEqual(pending["body"]["model_versions"], ["m-final-merged"])
             self.assertEqual(pending["idempotency_key"], "run_x:auto-eval")
+            long_version = "m" * 100 + "-final"
+            self.assertEqual(agent.merge_once(run, long_version), "run_x-merged")
 
     def test_publish_evaluates_full_weights_without_merging(self) -> None:
         run = {"run_id": "run_x", "base_model": "b", "config": {
@@ -1559,7 +1776,7 @@ class ConsolePureTest(unittest.TestCase):
             self.assertEqual(evaluation.args[2]["model_versions"], ["m-final"])
             self.assertFalse((Path(directory) / "run_x" / "auto-eval.json").exists())
 
-    def test_merge_failure_falls_back_to_evaluating_the_adapter(self) -> None:
+    def test_merge_failure_retries_publication_without_evaluating_the_adapter(self) -> None:
         run = {"run_id": "run_x", "base_model": "b", "config": {
             "eval_trials": 1, "max_steps": 1, "eval_tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}]}}
 
@@ -1576,9 +1793,10 @@ class ConsolePureTest(unittest.TestCase):
             cp = MagicMock()
             cp.call.side_effect = call
             agent = TrainingAgent(cp, work_root=Path(directory))
-            agent.publish(run, "m-final")
-            evaluation = next(c for c in cp.call.call_args_list if c.args[1] == "/api/v1/evaluations")
-            self.assertEqual(evaluation.args[2]["model_versions"], ["m-final"])
+            with self.assertRaises(HTTPError):
+                agent.publish(run, "m-final")
+            self.assertNotIn("/api/v1/evaluations", [c.args[1] for c in cp.call.call_args_list])
+            self.assertFalse((Path(directory) / "run_x" / "auto-eval.json").exists())
 
     def test_register_epochs_registers_epoch_models_in_order(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1657,10 +1875,10 @@ class ConsolePureTest(unittest.TestCase):
                                         "model_output": {"raw_output": raw, **extra}}
         tasks = [
             {"episode_id": "ok", "group_id": "g", "outcome": "success", "reward_total": 1.0, "instruction": "i",
-             "step_records": [step(0, '{"type":"tap","x":360,"y":836}')]},
+             "step_records": [step(0, '{"type":"tap","x":300,"y":600}')]},
             {"episode_id": "bad", "group_id": "g", "outcome": "invalid_output", "reward_total": 0.0, "instruction": "i",
-             "step_records": [step(0, '{"type":"tap","x":360,"y":836}'),
-                              step(1, '{"type":"tap","x":544,980}', invalid=True), step(2, None, invalid=True)]},
+             "step_records": [step(0, '{"type":"tap","x":300,"y":600}'),
+                              step(1, '{"type":"tap","x":400,800}', invalid=True), step(2, None, invalid=True)]},
         ]
         cp = MagicMock()
         cp.call.return_value = {"status": "RUNNING", "tasks": tasks}
@@ -1687,7 +1905,7 @@ class ConsolePureTest(unittest.TestCase):
         self.assertEqual(custom[1]["reward_total"], -0.5)
 
     def test_round_tasks_cover_pool_before_repeating(self) -> None:
-        pool = [{"task_type": "sokoban", "app_image": f"android-sokoban-v1:train-{i:03d}"} for i in range(5)]
+        pool = [{"task_type": "android_world", "app_image": f"android_world:MarkorCreateFolder:{i}"} for i in range(5)]
         config = {"tasks": pool, "tasks_per_round": 2, "seed": 7}
         rounds = [round_tasks(config, number) for number in range(5)]
         self.assertEqual(rounds, [round_tasks(config, number) for number in range(5)])  # resumable
@@ -1698,23 +1916,20 @@ class ConsolePureTest(unittest.TestCase):
         self.assertEqual(round_tasks({"tasks": pool}, 3), pool)  # legacy runs: whole pool every round
 
     def test_task_sets_expand_into_training_and_evaluation_tasks(self) -> None:
-        config = TrainingConfig(train_set="sokoban-train", eval_set="sokoban-eval", tasks_per_round=4)
-        self.assertEqual(len(config.tasks), 48)
-        self.assertEqual([t.app_image for t in config.eval_tasks][::8], [
-            "android-sokoban-v1:validation-000", "android-sokoban-v1:test-000"])
-        # No task or trial ceiling: 100 AndroidWorld tasks fit one run and one evaluation.
-        world = TrainingConfig(train_set="android_world-train", eval_set="android_world-eval", tasks_per_round=8)
-        self.assertEqual((len(world.tasks), len(world.eval_tasks)), (95, 95))
+        config = TrainingConfig(train_set="android_world-train", eval_set="android_world-eval", tasks_per_round=4)
+        self.assertEqual((len(config.tasks), len(config.eval_tasks)), (95, 95))
+        self.assertTrue(all(t.app_image.endswith(":1000000") for t in config.eval_tasks))
+        # No task or trial ceiling.
         EvaluationRequest(model_versions=[f"v{i}" for i in range(6)],
-                          tasks=[t.model_dump() for t in world.eval_tasks], trials_per_task=50)
+                          tasks=[t.model_dump() for t in config.eval_tasks], trials_per_task=50)
         # A stored, already-expanded config can be submitted again.
         TrainingConfig(**config.model_dump())
         for bad, message in (
-            ({"train_set": "sokoban-train", "eval_set": "sokoban-eval"}, "tasks_per_round is required"),
+            ({"train_set": "android_world-train", "eval_set": "android_world-eval"}, "tasks_per_round is required"),
             ({"train_set": "nope"}, "unknown task set"),
-            ({"train_set": "sokoban-eval"}, "not a training set"),
-            ({"eval_set": "sokoban-train"}, "not an evaluation set"),
-            ({"eval_set": "sokoban-eval", "eval_tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}]},
+            ({"train_set": "android_world-eval"}, "not a training set"),
+            ({"eval_set": "android_world-train"}, "not an evaluation set"),
+            ({"eval_set": "android_world-eval", "eval_tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}]},
              "conflicts"),
         ):
             with self.subTest(bad), self.assertRaisesRegex(ValidationError, message):
@@ -1729,7 +1944,7 @@ class ConsolePureTest(unittest.TestCase):
         self.assertEqual(evaluation.args[2]["model_versions"], ["v"])
         # Without an evaluation set the run is not evaluated on its training pool.
         cp.reset_mock()
-        pool_only = TrainingConfig(train_set="sokoban-train", tasks_per_round=4)
+        pool_only = TrainingConfig(train_set="android_world-train", tasks_per_round=4)
         agent.queue_evaluation({"run_id": "r", "base_model": "b", "config": pool_only.model_dump(mode="json")}, "v")
         self.assertFalse([c for c in cp.call.call_args_list if c.args[1] == "/api/v1/evaluations"])
 
@@ -1740,22 +1955,23 @@ class ConsolePureTest(unittest.TestCase):
             control_plane = MagicMock()
             agent = TrainingAgent(control_plane, work_root=output / "work")
             version = agent.register(
-                {"run_id": "run_random", "base_model": "base-v1", "config": {"model_name": "sokoban-grpo"}},
+                {"run_id": "run_random", "base_model": "base-v1", "config": {"model_name": "mobile-grpo"}},
                 output,
                 {},
                 "r0",
             )
-            self.assertEqual(version, "sokoban-grpo-r0")
+            self.assertEqual(version, "mobile-grpo-r0")
             register_call = next(
                 call for call in control_plane.call.call_args_list
                 if call.args[1] == "/internal/v1/model-versions"
             )
-            self.assertEqual(register_call.args[2]["version"], "sokoban-grpo-r0")
+            self.assertEqual(register_call.args[2]["version"], "mobile-grpo-r0")
 
     def test_trial_outcome(self) -> None:
         self.assertEqual(trial_outcome("SUCCEEDED", {}), "success")
         self.assertEqual(trial_outcome("FAILED", {"final_reward": {"total": 0}}), "unsuccessful")
-        self.assertEqual(trial_outcome("FAILED", {"error": "model service returned HTTP 422"}), "invalid_output")
+        self.assertEqual(trial_outcome("FAILED", {"error": "model service returned HTTP 422"}), "error")
+        self.assertEqual(trial_outcome("FAILED", {"error": "model service returned HTTP 422: invalid thought-action-v1 output"}), "invalid_output")
         self.assertEqual(trial_outcome("FAILED", {"error": "maximum task steps exceeded"}), "max_steps")
         self.assertEqual(trial_outcome("FAILED", {"error": "sandbox lease expired"}), "error")
         self.assertEqual(trial_outcome("WAITING_MODEL", None), "running")
@@ -1789,28 +2005,28 @@ class ConsolePureTest(unittest.TestCase):
 
     def test_lora_configuration_and_agent_forwarding(self) -> None:
         config = TrainingConfig(finetuning_method="lora", seed=42,
-                                train_merger_mlp=True, multiview=True, batch_size=4,
+                                train_merger_mlp=True, batch_size=4,
                                 cache_preprocessed=True, gradient_checkpointing=False, shuffle=True)
         request = dict(algorithm="sft", base_model="base", dataset_version="data",
                        environment_version="env", reward_version="reward", config=config)
         self.assertEqual(TrainingRunRequest(**request).config.output_format, "action-v1")
-        with self.assertRaises(ValidationError):  # the structured Sokoban protocol was removed
-            TrainingConfig(output_format="sokoban-plan-v1")
+        with self.assertRaises(ValidationError):
+            TrainingConfig(output_format="unsupported-v1")
         self.assertTrue(TrainingConfig().shuffle)  # SFT reshuffles by default
         policy = dict(request, algorithm="grpo", dataset_version=None,
-                      config=TrainingConfig(train_set="sokoban-train", tasks_per_round=4))
+                      config=TrainingConfig(train_set="android_world-train", tasks_per_round=4))
         self.assertFalse(TrainingRunRequest(**policy).config.shuffle)  # policy runs keep rollout order
         with self.assertRaisesRegex(ValidationError, "shuffling"):
-            TrainingRunRequest(**{**policy, "config": TrainingConfig(train_set="sokoban-train",
+            TrainingRunRequest(**{**policy, "config": TrainingConfig(train_set="android_world-train",
                                                                     tasks_per_round=4, shuffle=True)})
         for algorithm in ("grpo", "gigpo"):
             with self.assertRaises(ValidationError):
                 TrainingRunRequest(**{**request, "algorithm": algorithm})
             policy_lora = TrainingRunRequest(**{**request, "algorithm": algorithm, "dataset_version": None,
-                                                "config": TrainingConfig(finetuning_method="lora", train_set="sokoban-train",
-                                                                         tasks_per_round=4, eval_set="sokoban-eval")})
+                                                "config": TrainingConfig(finetuning_method="lora", train_set="android_world-train",
+                                                                         tasks_per_round=4, eval_set="android_world-eval")})
             self.assertEqual(policy_lora.config.finetuning_method, "lora")
-            fast = TrainingConfig(train_set="sokoban-train", tasks_per_round=4, eval_set="sokoban-eval",
+            fast = TrainingConfig(train_set="android_world-train", tasks_per_round=4, eval_set="android_world-eval",
                                   batch_size=4, cache_preprocessed=True, gradient_checkpointing=False)
             self.assertEqual(TrainingRunRequest(**{**request, "algorithm": algorithm, "dataset_version": None,
                                                    "config": fast}).config.batch_size, 4)
@@ -1824,13 +2040,46 @@ class ConsolePureTest(unittest.TestCase):
             self.assertEqual(options["output_format"], "action-v1")
             self.assertEqual(options["seed"], 42)
             self.assertTrue(options["train_merger_mlp"])
-            self.assertTrue(options["multiview"])
             self.assertEqual(options["batch_size"], 4)
             self.assertTrue(options["cache_preprocessed"])
             self.assertFalse(options["gradient_checkpointing"])
             self.assertTrue(options["shuffle"])
             (root / "adapter_config.json").write_text("{}")
             self.assertEqual(agent.register({"run_id": "r", "base_model": "base"}, root, {}, "final"), "r-final")
+            registered = next(c.args[2] for c in agent.cp.call.call_args_list if c.args[1] == "/internal/v1/model-versions")
+            self.assertEqual(registered["metrics"]["finetuning_method"], "lora")
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required to check RSI counts")
+    def test_rsi_counts_separate_environment_retries_and_teacher_attempts(self):
+        source = Path(__file__, "../../src/alvarezgui/console/app.js").resolve().read_text()
+        script = source[source.index("function rsiCounts"):source.index("function rsiTargets")] + """
+const assert = require('node:assert/strict');
+const log = [{infra: true}, {infra: true, retry: true}, {infra: false, retry: true}, {infra: false}];
+const result = rsiCounts({seeds: 2, rec: {solved:[5], failed_seeds:[3], attempt_log:log}});
+assert.deepEqual(result, {success:'1/2', attempts:2, failed:'1/3', retries:2});
+assert.equal(rsiCounts({seeds:2}).attempts, '–');
+"""
+        subprocess.run(["node", "-e", script], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required to check model filtering")
+    def test_experiment_model_choices_exclude_adapters_including_checkpoints(self) -> None:
+        source = Path(__file__, "../../src/alvarezgui/console/app.js").resolve().read_text()
+        start = source.index("function fullWeightModels")
+        end = source.index("function modelOptions", start)
+        javascript = source[start:end] + """
+const assert = require('node:assert/strict');
+const models = [
+  {version:'full', kind:'model', adapter:false},
+  {version:'epoch', kind:'checkpoint', adapter:false},
+  {version:'retired', status:'RETIRED', adapter:false},
+  {version:'unmerged', kind:'model', adapter:true},
+  {version:'partial', kind:'checkpoint', adapter:true},
+];
+assert.deepEqual(fullWeightModels(models).map(m => m.version), ['full', 'epoch']);
+"""
+        subprocess.run(["node", "-e", javascript], check=True)
+        self.assertEqual(source.count("fullWeightModels(catalog.model_versions)"), 2)
+        self.assertIn("fullWeightModels(models)", source[source.index("function rsiForm"):source.index("async function rsiDetailPage")])
 
     @unittest.skipUnless(shutil.which("node"), "Node is required to check console node grouping")
     def test_nodes_group_by_role_and_runtime(self) -> None:
@@ -1886,15 +2135,18 @@ for (const [algorithm, keys] of Object.entries(ALGORITHM_KNOBS))
   assert.equal(keys.filter((key) => key === 'max_grad_norm').length, 1, algorithm);
 assert(ALGORITHM_KNOBS.sft.includes('output_format'));
 assert(ALGORITHM_KNOBS.sft.includes('shuffle'));
+assert(ALGORITHM_KNOBS.sft.includes('resume_every_updates'));
 for (const algorithm of ['grpo', 'dapo', 'dr_grpo', 'gigpo']) {
   assert(!ALGORITHM_KNOBS[algorithm].includes('output_format'));  // Inherited from the rollout checkpoint.
   assert(!ALGORITHM_KNOBS[algorithm].includes('shuffle'));       // Rollout order is intentional.
+  assert(!ALGORITHM_KNOBS[algorithm].includes('resume_every_updates'));  // The trainer only resumes SFT.
 }
 """
         subprocess.run([shutil.which("node"), "-e", javascript], check=True, capture_output=True, text=True)
         self.assertIn('knob("max_grad_norm"', source)
         self.assertIn('knob("output_format"', source)
         self.assertIn('knob("shuffle"', source)
+        self.assertIn('knob("resume_every_updates"', source)
 
     def test_remote_sandbox_health_is_not_reported_as_unhealthy(self) -> None:
         source = Path(__file__, "../../src/alvarezgui/console/app.js").resolve().read_text()
@@ -1916,7 +2168,7 @@ for (const algorithm of ['grpo', 'dapo', 'dr_grpo', 'gigpo']) {
             TrainingConfig.model_validate({"tasks": [{"task_type": "shell", "app_image": "x"}]})
         with self.assertRaises(ValidationError):
             TrainingConfig.model_validate({"model_name": "../checkpoint"})
-        self.assertEqual(TrainingConfig(model_name="sokoban-grpo").model_name, "sokoban-grpo")
+        self.assertEqual(TrainingConfig(model_name="mobile-grpo").model_name, "mobile-grpo")
         self.assertEqual(TrainingConfig(credit_assignment="local").credit_assignment, "local")
         self.assertEqual(TrainingConfig().learning_rate, 1e-6)
 
@@ -2019,9 +2271,9 @@ for (const algorithm of ['grpo', 'dapo', 'dr_grpo', 'gigpo']) {
         self.assertTrue(all(weight == 1 / 6 for _, weight in advantages.values()))
 
     def test_step_advantages_per_algorithm(self) -> None:
-        def step(step_id, board):
+        def step(step_id, screen):
             return {"step_id": step_id, "model_output": {"raw_output": "{}"},
-                    "observation": {"ui_text": [f"Sokoban board: {board}"]}}
+                    "observation": {"ui_text": [screen]}}
 
         # Group g: a wins in 2 steps; b revisits a's first state, wanders and hits max_steps (3).
         # Group h: both fail, so its advantages are zero. A setup step without model output never trains.

@@ -50,6 +50,7 @@ def runtime_from_settings(settings: Settings) -> Runtime:
                 shm_size=settings.osworld_shm_size,
                 vm_image=settings.osworld_vm_image,
                 disk_size=settings.osworld_disk_size,
+                download_proxy=settings.osworld_download_proxy,
             )
         )
     if settings.runtime_backend != "firecracker":
@@ -74,7 +75,6 @@ def runtime_from_settings(settings: Settings) -> Runtime:
             guest_screen_bridge_port=settings.guest_screen_bridge_port,
             console_port=settings.console_port,
             shopping_fixture_url=settings.shopping_fixture_url,
-            sokoban_fixture_url=settings.sokoban_fixture_url,
             adb_binary=settings.adb_binary,
             adb_serial_prefix=settings.adb_serial_prefix,
             android_world_screen=settings.android_world_screen,

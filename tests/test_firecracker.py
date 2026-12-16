@@ -809,7 +809,7 @@ class FirecrackerTest(unittest.TestCase):
                 "sandbox-1", SandboxState.READY, datetime.now(timezone.utc)
             )
             runtime._screen_bridge_request = Mock(return_value=b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x02\xd0\x00\x00\x05\x00image")
-            screens = iter(["Push the box onto the goal.", "Push the box onto the goal.", "Sokoban complete"])
+            screens = iter(["Alvarez Test Shop", "Alvarez Test Shop", "Order complete"])
             dumps = []
 
             def adb(sandbox_id, *args, **kwargs):
@@ -825,23 +825,23 @@ class FirecrackerTest(unittest.TestCase):
 
             runtime._adb = Mock(side_effect=adb)
             with patch("alvarezgui.node_agent.android.time.sleep"):
-                runtime.initialize_task("sandbox-1", "sokoban", "android-sokoban-v1", "solve")
-                self.assertEqual(runtime.observe("sandbox-1")["ui_text"], ["Push the box onto the goal."])
+                runtime.initialize_task("sandbox-1", "shopping", "android-shop-v1", "buy")
+                self.assertEqual(runtime.observe("sandbox-1")["ui_text"], ["Alvarez Test Shop"])
                 self.assertEqual(len(dumps), 1)  # the dump that confirmed the page loaded
 
                 # The dump finishes past the 2 s success window, so it is not repeated.
                 with patch("alvarezgui.node_agent.android.time.monotonic", side_effect=[0.0, 2.3]):
-                    self.assertFalse(runtime.execute("sandbox-1", {"type": "tap", "x": 500, "y": 653})["done"])
+                    self.assertFalse(runtime.execute("sandbox-1", {"type": "tap", "x": 500, "y": 600})["done"])
                 self.assertEqual(len(dumps), 2)
-                self.assertEqual(runtime.observe("sandbox-1")["ui_text"], ["Push the box onto the goal."])
+                self.assertEqual(runtime.observe("sandbox-1")["ui_text"], ["Alvarez Test Shop"])
                 self.assertEqual(len(dumps), 2)
 
                 # A failed input drops the reused text, so the next observe dumps afresh.
                 runtime._screen_bridge_request.side_effect = [RuntimeOperationError("bridge down"),
                                                               b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x02\xd0\x00\x00\x05\x00image"]
                 with self.assertRaises(RuntimeOperationError):
-                    runtime.execute("sandbox-1", {"type": "tap", "x": 500, "y": 653})
-                self.assertEqual(runtime.observe("sandbox-1")["ui_text"], ["Sokoban complete"])
+                    runtime.execute("sandbox-1", {"type": "tap", "x": 500, "y": 600})
+                self.assertEqual(runtime.observe("sandbox-1")["ui_text"], ["Order complete"])
                 self.assertEqual(len(dumps), 3)
 
     def test_network_observe_and_input_use_screen_bridge(self):
@@ -985,41 +985,6 @@ class FirecrackerTest(unittest.TestCase):
                     "org.chromium.webview_shell/.WebViewBrowserActivity",
                     "-d",
                     "http://192.168.100.1:18090/shopping/",
-                ),
-            )
-
-    def test_sokoban_fixture_initializes_webview_and_waits_for_board(self):
-        with tempfile.TemporaryDirectory() as directory:
-            runtime = self.runtime(Path(directory))
-            runtime._sandboxes["sandbox-1"] = Sandbox(
-                "sandbox-1", SandboxState.READY, datetime.now(timezone.utc)
-            )
-            ui = b'<hierarchy><node text="Sokoban" /><node text="Push the box onto the goal." /></hierarchy>'
-            runtime._adb = Mock(
-                side_effect=[
-                    b"",
-                    b"",
-                    b"",
-                    ui,
-                    b"mResumedActivity: ActivityRecord{ org.chromium.webview_shell/.WebViewBrowserActivity }",
-                ]
-            )
-
-            result = runtime.initialize_task(
-                "sandbox-1", "sokoban", "android-sokoban-v1", "solve the board"
-            )
-
-            self.assertEqual(result["task_kind"], "sokoban_fixture")
-            self.assertEqual(
-                runtime._adb.call_args_list[1].args[1:],
-                (
-                    "shell",
-                    "am",
-                    "start",
-                    "-n",
-                    "org.chromium.webview_shell/.WebViewBrowserActivity",
-                    "-d",
-                    "http://192.168.100.1:18090/sokoban/",
                 ),
             )
 

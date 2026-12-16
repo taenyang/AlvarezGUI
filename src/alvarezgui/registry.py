@@ -108,9 +108,8 @@ class TrainingConfig(BaseModel):
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
     )
     finetuning_method: Literal["full", "lora"] = "full"
-    output_format: Literal["action-v1", "thought-action-v1"] = "action-v1"
+    output_format: Literal["action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1"] = "action-v1"
     train_merger_mlp: bool = False
-    multiview: bool = False
     batch_size: int = Field(default=1, ge=1, le=16)
     cache_preprocessed: bool = False
     gradient_checkpointing: bool = True
@@ -162,6 +161,12 @@ class TrainingConfig(BaseModel):
     # SFT: also save the (trainable-only) resume state every N optimizer updates, so a preempted pod loses
     # at most N updates instead of the epoch in progress. Only the newest state is kept.
     resume_every_updates: int | None = Field(default=None, ge=1, le=100_000)
+    # Registered model the automatic evaluation runs in the same request as the trained one, so the two are
+    # compared on the same day (AndroidWorld scores drift across days). None evaluates the trained model alone.
+    eval_baseline: str | None = Field(default=None, min_length=1, max_length=200)
+    # Step limit of the automatic evaluation: "official" is AndroidWorld's per-task int(10 * complexity),
+    # "fixed" is the previous behavior (max_steps for online RL, SFT_EVAL_MAX_STEPS for SFT).
+    eval_step_budget: Literal["fixed", "official"] = "fixed"
 
     @model_validator(mode="after")
     def _task_sets(self) -> "TrainingConfig":
@@ -196,10 +201,8 @@ class TrainingRunRequest(BaseModel):
         # Policy algorithms may use language LoRA (FP32 adapter), micro-batches and the preprocessing cache;
         # the rest of the recipe stays SFT-only.
         explicit_shuffle = "shuffle" in self.config.model_fields_set and self.config.shuffle
-        if self.algorithm != "sft" and (
-            self.config.train_merger_mlp or self.config.multiview or explicit_shuffle
-        ):
-            raise ValueError("merger, multiview and shuffling currently require SFT")
+        if self.algorithm != "sft" and (self.config.train_merger_mlp or explicit_shuffle):
+            raise ValueError("merger and shuffling currently require SFT")
         if self.algorithm != "sft":
             self.config.shuffle = False
         if self.config.train_merger_mlp and self.config.finetuning_method != "lora":
@@ -240,6 +243,39 @@ LOG_TAIL_CHARS = 20_000
 class RegistryStore:
     def __init__(self, connection: psycopg.Connection) -> None:
         self.connection = connection
+
+    def require_full_weights(self, versions: list[str]) -> None:
+        """Check all selected versions before creating work, holding their locks until commit."""
+        rows = self.connection.execute(
+            f"SELECT version, {ADAPTER_SQL} AS adapter FROM model_versions "
+            "WHERE version = ANY(%s) AND status != 'RETIRED' ORDER BY version FOR SHARE",
+            (versions,),
+        ).fetchall()
+        missing = sorted(set(versions) - {row["version"] for row in rows})
+        if missing:
+            raise VersionNotFoundError(f"model version not found: {', '.join(missing)}")
+        adapters = [row["version"] for row in rows if row["adapter"]]
+        if adapters:
+            raise IncompatibleBaseModelError(
+                f"LoRA adapter 不能直接用于训练、评测或 RSI 迭代，请先合并为完整权重：{', '.join(adapters)}"
+            )
+
+    def continuation_adapter(self, version: str) -> dict[str, str] | None:
+        """Resolve a merge's direct parent for LoRA SFT, never by guessing a version suffix."""
+        row = self.connection.execute(
+            "SELECT base_model, metrics->>'merged_from' AS source FROM model_versions WHERE version = %s",
+            (version,),
+        ).fetchone()
+        if not row or row["source"] is None:
+            return None  # Original full weights: create a fresh adapter.
+        source = row["source"]
+        adapter = self.connection.execute(
+            "SELECT checkpoint_uri FROM model_versions WHERE version = %s AND status != 'RETIRED' "
+            f"AND {ADAPTER_SQL} FOR SHARE", (source,),
+        ).fetchone()
+        if source != row["base_model"] or not adapter or not adapter["checkpoint_uri"]:
+            raise IncompatibleBaseModelError(f"{version} 的原始 LoRA adapter {source} 不可用，无法续训")
+        return {"version": source, "checkpoint_uri": adapter["checkpoint_uri"]}
 
     def register_model(self, request: ModelVersionRequest) -> dict[str, Any]:
         with self.connection.transaction():
@@ -335,19 +371,12 @@ class RegistryStore:
                 if existing["request_fingerprint"] not in accepted_fingerprints:
                     raise RegistryConflictError("idempotency key conflict")
                 return existing, False
-            base = self.connection.execute(
-                f"SELECT {ADAPTER_SQL} AS adapter"
-                " FROM model_versions WHERE version = %s AND status != 'RETIRED' FOR UPDATE",
-                (request.base_model,),
-            ).fetchone()
-            if base is None:
-                raise VersionNotFoundError("model version not found")
-            # Same rules the trainer and claim-time checks enforce, reported before the run is queued.
-            if base["adapter"] and (request.algorithm != "sft" or request.config.finetuning_method != "lora"):
-                raise IncompatibleBaseModelError(
-                    f"base model {request.base_model} is a LoRA adapter checkpoint: only SFT with LoRA can "
-                    f"continue it; merge it into full weights first for {request.algorithm} or full fine-tuning"
-                )
+            versions = [request.base_model]
+            if request.config.eval_baseline:
+                versions.append(request.config.eval_baseline)
+            self.require_full_weights(versions)
+            if request.algorithm == "sft" and request.config.finetuning_method == "lora":
+                self.continuation_adapter(request.base_model)  # Reject broken lineage before queuing.
             if request.dataset_version is not None and self.connection.execute(
                 "SELECT 1 FROM datasets WHERE dataset_version = %s",
                 (request.dataset_version,),
@@ -432,6 +461,14 @@ class RegistryStore:
             ).fetchone()
             if updated is None:
                 raise RuntimeError("training run changed while claiming")
+            if updated["algorithm"] == "sft" and updated["config"].get("finetuning_method") == "lora":
+                # Only the private claim contains the source. The run and its eval baseline stay full versions.
+                try:
+                    updated["continuation_adapter"] = self.continuation_adapter(updated["base_model"])
+                except IncompatibleBaseModelError as exc:
+                    # A stale queued run must not block every later claim, or silently train a new adapter.
+                    self.finish_training_run(updated["run_id"], succeeded=False, metrics={"error": str(exc)})
+                    return None
             return updated
 
     def finish_training_run(

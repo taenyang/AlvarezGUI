@@ -16,7 +16,7 @@ from alvarezgui.model import (
 
 
 class HttpModelService(ModelService):
-    """HTTP client for the independently deployed MiniCPM-V service."""
+    """HTTP client for the independently deployed policy model service."""
 
     def __init__(self, base_url: str, timeout: float = 30.0, token: str | None = None) -> None:
         self.base_url = base_url.rstrip("/")

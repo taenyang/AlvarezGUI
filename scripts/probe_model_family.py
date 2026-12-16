@@ -16,14 +16,14 @@ import time
 import torch
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
-from alvarezgui.model_service import MiniCPMService
+from alvarezgui.model_service import PolicyModelService
 from alvarezgui.policy_training import (
     _collate_sft, _language_attention_targets, _lora_model, _masked_batch, _move, _sft_sample_losses,
     load_dataset, train,
 )
 from alvarezgui.model import InferenceRequest
 from alvarezgui.model_families import model_family
-from alvarezgui.node_agent.android_tasks import SOKOBAN_INSTRUCTION
+from alvarezgui.node_agent.android_tasks import SHOPPING_INSTRUCTION
 
 
 def sample_losses(model, batch, labels):
@@ -45,15 +45,14 @@ def main(args):
     lora = _lora_model(model, torch, train_merger_mlp=True)
     report["trainable_parameters"] = sum(p.numel() for p in lora.parameters() if p.requires_grad)
     lora.eval()
-    for multiview in (False, True):
-        samples = [_masked_batch(processor, row, torch, family=family, multiview=multiview) for row in rows[:2]]
-        report[f"processor_keys_multiview={multiview}"] = {
-            key: list(value.shape) for key, value in samples[0][0].items()}
-        single = torch.cat([sample_losses(lora, *sample) for sample in samples])
-        batched = sample_losses(lora, *_collate_sft(samples, processor, torch, family=family))
-        report[f"batch_parity_multiview={multiview}"] = {
-            "single": single.tolist(), "batched": batched.tolist(),
-            "max_abs_diff": float((single - batched).abs().max())}
+    samples = [_masked_batch(processor, row, torch, family=family) for row in rows[:2]]
+    report["processor_keys"] = {
+        key: list(value.shape) for key, value in samples[0][0].items()}
+    single = torch.cat([sample_losses(lora, *sample) for sample in samples])
+    batched = sample_losses(lora, *_collate_sft(samples, processor, torch, family=family))
+    report["batch_parity"] = {
+        "single": single.tolist(), "batched": batched.tolist(),
+        "max_abs_diff": float((single - batched).abs().max())}
     del lora, model
     torch.cuda.empty_cache()
 
@@ -61,17 +60,18 @@ def main(args):
         output = Path(directory, "trained")
         started, losses = time.monotonic(), []
         metrics = train("sft", args.model, rows, output, learning_rate=1e-4, epochs=args.epochs,
-                        finetuning_method="lora", train_merger_mlp=True, multiview=True,
+                        finetuning_method="lora", train_merger_mlp=True,
                         batch_size=2, cache_preprocessed=True, gradient_checkpointing=True,
                         on_step=lambda step, values: losses.append(values["train/loss"]))
         report["train"] = {key: metrics[key] for key in ("loss", "update_count", "step_count", "peak_gpu_memory_bytes")}
         report["train"]["seconds"] = time.monotonic() - started
         report["train"]["epoch_mean_losses"] = [sum(losses[i:i + len(rows)]) / len(rows)
                                                 for i in range(0, len(losses), len(rows))]
-        service = MiniCPMService(lambda version: args.model if version == "base" else str(output), max_loaded=1)
+        service = PolicyModelService(lambda version: args.model if version == "base" else str(output), max_loaded=1)
         image = Path(rows[0]["image"]).as_uri()
         for version in ("base", "trained"):
-            request = InferenceRequest(request_id=version, model_version=version, instruction=SOKOBAN_INSTRUCTION,
+            request = InferenceRequest(request_id=version, model_version=version,
+                                       instruction=rows[0].get("instruction") or SHOPPING_INSTRUCTION,
                                        image_uri=image, temperature=0, timeout_ms=120000)
             try:
                 response = service.infer(request)

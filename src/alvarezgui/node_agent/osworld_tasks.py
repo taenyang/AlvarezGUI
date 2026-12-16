@@ -17,8 +17,9 @@ import json
 import os
 import re
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 DEFAULT_TASKS_DIR = Path("var/osworld/evaluation_examples/examples")
 _SETS_FILE = Path(__file__).with_name("osworld_task_sets.json")
@@ -55,15 +56,25 @@ def instruction(domain: str, example_id: str, directory: Path | None = None) -> 
 
 
 def format_instruction(goal: str) -> str:
-    return (
-        f"{goal}\n"
-        "Coordinates are normalized 0..999 over the whole screenshot. Besides the actions below you "
-        'may also use {"type":"double_click","x":..,"y":..}, {"type":"right_click","x":..,"y":..}, '
-        '{"type":"scroll","x":..,"y":..,"dy":notches}, {"type":"hotkey","keys":["ctrl","s"]}, '
-        '{"type":"enter"}, and {"type":"wait","duration_ms":..}. "dy" counts wheel notches, positive '
-        "scrolls down. The screen is a Linux desktop: finish with "
-        '{"type":"terminate","reason":"done","answer":"..."}.'
-    )
+    """The task goal only: the action schemas come from the desktop output format's prompt suffix,
+    so recorded rows, training and serving all see one consistent action list."""
+    return goal.strip()
+
+
+IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
+
+
+def image_urls(task: dict[str, Any]) -> list[str]:
+    """The images the task's setup puts on the desktop: the goal is usually about one of them."""
+    urls: list[str] = []
+    for step in task.get("config") or []:
+        if not isinstance(step, dict) or step.get("type") != "download":
+            continue
+        for file in (step.get("parameters") or {}).get("files") or []:
+            url = file.get("url") if isinstance(file, dict) else None
+            if isinstance(url, str) and PurePosixPath(urlparse(url).path).suffix.lower() in IMAGE_SUFFIXES:
+                urls.append(url)
+    return urls
 
 
 # -- evaluator ------------------------------------------------------------------------------

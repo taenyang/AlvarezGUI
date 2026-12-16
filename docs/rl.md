@@ -87,7 +87,7 @@ AndroidWorld 的终局 reward 是二值的（`0.0` / `1.0`），没有部分分�
 | `loss_normalization` | `per_rollout` = 1/\|o_i\|，`batch_steps` = 1/Σ\|o_i\|，`constant` = 1/max_steps |
 | `step_advantage_omega` | GiGPO 的步级项权重；0 关闭 |
 
-GiGPO 的步级 advantage 需要同一组内「动作前页面状态相同」的步骤做比较。anchor 是动作前页面的无障碍控件文本，不是截图哈希——状态栏时钟每步都在变，同一页面的截图哈希必然不同。AndroidWorld 里同一 App 的列表页、详情页会反复出现，这是 GiGPO 比推箱子更有发挥空间的地方。
+GiGPO 的步级 advantage 需要同一组内「动作前页面状态相同」的步骤做比较。anchor 是动作前页面的无障碍控件文本，不是截图哈希——状态栏时钟每步都在变，同一页面的截图哈希必然不同。AndroidWorld 里同一 App 的列表页、详情页会反复出现，可以据此比较不同轨迹在同一页面上的动作。
 
 `credit_assignment="local"` 使用局部信用分配：成功轨迹中已确认的重复步不训练；失败轨迹的普通前缀置零，只训练非法输出、错误 `terminate` 和已确认卡住步。`overlong="mask"` 时，max_steps 轨迹只保留卡住步。局部负步骤不会因全失败组的零方差过滤而被丢弃。默认 `null` 保持原来的终局 advantage 分配。
 
@@ -110,8 +110,8 @@ top-k/top-p 只用于 rollout 探索；PPO ratio 的 old/current 都走未截断
 
 几个实现细节值得单独说：
 
-- **old token logprob 来自采样策略**，不是本轮训练后的模型。每轮开始时如果行里没有 `old_token_logprobs`，就在加载的基座（也就是本轮采样用的那个 checkpoint）上做一次无梯度前向补上，保留每个 completion token 的值，并存其和为 `old_logprob` 供兼容检查。**逐行算，不批处理**：批处理时 batch 内的 padding 和归约顺序会让 logprob 差到 0.16 nats（11-25 实测），足以把 ratio 推离 1 很远。
-- **logprob 按采样 temperature 缩放**：`logits / T` 再做 log_softmax，这样 ratio 比较的是采样分布。T=0（贪心）时除以 1。不缩放时 T=0.7 下训推 logprob 最大差 1.57，缩放到 0.20。
+- **old token logprob 来自采样策略**，不是本轮训练后的模型。每轮开始时如果行里没有 `old_token_logprobs`，就在加载的基座（也就是本轮采样用的那个 checkpoint）上做一次无梯度前向补上，保留每个 completion token 的值，并存其和为 `old_logprob` 供兼容检查。**逐行算，不批处理**：批处理时 batch 内的 padding 和归约顺序可能改变 logprob，使策略尚未更新时的 ratio 偏离 1。
+- **logprob 按采样 temperature 缩放**：`logits / T` 再做 log_softmax，这样 ratio 比较的是采样分布。T=0（贪心）时除以 1。
 - **只对 completion 位置做 fp32 log_softmax**。整条 prompt（约 1300 token × 24.8 万词表）的 fp32 log_softmax 每行约 1.3 GB，autograd 还要留着，batch 4 直接爆 80 GB。
 - **没有 entropy 项**。熵只作为监控指标记录（`train/entropy`、`rollout/entropy`），不参与目标函数。熵塌缩会先表现为组内 reward 全相同，所以这个指标是预警而不是正则。
 - **权重缩放**。一轮里所有样本的 `loss_weight` 先缩放到均值 1，再乘到 loss 上。这样各步的相对权重不变，而不同算法的更新幅度在同一个学习率下可比。

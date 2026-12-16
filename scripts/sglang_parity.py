@@ -3,7 +3,7 @@
 Both sides speak the same protocol, so this checks the whole sglang adapter path against HF serving.
 Run from the repo root with ``set -a; . var/platform.env; set +a`` and ``PYTHONPATH=src .venv/bin/python``:
 
-  scripts/sglang_parity.py cases --eval eval_dd67d274ff574c80ad2800273c04c903 --out DIR
+  scripts/sglang_parity.py cases --eval EVAL_ID --out DIR
   scripts/sglang_parity.py serve NAME '{"VERSION": "MODEL_DIR"}' [--sglang-arg FLAG]   # prints URL#TOKEN
   scripts/sglang_parity.py compare DIR --a URL[#TOKEN]=VERSION --b URL[#TOKEN]=VERSION --label greedy-base
   scripts/sglang_parity.py stop NAME
@@ -29,14 +29,18 @@ from pathlib import Path
 from alvarezgui.model import InferenceRequest, InvalidActionOutputError
 from alvarezgui.model_http import HttpModelService
 
-KUBECTL = ["kubectl", "--kubeconfig", "/home/github/h800.yaml"]
-TEMPLATE = "ainf-run-data-cleaning-kbench-20261118-t141"
-PARITY_ROOT = Path("/ainf-cfs/yangtianze/alvarez-runtime/sglang-parity")
+from alvarezgui.h800_launcher import CFS_ROOT as _CFS_ROOT, H800_KUBECONFIG, H800_TEMPLATE  # noqa: E402
+
+# Cluster: ALVAREZ_H800_KUBECONFIG / ALVAREZ_H800_TEMPLATE; for h800-2 run with
+# ALVAREZ_H800_KUBECONFIG=/home/github/h800-2.yaml ALVAREZ_H800_TEMPLATE=alvarez-template.
+KUBECTL = ["kubectl", "--kubeconfig", H800_KUBECONFIG]
+TEMPLATE = H800_TEMPLATE
+PARITY_ROOT = _CFS_ROOT / "alvarez-runtime/sglang-parity"
 SOURCE = Path(__file__).resolve().parents[1] / "src/alvarezgui"
 
 
 def cases(eval_id: str, out: Path, states: int) -> None:
-    """``states`` distinct screens from the first episode of each level, saved as PNG with the instruction."""
+    """``states`` distinct screens from the first episode of each task, saved as PNG with the instruction."""
     from alvarezgui.artifacts import get
     from alvarezgui.config import Settings
     from alvarezgui.db import connect
@@ -50,22 +54,22 @@ def cases(eval_id: str, out: Path, states: int) -> None:
     chosen: dict[str, list[dict]] = {}
     episode: dict[str, str] = {}
     for row in rows:
-        level = row["app_image"]
-        episode.setdefault(level, row["episode_id"])
-        picked = chosen.setdefault(level, [])
+        app_image = row["app_image"]
+        episode.setdefault(app_image, row["episode_id"])
+        picked = chosen.setdefault(app_image, [])
         hashes = {item["observation"]["screen_hash"] for item in picked}
-        if row["episode_id"] == episode[level] and len(picked) < states and row["observation"]["screen_hash"] not in hashes:
+        if row["episode_id"] == episode[app_image] and len(picked) < states and row["observation"]["screen_hash"] not in hashes:
             picked.append(row)
     out.mkdir(parents=True, exist_ok=True)
     index = []
-    for level, picked in sorted(chosen.items()):
+    for app_image, picked in sorted(chosen.items()):
         for row in picked:
-            name = f"{level.rsplit(':', 1)[-1]}-{row['step_id']}.png"
+            name = f"{len(index):04d}-{row['step_id']}.png"
             (out / name).write_bytes(get(settings, row["observation"]["image_uri"]))
-            index.append({"case": name, "instruction": row["instruction"], "level": level,
+            index.append({"case": name, "instruction": row["instruction"], "app_image": app_image,
                           "episode_id": row["episode_id"], "step_id": row["step_id"]})
     (out / "cases.json").write_text(json.dumps(index, indent=2))
-    print(f"{len(index)} cases from {len(chosen)} levels in {out}")
+    print(f"{len(index)} cases from {len(chosen)} tasks in {out}")
 
 
 def _endpoint(spec: str) -> tuple[HttpModelService, str]:
@@ -300,7 +304,7 @@ def main() -> None:
     p.add_argument("--seed-offset", type=int, default=0)
     p = commands.add_parser("compare")
     p.add_argument("directory", type=Path)
-    p.add_argument("--a", required=True, help="reference, e.g. http://127.0.0.1:18081=sokoban-sd1-merged")
+    p.add_argument("--a", required=True, help="reference, e.g. http://127.0.0.1:18081=policy-merged")
     p.add_argument("--b", required=True)
     p.add_argument("--label", required=True)
     p.add_argument("--samples", type=int, default=16)

@@ -20,8 +20,8 @@ from urllib.request import Request, urlopen
 
 from alvarezgui.action import COORDINATE_SPACE
 from alvarezgui.model_families import model_family
-from alvarezgui.sokoban import ACTIONS
-from alvarezgui.policy_output import (MAX_TOKENS, OUTPUT_FORMATS, history_steps, parse_policy_output,
+from alvarezgui.policy_output import (FORMAT_ACTION_SPACES, MAX_TOKENS, OUTPUT_FORMATS, THOUGHT_FORMATS,
+                                      format_for, history_steps, parse_policy_output,
                                       policy_history_outcomes, policy_instruction, recent)
 from alvarezgui.model import (
     InferenceRequest,
@@ -82,6 +82,18 @@ def token_entropies(torch: Any, logits: Any) -> Any:
     return torch.special.entr(torch.softmax(logits.float(), dim=-1)).sum(dim=-1)
 
 
+def _request_format(version: str, policy: dict[str, Any], action_space: str) -> str:
+    """The format to prompt and parse in: a base model follows the request's action space within its
+    family (thought or not); a trained checkpoint only serves the action space it learned."""
+    output_format = policy["output_format"]
+    if FORMAT_ACTION_SPACES[output_format] == action_space:
+        return output_format
+    if policy["trained"]:  # A wiring error, not a model output: serving answers 400, never a retry.
+        raise ValueError(f"{version} was trained on {output_format}; it cannot act in the "
+                         f"{action_space} action space")
+    return format_for(action_space, output_format in THOUGHT_FORMATS)
+
+
 def _parse_action(raw_output: str, output_format: str = "action-v1") -> dict[str, Any]:
     decoder = json.JSONDecoder()
     stripped = raw_output.strip()
@@ -125,11 +137,6 @@ Resolver = Callable[[str], str]
 Loader = Callable[[str], tuple[Any, Any, Any]]
 
 
-def _has_routed_direction_head(config: dict[str, Any]) -> bool:
-    return bool(config.get("direction") and config.get("visual_views") == "task-routed"
-                and config.get("head_views", {}).get("direction") == "board-crop")
-
-
 def load_pretrained(model_path: str) -> tuple[Any, Any, Any]:
     try:
         import torch
@@ -139,30 +146,16 @@ def load_pretrained(model_path: str) -> tuple[Any, Any, Any]:
             "real model serving requires torch, torchvision and transformers>=5.18"
         ) from exc
     checkpoint = Path(model_path)
-    policy_path = checkpoint / "policy_config.json"
-    policy = json.loads(policy_path.read_text(encoding="utf-8")) if policy_path.is_file() else {}
-    perception_config_path = checkpoint / "perception_config.json"
-    perception_config = (
-        json.loads(perception_config_path.read_text(encoding="utf-8"))
-        if perception_config_path.is_file() else {}
-    )
-    perception = policy.get("inference_mode") == "perception_direction" or (
-        not policy and _has_routed_direction_head(perception_config)
-    )
     adapter = checkpoint / "adapter_config.json"
     base_path = model_path
-    if perception:
-        base_path = policy.get("base_model") or perception_config.get("base_model")
-        if not isinstance(base_path, str) or not Path(base_path).is_dir():
-            raise ValueError("perception checkpoint requires its existing local base model")
-    elif adapter.is_file():
+    if adapter.is_file():
         from peft import PeftConfig
 
         base_path = PeftConfig.from_pretrained(model_path).base_model_name_or_path
         if not base_path or not Path(base_path).is_dir():
             raise ValueError("adapter requires its existing local base model")
     family = model_family(AutoConfig.from_pretrained(base_path))  # Reject unknown architectures before loading.
-    processor = AutoProcessor.from_pretrained(base_path if perception else model_path)
+    processor = AutoProcessor.from_pretrained(model_path)
     model = AutoModelForImageTextToText.from_pretrained(
         base_path,
         torch_dtype="auto",
@@ -235,7 +228,6 @@ class PolicyModelService:
         self.loader = loader
         self.models: OrderedDict[str, tuple[Any, Any]] = OrderedDict()
         self.policy_configs: dict[str, dict[str, Any]] = {}
-        self.perception_heads: dict[str, Any] = {}
         self.disabled_versions: set[str] = set()
         self.torch: Any = None
         self.generation_lock = threading.Lock()
@@ -269,56 +261,31 @@ class PolicyModelService:
             raise ValueError(f"checkpoint {path} was trained on {output_format}; "
                              f"cannot serve {self.forced_output_format}")
         check_coordinate_space(policy, path)
-        perception_config_path = checkpoint / "perception_config.json"
-        perception_config = (
-            json.loads(perception_config_path.read_text(encoding="utf-8"))
-            if perception_config_path.is_file() else {}
-        )
-        inference_mode = policy.get("inference_mode")
-        if inference_mode is None and not policy and _has_routed_direction_head(perception_config):
-            inference_mode = "perception_direction"
-        if inference_mode not in (None, "perception_direction"):
+        if policy.get("inference_mode") is not None:
             raise ValueError("unsupported checkpoint inference mode")
-        visual_views = policy.get("visual_views", "full")
-        if visual_views not in ("full", "full+board-crop"):
+        if policy.get("visual_views", "full") != "full":
             raise ValueError("unsupported checkpoint visual views")
         max_tokens = policy.get("max_tokens", MAX_TOKENS[output_format])
+        trained = "output_format" in policy
         if type(max_tokens) is not int or not 1 <= max_tokens <= 4096:
             raise ValueError("invalid checkpoint token budget")
         while len(self.models) >= self.max_loaded:
             self._evict()
         model, processor, self.torch = self.loader(path)
-        if inference_mode == "perception_direction":
-            perception_config_path = Path(path) / "perception_config.json"
-            perception_config = json.loads(perception_config_path.read_text(encoding="utf-8"))
-            if not _has_routed_direction_head(perception_config):
-                raise ValueError("perception checkpoint must contain a task-routed direction head")
-            heads = self._load_perception_heads(path, self.torch)
-            if "direction" not in heads:
-                raise ValueError("perception checkpoint has no direction head")
-            heads.to(model.device)
-            self.perception_heads[version] = heads
         self.models[version] = (model, processor)
         self.policy_configs[version] = {
             "output_format": output_format,
-            "max_tokens": max_tokens,
-            "inference_mode": inference_mode,
-            "visual_views": visual_views,
+            "trained": trained,
+            # A base model's budget follows the format it is prompted in; a checkpoint keeps its own.
+            "max_tokens": max_tokens if "max_tokens" in policy else None,
             "history_steps": history_steps(policy),
             "history_outcomes": policy_history_outcomes(policy),
         }
         return model, processor
 
-    @staticmethod
-    def _load_perception_heads(path: str, torch: Any) -> Any:
-        from alvarezgui.policy_training import load_perception_head
-
-        return load_perception_head(path, torch)
-
     def _clear(self, version: str) -> None:
         self.models.pop(version)
         self.policy_configs.pop(version, None)
-        self.perception_heads.pop(version, None)
         gc.collect()
         if self.torch is not None and self.torch.cuda.is_available():
             self.torch.cuda.empty_cache()
@@ -359,26 +326,17 @@ class PolicyModelService:
             self.waiting -= 1
             model, processor = self._model(request.model_version)
             policy = self.policy_configs[request.model_version]
-            output_format = policy["output_format"]
-            entropy = None
-            if policy["inference_mode"] == "perception_direction":
-                direction = self._predict_direction(request.model_version, model, processor, image, request)
-                raw_output = json.dumps(ACTIONS[direction], separators=(",", ":"))
-            else:
-                images = [image]
-                if policy["visual_views"] == "full+board-crop":
-                    from alvarezgui.policy_training import _board_crop_image
-
-                    images.append(_board_crop_image(image))
-                content = [{"type": "image", "image": value} for value in images]
-                history = recent(request.history, policy["history_steps"])
-                content.append({"type": "text",
-                                "text": policy_instruction(request.instruction, output_format, history, request.hint,
-                                                          history_outcomes=policy["history_outcomes"])})
-                messages = [{"role": "user", "content": content}]
-                if request.max_tokens is None:
-                    request = request.model_copy(update={"max_tokens": policy["max_tokens"]})
-                raw_output, entropy = self._generate(model, processor, messages, request)
+            output_format = _request_format(request.model_version, policy, request.action_space)
+            content = [{"type": "image", "image": image}]
+            history = recent(request.history, policy["history_steps"])
+            content.append({"type": "text",
+                            "text": policy_instruction(request.instruction, output_format, history, request.hint,
+                                                      history_outcomes=policy["history_outcomes"])})
+            messages = [{"role": "user", "content": content}]
+            if request.max_tokens is None:
+                request = request.model_copy(
+                    update={"max_tokens": policy["max_tokens"] or MAX_TOKENS[output_format]})
+            raw_output, entropy = self._generate(model, processor, messages, request)
         self.requests += 1
         try:
             action = _parse_action(raw_output, output_format)
@@ -399,38 +357,6 @@ class PolicyModelService:
             output_format=output_format,
             entropy=entropy,
         )
-
-    def _predict_direction(
-        self,
-        version: str,
-        model: Any,
-        processor: Any,
-        image: Any,
-        request: InferenceRequest,
-    ) -> str:
-        from alvarezgui.policy_training import DIRECTIONS, _perception_head_features
-
-        row = {
-            "image": "",
-            "conversations": [
-                {"role": "user", "content": policy_instruction(request.instruction, "action-v1")},
-                {"role": "assistant", "content": ""},
-            ],
-        }
-        with self.torch.inference_mode():
-            features = _perception_head_features(
-                model,
-                processor,
-                row,
-                self.torch,
-                model.device,
-                ("direction",),
-                image=image,
-                multiview=True,
-                task_views=True,
-            )
-            prediction = self.perception_heads[version]["direction"](features["direction"])
-        return DIRECTIONS[int(prediction.argmax(dim=-1).item())]
 
     def _generate(self, model: Any, processor: Any, messages: list[dict[str, Any]],
                   request: InferenceRequest) -> tuple[str, float | None]:

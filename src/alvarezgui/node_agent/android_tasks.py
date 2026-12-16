@@ -3,7 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from alvarezgui.sokoban import LEVEL_COUNTS
+from alvarezgui.node_agent.android_world_tasks import TASK_SETS as ANDROID_WORLD_TASK_SETS
+from alvarezgui.node_agent.osworld_tasks import TASK_SETS as OSWORLD_TASK_SETS
 
 
 class UnsupportedAndroidTask(ValueError):
@@ -19,7 +20,6 @@ class AndroidTask:
     target_text: str | None = None
     # Start from the launcher's app list instead of the home screen.
     open_app_drawer: bool = False
-    sokoban_level: str | None = None
     # android_world:<TaskName>:<seed>; graded by the task's own is_successful, not package/text.
     android_world: tuple[str, int] | None = None
     # osworld:<domain>/<example_id>; graded by the task's own evaluator in the runtime.
@@ -80,18 +80,6 @@ def resolve_android_task(task_type: str, app_image: str) -> AndroidTask:
             target_package="org.chromium.webview_shell",
             target_text="Order complete",
         )
-    if task_type == "sokoban":
-        base, separator, level = app_image.partition(":")
-        known_levels = {
-            f"{split}-{index:03d}" for split, count in LEVEL_COUNTS.items() for index in range(count)
-        }
-        if base == "android-sokoban-v1" and (not separator or level in known_levels):
-            return AndroidTask(
-                task_kind="sokoban_fixture",
-                target_package="org.chromium.webview_shell",
-                target_text="Sokoban complete",
-                sokoban_level=level or None,
-            )
     if task_type == "android_world":
         from alvarezgui.node_agent.android_world_tasks import parse_app_image
 
@@ -115,19 +103,6 @@ SHOPPING_INSTRUCTION = (
     "Tap/swipe coordinates are normalized 0..999 over the whole screenshot, not cropped-WebView coordinates."
 )
 
-SOKOBAN_INSTRUCTION = (
-    "Push the box onto the goal to solve Sokoban. The player does not need to stand on the goal. "
-    "Board legend: # is a wall, @ is the player, $ is the box, . is the goal, "
-    "* is the box on the goal, and + is the player on the goal. "
-    "Inspect the current board after every action and choose the next direction from the current positions. "
-    "Coordinates are normalized 0..999 over the entire screenshot, with (0,0) at its top-left including Android chrome. "
-    "Use only the four direction buttons above the Android navigation bar. "
-    "Tap these full-screen button centers exactly: Up (500,653), Left (244,766), "
-    "Down (500,766), Right (756,766). "
-    "Never swipe, type, press Back, tap the board, tap the status bar, or tap Android navigation. "
-    "Finish only after Sokoban complete is visible."
-)
-
 # Tasks the console offers; each entry must resolve through resolve_android_task.
 TASK_CATALOG: tuple[dict[str, str], ...] = (
     {
@@ -135,12 +110,6 @@ TASK_CATALOG: tuple[dict[str, str], ...] = (
         "app_image": "android-shop-v1",
         "label": "测试商城下单",
         "instruction": SHOPPING_INSTRUCTION,
-    },
-    {
-        "task_type": "sokoban",
-        "app_image": "android-sokoban-v1",
-        "label": "推箱子小游戏",
-        "instruction": SOKOBAN_INSTRUCTION,
     },
     {
         "task_type": "android_launch_smoke_drawer",
@@ -154,51 +123,8 @@ TASK_CATALOG: tuple[dict[str, str], ...] = (
 
 # Named task sets: RL training pools and evaluation sets. A run stores the expanded task list,
 # so editing this table never changes what an existing run trained or evaluated on.
-# Single fixed tasks (shop, default Sokoban board, settings) stay out: RL on them repeats one
-# problem every round. purpose keeps the two sides apart: training picks only "train" sets,
-# evaluation (manual or a run's automatic one) only "eval" sets.
-def _sokoban_levels(*splits: str) -> list[dict[str, str]]:
-    return [{"task_type": "sokoban", "app_image": f"android-sokoban-v1:{split}-{index:03d}"}
-            for split in splits for index in range(LEVEL_COUNTS[split])]
-
-
-TASK_SETS: dict[str, dict[str, Any]] = {
-    "sokoban-train": {"label": "推箱子训练关卡", "purpose": "train", "tasks": _sokoban_levels("train")},
-    "sokoban-eval": {"label": "推箱子评测关卡", "purpose": "eval", "tasks": _sokoban_levels("validation", "test")},
-}
-
-
-def _android_world_task_sets() -> dict[str, dict[str, Any]]:
-    from alvarezgui.node_agent.android_world_tasks import TASK_SETS as sets
-
-    return sets
-
-
-def _osworld_task_sets() -> dict[str, dict[str, Any]]:
-    from alvarezgui.node_agent.osworld_tasks import TASK_SETS as sets
-
-    return sets
-
-
-TASK_SETS.update(_android_world_task_sets())
-TASK_SETS.update(_osworld_task_sets())
-
-
-def sokoban_action_allowed(action: dict[str, Any]) -> bool:
-    """Keep model actions inside the fixture controls and away from Android chrome."""
-    action_type = action["type"]
-    if action_type in {"wait", "terminate"}:
-        return True
-    if action_type != "tap":
-        return False
-    x, y = action["x"], action["y"]
-    # Normalized 0..999 bounds of the four buttons (the 720x1280 pixel boxes divided out).
-    return (
-        (383 <= x <= 615 and 604 <= y <= 703)
-        or (128 <= x <= 360 and 716 <= y <= 816)
-        or (383 <= x <= 615 and 716 <= y <= 816)
-        or (639 <= x <= 871 and 716 <= y <= 816)
-    )
+# Single fixed tasks (shop, settings) stay out: RL would repeat one problem every round.
+TASK_SETS: dict[str, dict[str, Any]] = {**ANDROID_WORLD_TASK_SETS, **OSWORLD_TASK_SETS}
 
 
 def default_instruction(task_type: str, app_image: str) -> str:
@@ -206,9 +132,6 @@ def default_instruction(task_type: str, app_image: str) -> str:
         from alvarezgui.node_agent.android_world_tasks import instruction
 
         return instruction(*resolve_android_task(task_type, app_image).android_world)
-    if task_type == "sokoban":
-        resolve_android_task(task_type, app_image)
-        return SOKOBAN_INSTRUCTION
     if task_type == "osworld":
         from alvarezgui.node_agent.osworld_tasks import instruction
 

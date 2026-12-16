@@ -22,6 +22,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from alvarezgui.h800_launcher import (  # noqa: E402
     CFS_ROOT,
+    H800_KUBECONFIG,
+    H800_TEMPLATE,
     SERVE_POD_SCRIPT,
     SGLANG_POD_SCRIPT,
     deployment_manifest,
@@ -29,7 +31,7 @@ from alvarezgui.h800_launcher import (  # noqa: E402
     sglang_servable,
     tensor_parallel_size,
 )
-from alvarezgui.node_agent.android_tasks import SOKOBAN_INSTRUCTION  # noqa: E402
+from alvarezgui.node_agent.android_tasks import SHOPPING_INSTRUCTION  # noqa: E402
 
 
 def kube(kubeconfig: str, *args: str, stdin: str | None = None) -> str:
@@ -133,13 +135,13 @@ if __name__ == "__main__":
     parser.add_argument("--version", required=True, help="registered model version, used as the serving key")
     parser.add_argument("--model-dir", help="directory under alvarez-models (defaults to --version)")
     parser.add_argument("--image", required=True)
-    parser.add_argument("--instruction", default=SOKOBAN_INSTRUCTION,
-                        help="default is the real Sokoban prompt: the endpoint rejects "
+    parser.add_argument("--instruction", default=SHOPPING_INSTRUCTION,
+                        help="default is the shopping fixture prompt: the endpoint rejects "
                              "anything that is not a single JSON action with 422")
     parser.add_argument("--root", default=str(CFS_ROOT))
     parser.add_argument("--work-root", help="pod work directory root; must stay outside alvarez-serving/")
-    parser.add_argument("--kubeconfig", default="/home/github/h800.yaml")
-    parser.add_argument("--template", default="ainf-run-data-cleaning-kbench-20261118-t141")
+    parser.add_argument("--kubeconfig", default=H800_KUBECONFIG)
+    parser.add_argument("--template", default=H800_TEMPLATE)
     parser.add_argument("--tag", default=time.strftime("%Y%m%d-%H%M%S"))
     parser.add_argument("--timeout", type=float, default=1800)
     parser.add_argument("--keep", action="store_true")

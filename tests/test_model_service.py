@@ -14,7 +14,6 @@ from alvarezgui.console_store import trial_outcome
 from alvarezgui.model_service import PolicyModelService, _parse_action
 from alvarezgui.model import InvalidActionOutputError
 from alvarezgui.node_agent.runtime import RuntimeOperationError
-from alvarezgui.sokoban import ACTIONS
 
 
 class PolicyModelServiceTest(unittest.TestCase):
@@ -63,7 +62,7 @@ class PolicyModelServiceTest(unittest.TestCase):
             for name in ("adapter_config.json", "adapter_model.safetensors", "README.md", "metrics.json",
                          "tokenizer.json", "chat_template.jinja"):
                 (adapter / name).write_text(name)
-            (adapter / "policy_config.json").write_text('{"visual_views": "full+board-crop", "finetuning_method": "lora", "coordinate_space": "normalized-1000"}')
+            (adapter / "policy_config.json").write_text('{"visual_views": "full", "finetuning_method": "lora", "coordinate_space": "normalized-1000"}')
             merged = Mock()
             merged.save_pretrained.side_effect = lambda path, **_: Path(path, "model.safetensors").write_text("full")
             peft = SimpleNamespace(PeftConfig=Mock(), PeftModel=Mock())
@@ -81,7 +80,7 @@ class PolicyModelServiceTest(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in output.iterdir()),
                              ["chat_template.jinja", "model.safetensors", "policy_config.json", "tokenizer.json"])
             self.assertEqual(json.loads((output / "policy_config.json").read_text()),
-                             {"visual_views": "full+board-crop", "finetuning_method": "full", "coordinate_space": "normalized-1000",
+                             {"visual_views": "full", "finetuning_method": "full", "coordinate_space": "normalized-1000",
                               "merged_from": str(adapter)})
             self.assertFalse(output.with_name(output.name + ".tmp").exists())
             self.assertEqual(json.loads((adapter / "policy_config.json").read_text())["finetuning_method"], "lora")
@@ -159,7 +158,6 @@ class PolicyModelServiceTest(unittest.TestCase):
         self.assertEqual(_parse_action('Next action: {"type":"back"}'), {"type": "back"})
 
     def test_parse_action_rejects_coordinates_outside_the_model_screen(self) -> None:
-        # Seen in run_f630a6de round 8: accepted by serving, then rejected by the trainer's dataset check.
         for raw in ('{"type":"tap","x":1000,"y":360}', '{"type":"tap","x":10,"y":1280}',
                     '{"type":"swipe","x1":0,"y1":0,"x2":1000,"y2":0}'):
             with self.subTest(raw=raw), self.assertRaises(InvalidActionOutputError):
@@ -178,11 +176,10 @@ class PolicyModelServiceTest(unittest.TestCase):
             service._model("base")
 
     def test_parse_action_rejects_non_integer_coordinates_like_the_trainer(self) -> None:
-        # Seen in run_6190bbd3 round 0: serving coerced "360" to 360, then the trainer rejected the row.
         from alvarezgui.policy_output import parse_policy_output
 
-        for raw in ('{"type":"tap","x":"360","y":"836"}', '{"type":"tap","x":360.0,"y":836}',
-                    '{"type":"wait","duration_ms":"500"}', '{"type":"tap","x":true,"y":836}'):
+        for raw in ('{"type":"tap","x":"100","y":"200"}', '{"type":"tap","x":100.0,"y":200}',
+                    '{"type":"wait","duration_ms":"500"}', '{"type":"tap","x":true,"y":200}'):
             with self.subTest(raw=raw):
                 with self.assertRaises(InvalidActionOutputError):
                     _parse_action(raw)
@@ -227,16 +224,16 @@ class PolicyModelServiceTest(unittest.TestCase):
         consumer._final_observation = consumer._upload_observation = consumer._destroy = Mock()
 
         consumer._next_action = Mock(side_effect=InvalidActionOutputError(
-            "model service returned HTTP 422: invalid action-v1 output", raw_output='{"type":"tap","x":544,980}',
+            "model service returned HTTP 422: invalid action-v1 output", raw_output='{"type":"tap","x":400,800}',
             output_format="action-v1"))
         with self.assertRaisesRegex(InvalidActionOutputError, "HTTP 422"):
             consumer._run_episode("t", "e", "s", "l")
         consumer.runtime.execute.assert_not_called()  # Nothing ran on the screen.
         _, _, step_id, _, action, reward, done, _, output, _ = recorded[-1]
         self.assertEqual((step_id, action["type"], reward["invalid_action"], done), (3, "terminate", True, False))
-        self.assertEqual((output["raw_output"], output["invalid"]), ('{"type":"tap","x":544,980}', True))
+        self.assertEqual((output["raw_output"], output["invalid"]), ('{"type":"tap","x":400,800}', True))
 
-        tap = {"type": "tap", "x": 544, "y": 836}
+        tap = {"type": "tap", "x": 400, "y": 700}
         consumer._next_action = Mock(return_value=(tap, {"raw_output": json.dumps(tap)}))
         consumer.runtime.execute.return_value = {"done": False, "reward": {"total": 0.0, "invalid_action": True}}
         with self.assertRaisesRegex(InvalidActionOutputError, "outside the task controls") as error:
@@ -346,8 +343,8 @@ class PolicyModelServiceTest(unittest.TestCase):
 
     def test_replayed_invalid_outputs_remain_rejected_with_evidence(self) -> None:
         for raw in (
-            '{\n"type":"tap","x":544, "y":980}\n}',
-            '{\n"type":"swipe","x1":176, "y1":980, "x2":544, "y2":980, "duration_ms":0}',
+            '{\n"type":"tap","x":400, "y":800}\n}',
+            '{\n"type":"swipe","x1":100, "y1":800, "x2":400, "y2":800, "duration_ms":0}',
         ):
             with self.subTest(raw=raw), self.assertRaises(InvalidActionOutputError) as caught:
                 _parse_action(raw)
@@ -356,7 +353,7 @@ class PolicyModelServiceTest(unittest.TestCase):
     def test_checkpoint_protocol_controls_prompt_budget_and_strict_parsing(self) -> None:
         from alvarezgui.model import InferenceRequest
 
-        tap = {"type": "tap", "x": 756, "y": 766}
+        tap = {"type": "tap", "x": 300, "y": 600}
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "policy_config.json").write_text(json.dumps({
                 "output_format": "action-v1", "max_tokens": 96, "coordinate_space": "normalized-1000",
@@ -383,88 +380,14 @@ class PolicyModelServiceTest(unittest.TestCase):
             service.unload_all()
             self.assertNotIn("v", service.policy_configs)
 
-    def test_removed_structured_protocol_checkpoint_is_refused(self) -> None:
+    def test_unknown_output_format_checkpoint_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "policy_config.json").write_text(json.dumps({
-                "output_format": "sokoban-plan-v1", "coordinate_space": "normalized-1000",
+                "output_format": "unsupported-v1", "coordinate_space": "normalized-1000",
             }))
             service = PolicyModelService(lambda _: directory, loader=lambda _: (object(), object(), None))
             with self.assertRaisesRegex(ValueError, "unsupported checkpoint output format"):
-                service.load("plan")
-
-    def test_multiview_checkpoint_supplies_training_views_in_order(self) -> None:
-        try:
-            from PIL import Image
-        except ImportError:
-            self.skipTest("Pillow is not installed")
-        from alvarezgui.policy_training import _board_crop_image
-        from alvarezgui.model import InferenceRequest
-
-        image = Image.new("RGB", (720, 1280), "black")
-        image.paste("red", (180, 270, 360, 650))
-        with tempfile.TemporaryDirectory() as directory:
-            (Path(directory) / "policy_config.json").write_text(json.dumps({
-                "visual_views": "full+board-crop", "coordinate_space": "normalized-1000",
-            }))
-            service = PolicyModelService(lambda _: directory, loader=lambda _: (object(), object(), None))
-            with patch("alvarezgui.model_service._read_image", return_value=image), patch.object(
-                service, "_generate", return_value=(json.dumps(ACTIONS["left"]), None)
-            ) as generate:
-                service.infer(InferenceRequest(
-                    request_id="r", model_version="multiview", instruction="solve", image_uri="data:,"
-                ))
-            content = generate.call_args.args[2][0]["content"]
-            self.assertEqual([part["type"] for part in content], ["image", "image", "text"])
-            self.assertIs(content[0]["image"], image)
-            self.assertEqual(content[1]["image"].tobytes(), _board_crop_image(image).tobytes())
-
-    def test_perception_direction_serializes_fixed_sokoban_action(self) -> None:
-        from alvarezgui.model import InferenceRequest
-
-        class FakeHeads:
-            def __contains__(self, name):
-                return name == "direction"
-
-            def __getitem__(self, name):
-                return Mock()
-
-            def to(self, _device):
-                return self
-
-        with tempfile.TemporaryDirectory() as directory:
-            checkpoint = Path(directory)
-            (checkpoint / "policy_config.json").write_text(json.dumps({
-                "output_format": "action-v1",
-                "max_tokens": 1,
-                "inference_mode": "perception_direction",
-                "coordinate_space": "normalized-1000",
-            }))
-            (checkpoint / "perception_config.json").write_text(json.dumps({
-                "direction": True,
-                "visual_views": "task-routed",
-                "head_views": {"direction": "board-crop"},
-            }))
-            torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
-            model = SimpleNamespace(device="cpu")
-            service = PolicyModelService(
-                lambda _: str(checkpoint),
-                loader=lambda _: (model, object(), torch),
-            )
-            request = InferenceRequest(
-                request_id="r", model_version="perception", instruction="solve", image_uri="data:,"
-            )
-            with patch.object(service, "_load_perception_heads", return_value=FakeHeads()), patch(
-                "alvarezgui.model_service._read_image", return_value=object()
-            ), patch.object(service, "_predict_direction", return_value="left") as predict, patch.object(
-                service, "_generate", side_effect=AssertionError("decoder must not run")
-            ):
-                response = service.infer(request)
-            self.assertEqual(response.action, ACTIONS["left"])
-            self.assertEqual(response.raw_output, '{"type":"tap","x":244,"y":766}')
-            self.assertEqual(response.output_format, "action-v1")
-            predict.assert_called_once()
-            service.unload_all()
-            self.assertNotIn("perception", service.perception_heads)
+                service.load("v")
 
     def test_http_rejection_preserves_structured_output_evidence(self) -> None:
         from alvarezgui.model import InferenceRequest

@@ -35,7 +35,8 @@ from urllib.request import Request, urlopen
 from alvarezgui.training_agent import ControlPlane, TrainingAgent, rollout_metrics, train_options
 
 log = logging.getLogger("alvarezgui.h800_launcher")
-CFS_ROOT = Path("/ainf-cfs/yangtianze")
+# Deployment settings come from var/platform.env (the systemd EnvironmentFile); defaults are this deployment's.
+CFS_ROOT = Path(os.environ.get("ALVAREZ_CFS_ROOT", "/ainf-cfs/yangtianze"))
 # Versions and datasets registered before CFS-only serving name the retired 4090 host's /home paths;
 # their content is at the same relative path on CFS. New registrations use CFS paths directly.
 PATH_MAP = (("/home/alvarez-models", "alvarez-models"), ("/home/alvarez-datasets", "alvarez-data"),
@@ -44,7 +45,11 @@ PATH_MAP = (("/home/alvarez-models", "alvarez-models"), ("/home/alvarez-datasets
 MERGE_TARGET = r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}"
 # Every H800 pod (training, rollout, evaluation) runs this image's Python: torch 2.14, transformers 5.19,
 # peft and accelerate preinstalled, so only the source snapshot goes on PYTHONPATH.
-H800_IMAGE = "iregistry.baidu-int.com/sglang-public/sglang_v0.5.23:base"
+H800_IMAGE = os.environ.get("ALVAREZ_H800_IMAGE", "iregistry.baidu-int.com/sglang-public/sglang_v0.5.23:base")
+# Default kubeconfig for the manual H800 tools (smoke_serve_h800, sglang_parity, imgwarm). The launcher service
+# itself gets its clusters from --kubeconfig/--template-deployment in its systemd unit.
+H800_KUBECONFIG = os.environ.get("ALVAREZ_H800_KUBECONFIG", "/home/github/h800.yaml")
+H800_TEMPLATE = os.environ.get("ALVAREZ_H800_TEMPLATE", "ainf-run-data-cleaning-kbench-20261118-t141")
 # Overridable so the same adapter can run outside the image.
 H800_PYTHON = os.environ.get("ALVAREZ_SGLANG_PYTHON", "/opt/sglang/bin/python3")
 # Some H800 nodes still run driver 535 (CUDA 12.2); the image's CUDA 13 forward-compat libraries let its
@@ -180,16 +185,13 @@ def rollout_weights(policy_path: str) -> str:
 #
 # The bar is task accuracy against a reference run, NOT token agreement with HF. HF and sglang differ
 # in kernels, attention implementation, batching and reduction order, so greedy decoding is only
-# reproducible within one execution path — comparing tokens across them measures nothing. Measured on
-# 24 held-out Sokoban screenshots, Qwen3.6 answered correctly 25.0% of the time on sglang and 20.8% on
-# HF; the earlier "greedy match 0.875" figure was a wrong criterion, and MiniCPM (90.6%) and Qwen3-VL
-# (74%) never reached their own greedy thresholds either.
+# reproducible within one execution path — comparing tokens across them measures nothing.
 SGLANG_MODEL_TYPES = ("minicpmv4_7", "qwen3_vl", "qwen3_5_moe")
 
 
 def sglang_servable(path: str | Path) -> bool:
     """Full weights of a verified architecture with a plain generation policy; the rest stays on HF serving
-    (adapters sglang cannot merge, perception heads, custom inference modes)."""
+    (adapters sglang cannot merge, custom inference modes)."""
     checkpoint = Path(path)
     if (checkpoint / "adapter_config.json").is_file() or not (checkpoint / "config.json").is_file():
         return False
@@ -211,8 +213,7 @@ def sglang_mergeable(path: str | Path) -> bool:
 def _plain_policy(checkpoint: Path) -> bool:
     policy_path = checkpoint / "policy_config.json"
     policy = json.loads(policy_path.read_text()) if policy_path.is_file() else {}
-    return (policy.get("inference_mode") is None and not (checkpoint / "perception_config.json").is_file()
-            and policy.get("visual_views", "full") in ("full", "full+board-crop"))
+    return policy.get("inference_mode") is None and policy.get("visual_views", "full") == "full"
 
 
 # One H800 card holds 80 GB. A serving pod reserves SGLANG_MEMORY of each card; the weights it loads
@@ -429,7 +430,7 @@ class H800Launcher:
     def deployment_name(run_id: str, work: str = "") -> str:
         """One name per pod workload; GRPO rounds get their own, so a terminating one never blocks the next."""
         suffix = f"-{work.removeprefix('round-')}" if work.startswith("round-") else ""
-        # run_<hex> ids keep their names; readable ids (run_dr_grpo_sokoban-train_...) would give an
+        # run_<hex> ids keep their names; readable ids (run_dr_grpo_android-world-train_...) would give an
         # invalid or colliding DNS name from their first 12 characters, so they use a digest instead.
         key = run_id.removeprefix("run_")[:12]
         if not re.fullmatch(r"[0-9a-f]+", key):
@@ -530,7 +531,7 @@ class H800Launcher:
         self.agent.log(run_id, f"created deployment {name}; waiting for an H800 pod")
 
     def stage(self, run: dict[str, Any], run_dir: Path) -> None:
-        base = self.stage_model(_uri_path(run.get("base_model_checkpoint_uri"), "base model"))
+        base = self.training_base(run)
         source = _uri_path(run.get("dataset_source"), "dataset")
         rows = [json.loads(line) for line in serving_file(source, self.root).decode().splitlines() if line.strip()]
         missing = [row["image"] for row in rows if not to_cfs(row["image"], self.root).is_file()]
@@ -548,6 +549,13 @@ class H800Launcher:
             "cards": tensor_parallel_size(base),
         }
         if run["algorithm"] == "sft":  # The trainer only resumes SFT.
+            if run["config"].get("finetuning_method") == "lora":
+                adapter = self.continuation_adapter(run, base)
+                if adapter is not None:
+                    spec["continuation_adapter"] = str(adapter)
+                    spec["cards"] = tensor_parallel_size(adapter)
+                    self.agent.log(run["run_id"], f"continuing LoRA {run['continuation_adapter']['version']} "
+                                                  f"from {run['base_model']}")
             spec["checkpoint_dir"] = str(run_dir / "resume")
             spec["resume_every_updates"] = run["config"].get("resume_every_updates")
         self.write_pod(run_dir, run_dir, spec)
@@ -559,13 +567,38 @@ class H800Launcher:
         return sha256_tree(run_dir / "src")
 
     def stage_online(self, run: dict[str, Any], run_dir: Path) -> None:
-        base = self.stage_model(_uri_path(run.get("base_model_checkpoint_uri"), "base model"))
-        # A LoRA base continues training its adapter; the trainer rejects it for full fine-tuning.
+        base = self.training_base(run)
         state = {"round": 0, "policy_version": run["base_model"], "policy_path": str(base), "step_offset": 0,
                  "metrics": {}, "source_sha256": self.snapshot_source(run_dir), "resident": True}
         (run_dir / "online.json").write_text(json.dumps(state, indent=2))
         self.agent.log(run["run_id"], f"online {run['algorithm']}: {run['config']['rounds']} rounds, "
                                       f"sampling and training on H800; base {base}")
+
+    def training_base(self, run: dict[str, Any]) -> Path:
+        # Check the files too: older registry entries may lack finetuning_method.
+        path = _uri_path(run.get("base_model_checkpoint_uri"), "base model")
+        if (to_cfs(path, self.root) / "adapter_config.json").is_file():
+            raise ValueError("training requires full weights; merge the LoRA adapter first")
+        return self.stage_model(path)
+
+    def continuation_adapter(self, run: dict[str, Any], base: Path) -> Path | None:
+        """Cross-check registry lineage against the merge manifest before starting a training pod."""
+        source = run.get("continuation_adapter")
+        policy = base / "policy_config.json"
+        merged_from = json.loads(policy.read_text()).get("merged_from") if policy.is_file() else None
+        if not source:
+            if merged_from:
+                raise ValueError(f"missing registered LoRA source for {base}")
+            return None
+        path = _uri_path(source["checkpoint_uri"], "continuation adapter")
+        target = to_cfs(path, self.root)
+        if merged_from and to_cfs(merged_from, self.root) != target:
+            raise ValueError(f"LoRA source mismatch for {base}: {target} != {merged_from}")
+        if not (target / "adapter_config.json").is_file() or not any(
+            (target / name).is_file() for name in ("adapter_model.safetensors", "adapter_model.bin")
+        ):
+            raise ValueError(f"missing LoRA adapter files: {target}")
+        return self.stage_model(path)
 
     def stage_model(self, path: str) -> Path:
         """CFS directory of a registered model; a legacy /home path must already have its CFS copy."""
@@ -721,7 +754,7 @@ class H800Launcher:
             self.write_pod(work, run_dir, {
                 "run": run, "base_model": state["policy_path"], "dataset": str(work / "train.jsonl"),
                 "output_dir": str(self.root / "alvarez-checkpoints" / run_id / work.name),
-                "step_offset": state["step_offset"],
+                "step_offset": state["step_offset"], "policy_round": number,
                 "sampling_temperature": run["config"].get("temperature"),
                 # The next round's sglang rollout service needs full weights; the last round has none.
                 "merge_for_rollout": number + 1 < config["rounds"],
@@ -1229,7 +1262,7 @@ class H800Launcher:
     def start_serving(self, evaluation: dict[str, Any]) -> None:
         """One pod per model: each has its own directory, token and endpoint, and fails or restarts alone.
 
-        Per model: sglang for full MiniCPM-V 4.7 weights or a LoRA over them (merged in its pod), else HF.
+        Evaluate registered full weights only, using sglang when supported and HF otherwise.
         """
         eval_id = evaluation["eval_id"]
         work = self.serving_root / eval_id
@@ -1243,10 +1276,9 @@ class H800Launcher:
             self.snapshot_source(work)
             for index, version in enumerate(versions):
                 path = self.serving_model(version)
+                if (path / "adapter_config.json").is_file():
+                    raise ValueError(f"evaluation requires full weights; merge LoRA adapter {version} first")
                 entry = {"path": str(path), "backend": "sglang" if sglang_servable(path) else "hf"}
-                if sglang_mergeable(path):
-                    entry = {"path": str(path), "backend": "sglang",
-                             "merged_copy": str(work / "merged" / quote(version, safe=""))}
                 model_work = work / "models" / str(index)
                 model_work.mkdir(parents=True)
                 token = model_work / "token"
@@ -1256,8 +1288,6 @@ class H800Launcher:
                 (model_work / "pod.sh").write_text(script.format(work=model_work, root=self.root, src=work / "src"))
                 # Weights larger than one card's reservation are split across cards; the pod then asks
                 # for that many. sglang shards the model with --tp-size, HF with its own device_map="auto".
-                # Always the registered path: a merged_copy is only written once the pod runs, and it
-                # comes out the size of the adapter's base model anyway.
                 cards = tensor_parallel_size(entry["path"])
                 spec = {"eval_id": eval_id, "index": index, "model_version": version, "models": {version: entry},
                         "sglang_memory": 0.8,  # The pod's cards are this model's alone.
@@ -1473,6 +1503,7 @@ def run_pod(run_dir: Path) -> None:
                         **train_options(run["config"], run["algorithm"]), checkpoint_dir=spec.get("checkpoint_dir"),
                         save_every=spec.get("save_every"), resume_every_updates=spec.get("resume_every_updates"),
                         sampling_temperature=spec.get("sampling_temperature"), cards=spec.get("cards", 1),
+                        policy_round=spec.get("policy_round", 0), continuation_adapter=spec.get("continuation_adapter"),
                         compute_old_logprob=run["algorithm"] != "sft", on_step=on_step)
     except Exception:
         (run_dir / "FAILED").write_text(traceback.format_exc())

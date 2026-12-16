@@ -51,7 +51,7 @@ QWEN3_VL = ModelFamily(
     image_concat={"pixel_values": 0, "image_grid_thw": 0},
     merger_module="model.visual.merger",
     # No prepare_model: the Conv3d-as-matmul patch fixed a 19.8 s patch embedding under torch 2.9; with torch
-    # 2.14+ Conv3d takes 0.7-1.8 ms, and the patch changed 18/96 greedy outputs (WORKLOG 11-25).
+    # 2.14+ Conv3d takes 0.7-1.8 ms, and the patch can change greedy outputs.
 )
 QWEN3_5_MOE = ModelFamily(
     name="Qwen3.6 MoE",

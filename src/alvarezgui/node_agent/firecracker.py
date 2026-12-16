@@ -80,7 +80,6 @@ class FirecrackerConfig:
     snapshot_timeout: float = 120.0
     shopping_fixture_url: str = "http://192.168.100.1:18090/shopping/"
     android_world_screen: str = "1080x2400@420"
-    sokoban_fixture_url: str = "http://192.168.100.1:18090/sokoban/"
 
 
 class _UnixHttp:
@@ -620,9 +619,7 @@ class FirecrackerAndroidRuntime(AndroidRuntime):
         name = self._netns_name(sandbox_id)
         gateway, guest = _GUEST_GATEWAY, _GUEST_IP
         adb, bridge = self.config.guest_adb_port, self.config.guest_screen_bridge_port
-        fixtures = sorted({urlsplit(url).port or 80
-                           for url in (self.config.shopping_fixture_url, self.config.sokoban_fixture_url)}
-                          | {self.config.console_port})
+        fixtures = sorted({urlsplit(self.config.shopping_fixture_url).port or 80, self.config.console_port})
 
         ip = self.config.ip_binary
 

@@ -1,20 +1,22 @@
 # 监督微调（SFT）设计
 
-本文说明平台怎么把一批轨迹变成可服务的 GUI 策略：数据契约、prompt 与 loss 掩码、LoRA 配方、多卡、断点续训、产物格式，以及训练结束后的评测。实现全部在 `src/alvarezgui/policy_training.py`（训练）和 `src/alvarezgui/model_families.py`（架构差异），控制面只负责白名单字段和调度。
+本文说明平台怎么把一批轨迹变成可服务的 GUI 策略。训练实现见 [policy_training.py](../src/alvarezgui/policy_training.py)，架构适配见 [model_families.py](../src/alvarezgui/model_families.py)。
 
-推箱子时代的实验记录保留在 [WORKLOG.md](../WORKLOG.md)，本文只描述当前 AndroidWorld 主线的通用设计。
+**SFT 是训练方法，RSI 是组织多轮改进的流程。** 有现成数据集时，可以直接新建 SFT 实验。要根据评测结果补数据、复核、训练并决定是否替换底座，请从 [RSI 操作手册](rsi.md) 开始。两条路径使用同一个训练器。
 
 ## 1. 一次 SFT 的完整链路
 
 ```mermaid
 flowchart LR
-    D["数据集 train.jsonl<br/>+ 同目录/CFS 图片"] --> V["load_dataset<br/>逐行硬校验"]
-    V --> P["launcher 暂存到 CFS<br/>spec.json + pod.sh"]
-    P --> G["H800 Pod<br/>train(algorithm=sft)"]
-    G --> C["output/final<br/>adapter + policy_config"]
-    C --> R["注册模型版本"]
-    R --> S["自动合并 LoRA<br/>&lt;version&gt;-merged"]
-    S --> E["自动评测<br/>android_world-eval"]
+    M["手动选择已注册数据集"] --> D["train.jsonl + 图片"]
+    I["RSI 抽查后组装、发布并注册"] --> D
+    D --> V["校验训练行、解析模型来源"]
+    V --> P["launcher 准备 CFS 路径与训练规格"]
+    P --> G["H800 Pod · SFT"]
+    G -->|LoRA| A["注册 adapter 并合并"]
+    G -->|全参数| R["注册完整权重"]
+    A --> R
+    R -->|配置了自动评测| E["评测完整权重；RSI 另带底座"]
 ```
 
 控制台点「新建训练实验」→ 算法选 `sft` → 控制面校验并写入 training run → `alvarez-h800-launcher` 认领、按基座权重大小申请卡数、把源码快照和数据集暂存到 CFS → Pod 里 `train()` 跑完 → 注册模型；LoRA 版本自动合并成 `<version>-merged`（控制面主机上的 Docker 容器，不占 H800），注册后按 `eval_set` 对合并版本起评测 Pod。
@@ -62,7 +64,38 @@ flowchart LR
 
 `invalid_output: true` 的行是例外：它是被拒绝的 rollout 输出，只用于在线 RL 的负 advantage，SFT 不会接收（`validate_rows` 只允许策略算法训练这类行）。
 
-数据来自教师录制，构建流程见 README 的[数据从哪来](../README.md#数据从哪来)。核心规则：`mistake` 步留在 history、不进目标；不以 `terminate` 结尾的 episode 整条丢弃。
+### 从录制轨迹到训练行
+
+教师在 Firecracker 中每执行一步，就把动作前的截图和动作记录到 `steps.jsonl`。只有官方判分通过才生成 `trajectory.jsonl`。后者仍是待审示范，不是模型直接读取的 `train.jsonl`。RSI 会先做自动审计、逐帧复核和同题联合复核，再让操作者抽查拟入集内容。
+
+`scripts/build_teacher_dataset.py` 按 episode 排序、构造历史窗口，再生成训练行。以「误点 → 返回 → 正确点击 → 完成」为例：
+
+| 原步骤 | 作为 assistant 目标 | 在下一步历史中 |
+|---|---|---|
+| 误点，标记 `mistake` | 否 | 保留误点，让学生看到需要恢复的状态 |
+| 返回纠正 | 是 | 保留纠正动作 |
+| 正确点击 | 是 | 保留正确动作 |
+| `terminate` | 是 | 轨迹结束 |
+
+这条示范有 4 个动作、3 个训练目标。不能先删除错误行再拼历史，否则模型看不到纠正动作的原因。RSI 的 `thought-action-v1` 使用最近 8 步；构建时折叠 thought 中的排版标点，不改 `text` 动作的字面内容。缺少终止动作的轨迹不入集。
+
+### RSI 增量数据与回放
+
+- **训练与评测分开**：正式 Firecracker 评测使用题面 seed `1000000`。训练用 `0–999` 中可用的 seed，排除评测保留段 `1000000–1000999`、同题历史使用过的 seed 及策略排除值。可以针对同一个任务类型补录，但不能拿评测轨迹当示范。
+- **新增部分**：只接收通过复核、覆盖要求和预算检查的整条轨迹。每题至少有两种有效入口或初始状态，且满足直接与恢复示范的配额。正文、截图和审核修改对应同一版候选。教师来源按实际录制模型写为 `gpt-teacher` 或 `opus-teacher`。
+- **历史部分**：[rsi_replay.py](../scripts/rsi_replay.py) 从所选底座的训练集沿 `qc.base.dataset_version` 向前追溯，增量集只提取当轮审核通过的新增示范，直到可信根数据集。去掉 `#r…` 重复轨迹和 `~dup…` 重复行，重查成功、历史、协议、来源与步数；不合格的整条排除，不截短凑预算。
+- **配比**：新增训练行总计出现 3 次，历史池按题抽 `max(1, round(合格 episode 数 × 0.2))` 条完整轨迹（无合格轨迹的题不抽）。按轮次和题名固定抽样。20% 指各题合格轨迹的抽样率，不是最终训练行中的占比。
+
+例如新增 100 个目标、抽中的历史轨迹合计 450 行，最终是 `100 × 3 + 450 = 750` 行。构建时按以下字段核对数据，不用「录制成功条数」推算训练样本数：
+
+| `qc.json` 字段 | 含义 |
+|---|---|
+| `episodes`、`new_rows`、`repeat_new` | 新入选的轨迹数、重复前的目标行数、总重复倍数 |
+| `replay_rows`、`rows` | 历史回放行数、最终总行数；`rows = new_rows × repeat_new + replay_rows` |
+| `added`、`dropped`、`coverage`、`spot_checks` | 逐条来源和审核、排除原因、各题覆盖及抽查指纹 |
+| `base`、`replay_pool`、`stage_versions` | 底座与父数据集、历史来源和抽样明细、各阶段策略版本 |
+
+RSI 将 `teacher-rsi-<轮次标识前8位>` 的 `train.jsonl`、`qc.json` 和新增截图发布到 `/home/alvarez-datasets/` 及 `${ALVAREZ_CFS_ROOT}/alvarez-data/` 下的同名目录。历史图片可以继续引用旧数据集，迁移或清理数据时不能只保留新目录。提交前会从 CFS 核对轮次、底座和策略版本。
 
 ## 3. Prompt 与 loss 掩码
 
@@ -94,7 +127,7 @@ loss 的粒度：
 
 - **每条样本内部**：对有效 assistant token 求平均（`_sft_sample_losses`），不是整批求和。
 - **每个累积窗口**：对窗口内实际样本数求平均，尾批不漏样本也不放大。
-- 因此 micro-batch 和梯度累积怎么配，每条样本的权重都不变。这是当初能放心开 batch 4 的前提（实测吞吐 4.2 倍，见 README「其他优化」）。
+- 因此 micro-batch 和梯度累积怎么配，每条样本的权重都不变。
 
 ## 4. 微调配方
 
@@ -117,7 +150,9 @@ LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0, bias="none",
 
 只训练 merger 是有实验依据的：视觉到语言的投影是模型适配新截图分布最薄的一层，单独放开它就有可观收益，而全放开视觉塔在几百条数据上只会过拟合。
 
-继续训练已有 adapter 时，`_lora_model` 会逐项比对配方（r、alpha、dropout、bias、各类 pattern、target 集合、modules_to_save 集合），不一致直接拒绝，不会悄悄用一个改了配方的 adapter 续训。另外 modules_to_save 的完整层在加载时会转成 FP32，否则 BF16 目标模块会把细微更新舍掉。
+控制台和 API 只允许选择完整权重。LoRA SFT（包括 RSI）选择合并版时，后台按注册信息 `metrics.merged_from` 找到原 adapter，用它的 `adapter_config.json` 指向的原始基座加载可训练增量，避免把同一增量叠加两次。实验记录和评测基线仍使用所选完整版本。合并来源缺失、已下线或与文件不符时停止，不改成新建 LoRA。普通基座没有合并来源，才会新建 adapter。
+
+全参数训练和在线 RL 的首轮仍从所选完整权重开始；同一 RL 实验的后续轮次沿用本实验的策略。续训时，`_lora_model` 会逐项比对配方（r、alpha、dropout、bias、各类 pattern、target 集合、modules_to_save 集合），不一致直接拒绝，不会悄悄用一个改了配方的 adapter 续训。另外 modules_to_save 的完整层在加载时会转成 FP32，否则 BF16 目标模块会把细微更新舍掉。
 
 ### 全参数
 
@@ -127,16 +162,22 @@ LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0, bias="none",
 
 | 参数 | `train()` 默认 | AndroidWorld 主线用法 |
 |---|---|---|
-| `learning_rate` | 1e-5 | 从当前最佳 adapter 续训 2e-5（v15）；从头训 5e-5（v8，LoRA + merger）；全参数用 1e-6 量级 |
+| `learning_rate` | 1e-5 | RSI 续训当前最佳模型对应的 LoRA 2e-5；从头训 5e-5（v8，LoRA + merger）；全参数用 1e-6 量级 |
 | `epochs` | 1 | 续训 1；从头训 2 |
 | `gradient_accumulation` | 1 | 32（有效 batch 32） |
 | `batch_size` | 1 | 1–4（micro-batch） |
 | `cache_preprocessed` | 关 | 开 |
 | `gradient_checkpointing` | 开 | 开（8B）；35B 视显存 |
 | `shuffle` | 关 | 开（按 seed + epoch 生成置换，续训可复现） |
-| `max_grad_norm` | 不裁剪 | **1.0**（v8 起的主线；每次更新前裁剪梯度 L2 范数，指标图保留裁剪前的值） |
+| `max_grad_norm` | 不裁剪 | v8 从头训练显式设为 **1.0**；当前 RSI 配方没有显式设置，不能从历史实验推断已启用裁剪 |
 | `save_every` | 不存 | 从头训 1（保留 epoch-1；Console 对应 `checkpoint_every`） |
 | `resume_every_updates` | 不存 | 10（每 10 次 update 存一次续训状态） |
+
+### RSI 提交的训练配方
+
+[脚本中的 `RECIPE`](../scripts/rsi_round.py) 使用 LoRA + merger、`thought-action-v1`、学习率 `2e-5`、1 epoch、`batch_size=1`、`gradient_accumulation=32`，开启预处理缓存和梯度检查点，每 10 次更新保存恢复状态。学习率、epoch 和回放配比来自[教师数据策略](../src/alvarezgui/teacher_data_policy.json)。训练器函数默认值、控制台表单默认值和 RSI 实际提交值不是一回事；复现实验要看该 run 的 `config` 和 `metrics.json`。
+
+**跨轮继续训练 LoRA 与同一 run 的故障恢复不同。** RSI 新建 run，继承可训练的 adapter 权重，使用新数据集和新的训练进度；不会接着上一轮的 optimizer 或 batch 游标训练。下面第 6 节描述的是同一 run 被抢占后的恢复。
 
 ## 5. 多卡与显存
 
@@ -164,7 +205,7 @@ H800 是 best-effort 资源，Pod 随时可能被抢占，所以 SFT 必须能�
 - 同目录只允许一个写入进程；基础模型和 processor 必须保持不变。
 - `epochs` 始终表示**总目标轮数**，包括已完成的。epoch 中途恢复时跳过已训的 batch，只重做上次保存之后的部分，不会多训一轮。
 - `shuffle` 的置换只由 `seed` 和 epoch 号决定，所以续训重放的是同一个顺序。
-- 配方（基座、学习率、累积、LoRA 开关、输出格式、seed、multiview、merger、顶部层、batch、预处理缓存、梯度检查点、shuffle、数据集与图片的 SHA-256）写进恢复目录，不一致会拒绝续训。
+- 配方（基座、学习率、累积、LoRA 开关、输出格式、seed、merger、顶部层、batch、预处理缓存、梯度检查点、shuffle、数据集与图片的 SHA-256）写进恢复目录，不一致会拒绝续训。
 - `elapsed_seconds` 只统计**本次调用**的训练/导出时间，不含模型和状态加载，也不含之前调用。看整次训练耗时要自己把日志里的多次调用加起来，这一点和 `metrics.json` 的字面意思不同。
 
 目前断言在多 Accelerate 进程下不支持：`checkpoint_dir` 和 `batch_size > 1` 都要求单进程。
@@ -191,7 +232,7 @@ H800 是 best-effort 资源，Pod 随时可能被抢占，所以 SFT 必须能�
 | `max_tokens` | 128 / 256 |
 | `finetuning_method` | `lora` / `full`；决定服务端是否要先合并 |
 | `train_merger_mlp` | 记录配方，便于审计 |
-| `visual_views` | `full` / `full+board-crop` |
+| `visual_views` | `full` |
 | `history_steps` | 服务端回放多少步历史；缺省表示这个 checkpoint 不看历史 |
 | `history_outcomes` | 历史里是否带当前前台包名的注解；只在训练时见过才开 |
 
@@ -201,16 +242,20 @@ H800 是 best-effort 资源，Pod 随时可能被抢占，所以 SFT 必须能�
 
 ## 8. 训练后自动评测
 
-控制面在 run 成功后按 `eval_set` 起评测，只评**训练后的模型**，不重复评 base（base 在同一题集上不变，重复评只会让 H800 占用翻倍）。需要 base 对照时手动发起，并和候选放进**同一个评测请求**。
+自动评测默认只评训练后的完整模型。LoRA 产物须等合并版本注册后再评测，合并失败不会改评 adapter。RSI 通过 `eval_baseline` 把训练底座和新模型放进**同一个评测请求**，两者都必须是完整权重。
 
 AndroidWorld 的分数跨天不可复现：初始状态按「今天」生成，50 步长轨迹会把微小差异级联放大。12-03 实测同一个 v2 checkpoint 跨天两次只有 13/84 动作序列完全一致，总分从 17/84 掉到 12/84。所以：
 
 - 比较模型 → 同一个评测请求，成对跑。
 - 跨天的绝对分数 → 只作参考，不写进结论。
 
-### AndroidWorld 上的已验证结果
+### RSI 正式验收与历史实验的区别
 
-当前最佳模型是 `sft-v15-cont-final`：以 v8 LoRA `run_sft_teacher-v8-thought_20261206-221018-final` 为底座，在 `teacher-v15-cont`（2500 行 = 新题 256 行 ×3 + v8 每题 20% episode 回放 1732 行）上续训，lr 2e-5、1 epoch，训练 run 为 `run_sft_teacher-v15-cont_20261214-164043`。与 v8 的两次同请求成对评测（97 题，每题参数 seed 1000000，基础设施 error 0）：
+RSI 使用 `eval_set=android_world-eval`、`eval_step_budget=official`、`eval_trials=4`、`temperature=0`。每道题只有一组题面参数；四次 trial 是重跑，不是四道独立题。只对两边都完整判分的题，比较各自成功次数，再按涨跌题数裁决。`pass@1`、`pass@k` 便于观察，但不能替代[RSI 的验收条件](rsi.md#6-成对评测与裁决)。
+
+下面是历史实验。题集、步数预算和运行环境曾经变化，不能把这些数字当成新一轮的对照组。
+
+历史实验 `sft-v15-cont-final`：以 v8 LoRA `run_sft_teacher-v8-thought_20261206-221018-final` 为底座，在 `teacher-v15-cont`（2500 行 = 新题 256 行 ×3 + v8 每题 20% episode 回放 1732 行）上续训，lr 2e-5、1 epoch，训练 run 为 `run_sft_teacher-v15-cont_20261214-164043`。下表列出与 v8 的三次同请求成对评测，均使用题面 seed `1000000` 和固定步数预算，不是现行 RSI 正式验收。`eval_3aae88ba` 有一条 v15 trial 被取消，所以分母是 387 而不是 388。
 
 | 评测 | v8 pass@1 | v8 pass@k | v15 pass@1 | v15 pass@k |
 |---|---:|---:|---:|---:|
@@ -218,7 +263,7 @@ AndroidWorld 的分数跨天不可复现：初始状态按「今天」生成，5
 | `eval_3aae88ba`（4 trial） | 206/388 | 62/97 | **222/387** | **70/97** |
 | `eval_2bc94d26`（95 题，4 trial） | 201/380 | 62/95 | **213/380** | **69/95** |
 
-3 道目标题（FilesDeleteFile / ClockTimerEntry / SystemCopyToClipboard）两次合计 v8 1/18、v15 11/18；其余 94 题没有掉分。Firecracker 正式评测集现为 95 题（两道依赖相机的题在 Docker Emulator 上跑），`eval_2bc94d26` 是四节点代码一致后的 95 题基线，以后按它比较；前两次评测里 Browser 三题和 ClockStopWatchRunning 的分数受节点间代码不一致影响，不当作模型差异。
+3 道目标题（FilesDeleteFile / ClockTimerEntry / SystemCopyToClipboard）两次合计 v8 1/18、v15 11/18；其余 94 题没有掉分。Firecracker 正式评测集现为 95 题（两道依赖相机的题在 Docker Emulator 上跑），`eval_2bc94d26` 是四节点代码一致后的历史 95 题基线；前两次评测里 Browser 三题和 ClockStopWatchRunning 的分数受节点间代码不一致影响，不当作模型差异。
 
 未训练的 **Qwen3.6-35B-A3B base 基线为 7/84**（`eval_458328d6…`），只作基座参照，不直接计算提升幅度。
 

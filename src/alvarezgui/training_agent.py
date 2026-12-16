@@ -19,6 +19,7 @@ from urllib.request import Request, urlopen
 
 log = logging.getLogger("alvarezgui.training_agent")
 SCORED_OUTCOMES = {"success", "unsuccessful", "invalid_output", "max_steps"}
+SFT_EVAL_MAX_STEPS = 50  # same as the formal AndroidWorld paired evaluations
 # Episode reward of an invalid output (unparseable JSON, or a tap outside the task controls): worse than
 # not solving (0) so the policy learns to stay in the action protocol, small next to success (1).
 # ponytail: fixed constant; make it a TrainingConfig knob if a run needs another value.
@@ -163,9 +164,9 @@ def policy_components(algorithm: str, config: dict[str, Any]) -> dict[str, Any]:
 
 
 def anchor_state(step: dict[str, Any]) -> str | None:
-    """GiGPO anchor key: the UI text the step started from (for Sokoban it includes the board).
+    """GiGPO anchor key: the UI text the step started from.
 
-    Not the screenshot hash: the status-bar clock makes identical boards hash differently."""
+    Not the screenshot hash: the status-bar clock makes identical screens hash differently."""
     ui_text = (step.get("observation") or {}).get("ui_text")
     return json.dumps(sorted(ui_text), ensure_ascii=False) if ui_text else None
 
@@ -352,29 +353,21 @@ class TrainingAgent:
             pending.write_text(json.dumps({"body": body, "idempotency_key": f"{run['run_id']}:auto-eval"}))
 
     def merge_once(self, run: dict[str, Any], version: str) -> str:
-        """Merge the run's LoRA adapter into full weights; return the version evaluations should use.
-
-        Each evaluation otherwise merges the adapter into its own serving directory (about 10 min and 66 GB
-        for v15) and throws the copy away. Best effort: any failure returns the adapter, which the
-        evaluation's own merge still serves, so a merge problem never costs the run its evaluation.
-        """
+        """Only evaluate full weights. Let the launcher retry publication if a merge cannot be queued."""
+        model = self.cp.call("GET", f"/internal/v1/model-versions/{quote(version, safe='')}")
+        if not model["adapter"]:
+            return version
         target = f"{version}-merged"
+        if len(target) > 100:  # Custom names may already fill the merge API's limit before suffixes.
+            target = f"{run['run_id']}-merged"
         try:
-            model = self.cp.call("GET", f"/internal/v1/model-versions/{quote(version, safe='')}")
-            if not model["adapter"]:
-                return version
             self.cp.call("POST", f"/api/v1/model-versions/{quote(version, safe='')}/merge",
                          {"target_version": target})
-            self.log(run["run_id"], f"merging {version} -> {target}")
-            return target
         except HTTPError as exc:
-            if exc.code == 409:  # already merged, or a merge into the same target is queued
-                return target
-            self.log(run["run_id"], f"merge skipped, evaluations will merge {version} themselves: {exc}")
-            return version
-        except (OSError, KeyError) as exc:
-            self.log(run["run_id"], f"merge skipped, evaluations will merge {version} themselves: {exc}")
-            return version
+            if exc.code != 409:  # Already registered or queued on a previous tick.
+                raise
+        self.log(run["run_id"], f"merging {version} -> {target}")
+        return target
 
     def prune_checkpoints(self, run: dict[str, Any], keep: str) -> None:
         """Best effort: a checkpoint that cannot be deleted stays listed and can be deleted by hand."""
@@ -407,13 +400,15 @@ class TrainingAgent:
         if not (config.get("eval_trials") and tasks):
             return None
         return {
-            # Only the trained model: the base scores the same on every run with the same eval set
-            # (7/84 in all four 12-02 AndroidWorld evals) and doubled each evaluation's H800 time.
-            # Compare against the base with a manual evaluation when one is needed.
-            "model_versions": [version],
+            # eval_baseline pairs the trained model with its base in one request (RSI rounds compare on the
+            # same day); without it only the trained model runs.
+            "model_versions": [config["eval_baseline"], version] if config.get("eval_baseline") else [version],
             "tasks": tasks,
             "trials_per_task": config["eval_trials"],
-            "max_steps": config["max_steps"],
+            # Online RL evaluates at its rollout length. SFT has no rollouts: its config max_steps (default 3)
+            # is unused in training and capped v16's auto-eval at 3 steps, so SFT uses the formal-eval length.
+            "max_steps": config["max_steps"] if run.get("algorithm") != "sft" else SFT_EVAL_MAX_STEPS,
+            **({"step_budget": "official"} if config.get("eval_step_budget") == "official" else {}),
             "temperature": 0.0,
             "seed": config.get("seed", 0),
             "run_id": run["run_id"],
@@ -578,6 +573,8 @@ class TrainingAgent:
         """Register ``output_dir`` (a CFS path) as ``<model_name>-<suffix>``."""
         if not any((output_dir / name).is_file() for name in ("config.json", "adapter_config.json")):
             raise RuntimeError(f"training did not produce a reloadable checkpoint in {output_dir}")
+        if (output_dir / "adapter_config.json").is_file():
+            metrics = {**metrics, "finetuning_method": "lora"}
         model_name = run.get("config", {}).get("model_name") or run["run_id"]
         version = f"{model_name}-{suffix}"
         try:
@@ -631,7 +628,6 @@ def train_options(config: dict[str, Any], algorithm: str | None = None) -> dict[
         "gradient_accumulation": config["gradient_accumulation"],
         "finetuning_method": config.get("finetuning_method", "full"),
         "train_merger_mlp": config.get("train_merger_mlp", False),
-        "multiview": config.get("multiview", False),
         "batch_size": config.get("batch_size", 1),
         "cache_preprocessed": config.get("cache_preprocessed", False),
         "gradient_checkpointing": config.get("gradient_checkpointing", True),

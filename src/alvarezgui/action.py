@@ -63,8 +63,6 @@ class WaitAction(Action):
     duration_ms: int = Field(default=1_000, ge=1, le=120_000)
 
 
-# Desktop-only actions (osworld). The android prompts never offer them, so a checkpoint trained
-# there keeps emitting the types it was taught.
 class DoubleClickAction(Action):
     type: Literal["double_click"] = "double_click"
     x: int = Field(ge=0, lt=COORDINATE_SCALE)
@@ -104,7 +102,9 @@ class TerminateAction(Action):
     answer: str | None = Field(default=None, max_length=2_000)
 
 
-_ACTION_TYPES = {
+# One action space per device family. Each output format names exactly one (policy_output), so a
+# checkpoint, its training rows and its serving all agree on which actions exist.
+ANDROID_ACTIONS: dict[str, type[Action]] = {
     "tap": TapAction,
     "swipe": SwipeAction,
     "text": TextAction,
@@ -112,22 +112,32 @@ _ACTION_TYPES = {
     "home": HomeAction,
     "enter": EnterAction,
     "long_press": LongPressAction,
-    "double_click": DoubleClickAction,
-    "right_click": RightClickAction,
-    "scroll": ScrollAction,
-    "hotkey": HotkeyAction,
     "wait": WaitAction,
     "terminate": TerminateAction,
 }
+# A Linux desktop (osworld): no back/home/long_press; swipe is a left-button drag.
+DESKTOP_ACTIONS: dict[str, type[Action]] = {
+    "tap": TapAction,
+    "double_click": DoubleClickAction,
+    "right_click": RightClickAction,
+    "swipe": SwipeAction,
+    "scroll": ScrollAction,
+    "text": TextAction,
+    "hotkey": HotkeyAction,
+    "enter": EnterAction,
+    "wait": WaitAction,
+    "terminate": TerminateAction,
+}
+ACTION_SPACES: dict[str, dict[str, type[Action]]] = {"android": ANDROID_ACTIONS, "desktop": DESKTOP_ACTIONS}
 
 
-def validate_action(value: Any) -> dict[str, Any]:
+def validate_action(value: Any, space: str = "android") -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("action must be an object")
     action_type = value.get("type")
-    model = _ACTION_TYPES.get(action_type)
+    model = ACTION_SPACES[space].get(action_type)
     if model is None:
-        raise ValueError(f"unsupported action type: {action_type!r}")
+        raise ValueError(f"unsupported {space} action type: {action_type!r}")
     try:
         return model.model_validate(value).model_dump(mode="json", exclude_none=True)
     except ValidationError as exc:
@@ -156,4 +166,3 @@ def normalize_point(x: float, y: float, width: int, height: int) -> tuple[int, i
     """Device pixels (or any width x height frame) to normalized model coordinates."""
     clamp = lambda value, size: min(COORDINATE_SCALE - 1, max(0, round(value * COORDINATE_SCALE / size)))
     return clamp(x, width), clamp(y, height)
-

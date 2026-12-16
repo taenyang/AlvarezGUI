@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
-import inspect
 import json
 import math
 import random
@@ -16,23 +15,13 @@ from typing import Any, Callable, Iterable
 
 from alvarezgui.action import COORDINATE_SPACE
 from alvarezgui.model_service import _read_image, token_entropies
-from alvarezgui.model_families import MINICPM_V_4_7, ModelFamily, model_family, prepare_model
+from alvarezgui.model_families import ModelFamily, model_family, prepare_model
 from alvarezgui.policy_output import MAX_TOKENS as POLICY_MAX_TOKENS
 from alvarezgui.node_agent.android_world_tasks import EVAL_SEEDS, parse_app_image
-from alvarezgui.policy_output import THOUGHT_MAX_WORDS, history_steps, parse_policy_output, policy_instruction
-from alvarezgui.sokoban import parse_board
+from alvarezgui.policy_output import (THOUGHT_FORMATS, THOUGHT_MAX_WORDS, history_steps, parse_policy_output,
+                                      policy_instruction)
 
 POLICY_ALGORITHMS = {"grpo", "dapo", "dr_grpo", "gigpo"}
-PERCEPTION_CLASSES = 48
-DIRECTION_CLASSES = 4
-DIRECTION_HIDDEN = 256
-DIRECTIONS = ("up", "down", "left", "right")
-# Sokoban board crop as fractions of the screenshot (measured as (180,270,540,650) on 720x1280),
-# upscaled to the size the perception heads were tuned on.
-PERCEPTION_CROP_FRACTIONS = (0.25, 0.2109375, 0.75, 0.5078125)
-PERCEPTION_CROP_SIZE = (720, 760)
-PERCEPTION_MODEL_SIZE = (720, 1280)
-PERCEPTION_HEAD_VIEWS = {"player": "full", "box": "full", "goal": "full", "wall": "board-crop", "direction": "board-crop"}
 
 
 class DatasetValidationError(ValueError):
@@ -146,7 +135,7 @@ def validate_rows(rows: list[dict[str, Any]], output_format: str,
             raise DatasetValidationError(f"row {row.get('id')!r} uses evaluation seed {parsed[1]}; train on TRAIN_SEEDS")
         # Teacher targets must keep the prompt's word limit. Policy rows are the policy's own executed samples:
         # their logprob must be trained as sampled, so a long thought is the reward's business, not a reject.
-        if algorithm is not None and output_format == "thought-action-v1" and algorithm not in POLICY_ALGORITHMS:
+        if algorithm is not None and output_format in THOUGHT_FORMATS and algorithm not in POLICY_ALGORITHMS:
             thought = str(json.loads(row["conversations"][-1]["content"]).get("thought", ""))
             if len(thought.split()) > THOUGHT_MAX_WORDS:
                 raise DatasetValidationError(f"row {row.get('id')!r} thought exceeds {THOUGHT_MAX_WORDS} words")
@@ -298,20 +287,6 @@ def _lora_model(
     return model
 
 
-def _board_crop_image(image: Any) -> Any:
-    from PIL import Image
-
-    width, height = image.size
-    left, top, right, bottom = PERCEPTION_CROP_FRACTIONS
-    box = (round(left * width), round(top * height), round(right * width), round(bottom * height))
-    return (
-        image.crop(box)
-        .resize(PERCEPTION_CROP_SIZE, Image.Resampling.LANCZOS)
-        .resize(PERCEPTION_MODEL_SIZE, Image.Resampling.LANCZOS)
-        .convert("RGB")
-    )
-
-
 def _messages(row: dict[str, Any], image: Any) -> list[dict[str, Any]]:
     images = image if isinstance(image, (list, tuple)) else (image,)
     messages = []
@@ -330,12 +305,8 @@ def _prepare(
     *,
     family: ModelFamily,
     prompt_only: bool = False,
-    image: Any | None = None,
-    multiview: bool = False,
 ) -> tuple[Any, int]:
-    image = image if image is not None else _read_image(Path(row["image"]).as_uri(), 30)
-    if multiview:
-        image = (image, _board_crop_image(image))
+    image = _read_image(Path(row["image"]).as_uri(), 30)
     messages = _messages(row, image)
     if prompt_only:
         messages = messages[:-1]
@@ -357,10 +328,9 @@ def _masked_batch(
     torch: Any,
     *,
     family: ModelFamily,
-    multiview: bool = False,
 ) -> tuple[Any, Any]:
-    batch, _ = _prepare(processor, row, family=family, multiview=multiview)
-    prompt, prompt_length = _prepare(processor, row, family=family, prompt_only=True, multiview=multiview)
+    batch, _ = _prepare(processor, row, family=family)
+    prompt, prompt_length = _prepare(processor, row, family=family, prompt_only=True)
     if not torch.equal(batch.input_ids[:, :prompt_length], prompt.input_ids):
         # Loss masking assumes the chat template renders the prompt identically with and without the answer.
         raise ValueError(f"{family.name} chat template: the prompt is not a prefix of the full conversation")
@@ -416,264 +386,6 @@ def _move(batch: Any, device: Any) -> Any:
     return batch.to(device) if hasattr(batch, "to") else {key: value.to(device) for key, value in batch.items()}
 
 
-def _perception_feature_views(
-    model: Any,
-    processor: Any,
-    row: dict[str, Any],
-    torch: Any,
-    device: Any,
-    *,
-    image: Any | None = None,
-    multiview: bool = False,
-    required_views: set[str] | None = None,
-) -> dict[str, Any]:
-    # Perception heads read MiniCPM vision-encoder internals; train_perception rejects other families.
-    if not multiview:
-        if image is None:
-            batch, _ = _prepare(processor, row, family=MINICPM_V_4_7, prompt_only=True)
-        else:
-            batch, _ = _prepare(processor, row, family=MINICPM_V_4_7, prompt_only=True, image=image)
-        return {"full": _visual_features(model, _move(batch, device), torch, spatial=True).float()}
-    full_image = image if image is not None else _read_image(Path(row["image"]).as_uri(), 30)
-    images = {"full": full_image, "board-crop": _board_crop_image(full_image)}
-    return {
-        view: _visual_features(
-            model, _move(_prepare(processor, row, family=MINICPM_V_4_7, prompt_only=True, image=view_image)[0], device),
-            torch, spatial=True
-        ).float()
-        for view, view_image in images.items()
-        if required_views is None or view in required_views
-    }
-
-
-def _perception_features(
-    model: Any,
-    processor: Any,
-    row: dict[str, Any],
-    torch: Any,
-    device: Any,
-    *,
-    image: Any | None = None,
-    multiview: bool = False,
-) -> Any:
-    views = _perception_feature_views(model, processor, row, torch, device, image=image, multiview=multiview)
-    return torch.cat(list(views.values()), dim=-1) if multiview else views["full"]
-
-
-def _perception_head_features(
-    model: Any,
-    processor: Any,
-    row: dict[str, Any],
-    torch: Any,
-    device: Any,
-    head_names: Iterable[str],
-    *,
-    image: Any | None = None,
-    multiview: bool = False,
-    task_views: bool = False,
-) -> dict[str, Any]:
-    if task_views:
-        head_names = tuple(head_names)
-        views = _perception_feature_views(
-            model, processor, row, torch, device, image=image, multiview=True,
-            required_views={PERCEPTION_HEAD_VIEWS[name] for name in head_names},
-        )
-        return {name: views[PERCEPTION_HEAD_VIEWS[name]] for name in head_names}
-    feature = _perception_features(model, processor, row, torch, device, image=image, multiview=multiview)
-    return {name: feature for name in head_names}
-
-
-def _structured_targets(row: dict[str, Any]) -> tuple[int, int, int, list[float]]:
-    try:
-        walls, player, box, goal = parse_board(row["board"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise DatasetValidationError("perception rows require a valid six-by-eight board") from exc
-    wall_target = [float((row_index, column) in walls)
-                   for row_index in range(6) for column in range(8)]
-    return (player[0] * 8 + player[1], box[0] * 8 + box[1],
-            goal[0] * 8 + goal[1], wall_target)
-
-
-def _perception_targets(row: dict[str, Any]) -> tuple[int, int]:
-    player, box, _, _ = _structured_targets(row)
-    return player, box
-
-
-def _direction_target(row: dict[str, Any]) -> int:
-    direction = row.get("direction")
-    if direction not in DIRECTIONS:
-        raise DatasetValidationError("direction perception rows require a valid direction label")
-    return DIRECTIONS.index(direction)
-
-
-def _direction_targets(row: dict[str, Any]) -> tuple[int, ...]:
-    directions = row.get("optimal_directions")
-    if directions is None:
-        return (_direction_target(row),)
-    if (not isinstance(directions, list) or not directions
-            or any(direction not in DIRECTIONS for direction in directions)):
-        raise DatasetValidationError("direction perception rows require valid optimal direction labels")
-    teacher = _direction_target(row)
-    targets = tuple(dict.fromkeys(DIRECTIONS.index(direction) for direction in directions))
-    if teacher not in targets:
-        raise DatasetValidationError("teacher direction must be one of the optimal directions")
-    return targets
-
-
-def _visual_kwargs(method: Callable[..., Any], batch: Any) -> dict[str, Any]:
-    values = {
-        "pixel_values": batch.get("pixel_values"),
-        "image_bound": batch.get("image_bound"),
-        "tgt_sizes": batch.get("tgt_sizes", batch.get("target_sizes")),
-        "target_sizes": batch.get("target_sizes", batch.get("tgt_sizes")),
-        "image_grid_thw": batch.get("image_grid_thw"),
-    }
-    parameters = inspect.signature(method).parameters
-    if any(parameter.kind is parameter.VAR_KEYWORD for parameter in parameters.values()):
-        return {key: value for key, value in values.items() if value is not None}
-    return {key: value for key, value in values.items() if key in parameters and value is not None}
-
-
-def _pool_visual_tensor(value: Any, torch: Any, batch_size: int) -> Any:
-    if not isinstance(value, torch.Tensor) or value.ndim == 0:
-        raise RuntimeError("visual encoder must return tensors")
-    if value.ndim == 1:
-        return value.unsqueeze(0)
-    if value.ndim == 2:
-        if value.shape[0] == batch_size:
-            return value
-        return value.mean(dim=0, keepdim=True)
-    if value.shape[0] != batch_size:
-        value = value.reshape(1, -1, value.shape[-1])
-    else:
-        value = value.reshape(batch_size, -1, value.shape[-1])
-    return value.mean(dim=1)
-
-
-def _pool_visual(value: Any, torch: Any, batch_size: int) -> Any:
-    if hasattr(value, "last_hidden_state"):
-        value = value.last_hidden_state
-    elif hasattr(value, "pooler_output"):
-        value = value.pooler_output
-    if isinstance(value, list):
-        if batch_size == 1:
-            pooled = [_pool_visual(item, torch, 1) for item in value]
-            return torch.cat(pooled, dim=0).mean(dim=0, keepdim=True)
-        if all(isinstance(item, torch.Tensor) for item in value):
-            return torch.cat([_pool_visual_tensor(item, torch, 1) for item in value], dim=0)
-        return _pool_visual(value[0], torch, batch_size)
-    if isinstance(value, tuple):
-        return _pool_visual(value[0], torch, batch_size)
-    return _pool_visual_tensor(value, torch, batch_size)
-
-
-def _pool_spatial_tensor(value: Any, torch: Any, tokens: int) -> Any:
-    if not isinstance(value, torch.Tensor) or value.ndim not in (2, 3):
-        raise RuntimeError("spatial visual encoder output must be a 2D or 3D tensor")
-    if value.ndim == 2:
-        value = value.unsqueeze(0)
-    pooled = torch.nn.functional.adaptive_avg_pool1d(value.transpose(1, 2), tokens)
-    return pooled.transpose(1, 2).reshape(value.shape[0], -1)
-
-
-def _pool_spatial(value: Any, torch: Any, batch_size: int, tokens: int = 16) -> Any:
-    if hasattr(value, "pooler_output") and isinstance(value.pooler_output, list):
-        value = value.pooler_output
-    elif hasattr(value, "last_hidden_state"):
-        value = value.last_hidden_state
-    elif hasattr(value, "pooler_output"):
-        value = value.pooler_output
-    if isinstance(value, list):
-        if batch_size != 1 or not value:
-            raise RuntimeError("spatial visual pooling requires one image with non-empty slices")
-        return torch.cat([_pool_spatial_tensor(item, torch, tokens) for item in value], dim=-1)
-    if isinstance(value, tuple):
-        return _pool_spatial(value[0], torch, batch_size, tokens)
-    return _pool_spatial_tensor(value, torch, tokens)
-
-
-def _visual_features(model: Any, batch: Any, torch: Any, *, spatial: bool = False) -> Any:
-    owners = [model, getattr(model, "module", None), getattr(model, "model", None)]
-    for owner in owners:
-        if owner is None:
-            continue
-        for name in ("get_vision_embedding", "get_image_features"):
-            method = getattr(owner, name, None)
-            if callable(method):
-                features = method(**_visual_kwargs(method, batch))
-                batch_size = int(batch["input_ids"].shape[0]) if "input_ids" in batch else 1
-                return (_pool_spatial(features, torch, batch_size)
-                        if spatial else _pool_visual(features, torch, batch_size))
-    for owner in owners:
-        if owner is None:
-            continue
-        for name in ("vision_tower", "vision_model"):
-            encoder = getattr(owner, name, None)
-            pixel_values = batch.get("pixel_values")
-            if callable(encoder) and pixel_values is not None:
-                features = encoder(pixel_values, output_hidden_states=False)
-                batch_size = int(batch["input_ids"].shape[0]) if "input_ids" in batch else 1
-                return (_pool_spatial(features, torch, batch_size)
-                        if spatial else _pool_visual(features, torch, batch_size))
-    raise RuntimeError("MiniCPM model exposes no supported visual feature encoder")
-
-
-def _perception_checkpoint(heads: Any, accelerator: Any, output_dir: Path, config: dict[str, Any]) -> None:
-    accelerator.wait_for_everyone()
-    if accelerator.is_main_process:
-        output_dir.mkdir(parents=True, exist_ok=True)
-        torch = __import__("torch")
-        torch.save(accelerator.unwrap_model(heads).state_dict(), output_dir / "perception_head.pt")
-        (output_dir / "perception_config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
-        if config.get("direction") and config.get("visual_views") == "task-routed":
-            (output_dir / "policy_config.json").write_text(json.dumps({
-                "output_format": "action-v1",
-                "coordinate_space": COORDINATE_SPACE,
-                "max_tokens": 1,
-                "inference_mode": "perception_direction",
-                "base_model": config["base_model"],
-            }, indent=2), encoding="utf-8")
-
-
-def _direction_head(torch: Any, feature_dim: int, mlp: bool) -> Any:
-    if not mlp:
-        return torch.nn.Linear(feature_dim, DIRECTION_CLASSES)
-    return torch.nn.Sequential(
-        torch.nn.Linear(feature_dim, DIRECTION_HIDDEN),
-        torch.nn.GELU(),
-        torch.nn.Linear(DIRECTION_HIDDEN, DIRECTION_CLASSES),
-    )
-
-
-def load_perception_head(checkpoint: str | Path, torch: Any) -> Any:
-    config = json.loads((Path(checkpoint) / "perception_config.json").read_text(encoding="utf-8"))
-    if config.get("classes") != PERCEPTION_CLASSES or type(config.get("feature_dim")) is not int:
-        raise ValueError("invalid perception checkpoint configuration")
-    feature_dims = config.get("feature_dims", {})
-    if not isinstance(feature_dims, dict) or any(type(value) is not int for value in feature_dims.values()):
-        raise ValueError("invalid perception feature dimensions")
-
-    def head_dim(name: str) -> int:
-        return feature_dims.get(name, config["feature_dim"])
-
-    heads = torch.nn.ModuleDict({
-        "player": torch.nn.Linear(head_dim("player"), PERCEPTION_CLASSES),
-        "box": torch.nn.Linear(head_dim("box"), PERCEPTION_CLASSES),
-    })
-    if config.get("structured_state", False):
-        heads["goal"] = torch.nn.Linear(head_dim("goal"), PERCEPTION_CLASSES)
-        heads["wall"] = torch.nn.Linear(head_dim("wall"), PERCEPTION_CLASSES)
-    if config.get("direction", False):
-        heads["direction"] = _direction_head(torch, head_dim("direction"), config.get("direction_mlp", False))
-    try:
-        state = torch.load(Path(checkpoint) / "perception_head.pt", map_location="cpu", weights_only=True)
-    except TypeError:
-        state = torch.load(Path(checkpoint) / "perception_head.pt", map_location="cpu")
-    heads.load_state_dict(state)
-    heads.eval()
-    return heads
-
-
 def _checkpoint(model: Any, processor: Any, accelerator: Any, output_dir: Path) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     accelerator.wait_for_everyone()
@@ -721,258 +433,6 @@ def _validate_grpo_rows(rows: list[dict[str, Any]], group_size: int, require_old
     # Precomputed episode-level advantages already encode the group baseline.
     if not all("advantage" in row for row in rows) and any(count < group_size for count in group_counts.values()):
         raise DatasetValidationError("each policy group must contain group_size rollouts")
-
-
-def train_perception(
-    base_model: str,
-    rows: list[dict[str, Any]],
-    output_dir: str | Path,
-    *,
-    learning_rate: float = 1e-3,
-    epochs: int = 10,
-    gradient_accumulation: int = 1,
-    on_step: Callable[[int, dict[str, float]], None] | None = None,
-    seed: int = 20261117,
-    direction: bool = False,
-    direction_mlp: bool = False,
-    structured_state: bool = False,
-    multiview: bool = False,
-    task_views: bool = False,
-) -> dict[str, Any]:
-    """Train frozen-vision heads for board state and, optionally, direction."""
-    if not rows or epochs < 1 or gradient_accumulation < 1 or learning_rate <= 0:
-        raise ValueError("perception training requires rows, positive learning rate, epochs and gradient_accumulation")
-    if not isinstance(seed, int) or isinstance(seed, bool) or not 0 <= seed < 2**32:
-        raise ValueError("seed must be an integer in [0, 2**32)")
-    if direction_mlp and not direction:
-        raise ValueError("direction_mlp requires direction=True")
-    if task_views:
-        multiview = True
-    structured_targets = [_structured_targets(row) for row in rows] if structured_state else None
-    targets = [target[:2] for target in structured_targets] if structured_targets is not None else [
-        _perception_targets(row) for row in rows
-    ]
-    direction_targets = [_direction_targets(row) for row in rows] if direction else None
-    direction_labels = [_direction_target(row) for row in rows] if direction else None
-    for row in rows:
-        _validate_protocol(row, row.get("output_format", "action-v1"))
-    if _adapter_base_model(base_model) is not None:
-        raise ValueError("perception training requires a base model, not an adapter checkpoint")
-
-    torch, Accelerator, AutoModelForImageTextToText, AutoProcessor = _imports()
-    from accelerate.utils import set_seed
-
-    set_seed(seed)
-    accelerator = Accelerator(gradient_accumulation_steps=gradient_accumulation, mixed_precision="bf16")
-    processor = AutoProcessor.from_pretrained(base_model)
-    model = AutoModelForImageTextToText.from_pretrained(base_model, torch_dtype=torch.bfloat16)
-    if model_family(model.config) is not MINICPM_V_4_7:
-        raise ValueError("perception diagnostics support MiniCPM-V 4.7 only")
-    model.requires_grad_(False)
-    model.eval()
-    model.to(accelerator.device)
-    head_names = ["player", "box"]
-    if structured_state:
-        head_names.extend(("goal", "wall"))
-    if direction:
-        head_names.append("direction")
-    with torch.no_grad():
-        cached_features = [
-            {
-                name: feature.detach().cpu()
-                for name, feature in _perception_head_features(
-                    model, processor, row, torch, accelerator.device, head_names,
-                    multiview=multiview, task_views=task_views,
-                ).items()
-            }
-            for row in rows
-        ]
-    feature_dims = {name: int(feature.shape[-1]) for name, feature in cached_features[0].items()}
-    feature_dim = feature_dims["player"]
-    heads = torch.nn.ModuleDict({
-        "player": torch.nn.Linear(feature_dims["player"], PERCEPTION_CLASSES),
-        "box": torch.nn.Linear(feature_dims["box"], PERCEPTION_CLASSES),
-    })
-    if structured_state:
-        heads["goal"] = torch.nn.Linear(feature_dims["goal"], PERCEPTION_CLASSES)
-        heads["wall"] = torch.nn.Linear(feature_dims["wall"], PERCEPTION_CLASSES)
-    if direction:
-        heads["direction"] = _direction_head(torch, feature_dims["direction"], direction_mlp)
-    heads = heads.to(accelerator.device)
-    optimizer = torch.optim.AdamW(heads.parameters(), lr=learning_rate)
-    dataloader = torch.utils.data.DataLoader(range(len(rows)), batch_size=1, shuffle=False)
-    del model, processor
-    heads, optimizer, dataloader = accelerator.prepare(heads, optimizer, dataloader)
-
-    started = time.monotonic()
-    losses: list[float] = []
-    updates = 0
-    remainder = len(dataloader) % gradient_accumulation
-    for _ in range(epochs):
-        for batch_index, indices in enumerate(dataloader):
-            index = int(indices[0])
-            player_target, box_target = (torch.tensor(value, device=accelerator.device) for value in targets[index])
-            goal_target = (
-                torch.tensor(structured_targets[index][2], device=accelerator.device)
-                if structured_targets is not None else None
-            )
-            wall_target = (
-                torch.tensor(structured_targets[index][3], dtype=torch.float32, device=accelerator.device)
-                if structured_targets is not None else None
-            )
-            direction_target = None
-            if direction_targets is not None:
-                direction_target = torch.zeros(len(DIRECTIONS), device=accelerator.device)
-                direction_target[list(direction_targets[index])] = 1.0
-            with accelerator.accumulate(heads):
-                features = {
-                    name: value.to(accelerator.device)
-                    for name, value in cached_features[index].items()
-                }
-                logits_player = heads["player"](features["player"])
-                logits_box = heads["box"](features["box"])
-                loss = torch.nn.functional.cross_entropy(logits_player, player_target.unsqueeze(0))
-                loss = loss + torch.nn.functional.cross_entropy(logits_box, box_target.unsqueeze(0))
-                if goal_target is not None and wall_target is not None:
-                    loss = loss + torch.nn.functional.cross_entropy(
-                        heads["goal"](features["goal"]), goal_target.unsqueeze(0)
-                    )
-                    loss = loss + torch.nn.functional.binary_cross_entropy_with_logits(
-                        heads["wall"](features["wall"]), wall_target.unsqueeze(0)
-                    )
-                if direction_target is not None:
-                    loss = loss + torch.nn.functional.binary_cross_entropy_with_logits(
-                        heads["direction"](features["direction"]), direction_target.unsqueeze(0)
-                    )
-                loss_scale = gradient_accumulation / remainder if remainder and batch_index >= len(dataloader) - remainder else 1
-                accelerator.backward(loss * loss_scale)
-                grad_norm = (
-                    float(accelerator.clip_grad_norm_(heads.parameters(), float("inf")))
-                    if accelerator.sync_gradients
-                    else None
-                )
-                optimizer.step()
-                optimizer.zero_grad(set_to_none=True)
-                if accelerator.sync_gradients and not accelerator.optimizer_step_was_skipped:
-                    updates += 1
-            losses.append(float(loss.detach().cpu()))
-            if on_step is not None:
-                values = {"train/loss": losses[-1], "train/learning_rate": learning_rate}
-                if grad_norm is not None and math.isfinite(grad_norm):
-                    values["train/grad_norm"] = grad_norm
-                on_step(len(losses), values)
-
-    heads.eval()
-    predictions = []
-    with torch.no_grad():
-        for index, row in enumerate(rows):
-            features = {
-                name: value.to(accelerator.device)
-                for name, value in cached_features[index].items()
-            }
-            player_prediction = int(heads["player"](features["player"]).argmax(dim=-1).item())
-            box_prediction = int(heads["box"](features["box"]).argmax(dim=-1).item())
-            player_target, box_target = targets[index]
-            state_prediction = None
-            if structured_targets is not None:
-                goal_prediction = int(heads["goal"](features["goal"]).argmax(dim=-1).item())
-                wall_prediction = (heads["wall"](features["wall"]).squeeze(0) >= 0).to(torch.int64).tolist()
-                goal_target = structured_targets[index][2]
-                wall_target = [int(value) for value in structured_targets[index][3]]
-                state_prediction = {
-                    "goal_target": goal_target, "goal_prediction": goal_prediction,
-                    "goal_correct": goal_prediction == goal_target,
-                    "wall_target": wall_target, "wall_prediction": wall_prediction,
-                    "wall_correct_cells": sum(predicted == target for predicted, target in zip(wall_prediction, wall_target)),
-                    "wall_exact_correct": wall_prediction == wall_target,
-                }
-            prediction = {
-                "id": row["id"], "player_target": player_target, "player_prediction": player_prediction,
-                "box_target": box_target, "box_prediction": box_prediction,
-                "player_correct": player_prediction == player_target,
-                "box_correct": box_prediction == box_target,
-            }
-            if state_prediction is not None:
-                prediction.update(state_prediction)
-            if direction_targets is not None:
-                direction_prediction = int(heads["direction"](features["direction"]).argmax(dim=-1).item())
-                prediction.update({
-                    "direction_target": direction_labels[index],
-                    "direction_optimal_targets": list(direction_targets[index]),
-                    "direction_prediction": direction_prediction,
-                    "direction_label": DIRECTIONS[direction_labels[index]],
-                    "direction_prediction_label": DIRECTIONS[direction_prediction],
-                    "direction_correct": direction_prediction in direction_targets[index],
-                })
-            predictions.append(prediction)
-    player_accuracy = sum(item["player_correct"] for item in predictions) / len(predictions)
-    box_accuracy = sum(item["box_correct"] for item in predictions) / len(predictions)
-    model_metadata = {
-        "implementation": (
-            "frozen-vision-structured-state+direction-mlp" if structured_state and direction_mlp
-            else "frozen-vision-structured-state+direction" if structured_state and direction
-            else "frozen-vision-structured-state" if structured_state
-            else "frozen-vision-linear-head+direction-mlp" if direction_mlp
-            else "frozen-vision-linear-head+direction" if direction
-            else "frozen-vision-linear-head"
-        ),
-        "base_model": base_model,
-        "feature_dim": feature_dim,
-        "feature_pooling": "16-token adaptive average per visual slice",
-        "visual_views": "task-routed" if task_views else "full+board-crop" if multiview else "full",
-        "feature_dims": feature_dims if task_views else {},
-        "head_views": {name: PERCEPTION_HEAD_VIEWS[name] for name in head_names} if task_views else {},
-        "classes": PERCEPTION_CLASSES,
-    }
-    metrics = {
-        **model_metadata,
-        "algorithm": "perception",
-        "loss": sum(losses) / len(losses),
-        "sample_count": len(rows),
-        "step_count": len(losses),
-        "update_count": updates,
-        "player_accuracy": player_accuracy,
-        "box_accuracy": box_accuracy,
-        "both_correct": sum(item["player_correct"] and item["box_correct"] for item in predictions),
-        "both_accuracy": sum(item["player_correct"] and item["box_correct"] for item in predictions) / len(predictions),
-        "elapsed_seconds": time.monotonic() - started,
-        "seed": seed,
-    }
-    if structured_targets is not None:
-        metrics["goal_accuracy"] = sum(item["goal_correct"] for item in predictions) / len(predictions)
-        metrics["goal_correct"] = sum(item["goal_correct"] for item in predictions)
-        metrics["wall_exact_accuracy"] = sum(item["wall_exact_correct"] for item in predictions) / len(predictions)
-        metrics["wall_exact_correct"] = sum(item["wall_exact_correct"] for item in predictions)
-        metrics["wall_cell_accuracy"] = sum(item["wall_correct_cells"] for item in predictions) / (48 * len(predictions))
-        metrics["structured_state"] = True
-    if direction_targets is not None:
-        confusion = {target: {prediction: 0 for prediction in DIRECTIONS} for target in DIRECTIONS}
-        for item in predictions:
-            confusion[item["direction_label"]][item["direction_prediction_label"]] += 1
-        metrics["direction_accuracy"] = sum(item["direction_correct"] for item in predictions) / len(predictions)
-        metrics["direction_correct"] = sum(item["direction_correct"] for item in predictions)
-        metrics["direction_classes"] = list(DIRECTIONS)
-        metrics["direction_confusion"] = confusion
-        metrics["direction_mlp"] = direction_mlp
-        metrics["direction_target_mode"] = "optimal-multihot"
-    config = {
-        **model_metadata,
-        "structured_state": structured_state,
-        "direction": direction,
-        "direction_mlp": direction_mlp,
-        "direction_classes": list(DIRECTIONS) if direction else [],
-        "direction_target_mode": "optimal-multihot" if direction else None,
-        "seed": seed,
-    }
-    output_dir = Path(output_dir)
-    _perception_checkpoint(heads, accelerator, output_dir, config)
-    if accelerator.is_main_process:
-        output_dir.mkdir(parents=True, exist_ok=True)
-        (output_dir / "perception_predictions.jsonl").write_text(
-            "".join(json.dumps(item) + "\n" for item in predictions), encoding="utf-8"
-        )
-        (output_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-    return metrics
 
 
 def _sft_dataset_digest(rows: list[dict[str, Any]]) -> str:
@@ -1064,10 +524,11 @@ def train(
     group_size: int = 2,
     on_step: Callable[[int, dict[str, float]], None] | None = None,
     compute_old_logprob: bool = False,
+    policy_round: int = 0,
+    continuation_adapter: str | None = None,
     finetuning_method: str = "full",
     output_format: str = "action-v1",
     seed: int = 20261117,
-    multiview: bool = False,
     train_merger_mlp: bool = False,
     train_top_layers: int = 0,
     top_layer_learning_rate: float = 1e-6,
@@ -1121,7 +582,6 @@ def train(
     it weigh 1. ``clip_epsilon_high`` (DAPO clip-higher) bounds the ratio at 1 + clip_epsilon_high;
     None keeps the symmetric clip. ``max_grad_norm`` clips the gradient L2 norm before each optimizer
     step; ``train/grad_norm`` reports the norm before clipping. None leaves gradients unclipped.
-    Policy algorithms ignore ``multiview`` and use the base checkpoint's ``visual_views``.
     """
     if algorithm != "sft" and algorithm not in POLICY_ALGORITHMS:
         raise ValueError(f"algorithm must be sft or one of {sorted(POLICY_ALGORITHMS)}")
@@ -1156,13 +616,23 @@ def train(
     adapter_base = _adapter_base_model(base_model)
     if adapter_base is not None and finetuning_method != "lora":
         raise ValueError("an existing adapter requires finetuning_method='lora'; full training cannot merge adapters")
-    if algorithm in POLICY_ALGORITHMS:
-        # Train the policy that was sampled: the model service picks views from the checkpoint's policy_config.
-        policy_path = Path(base_model) / "policy_config.json"
-        policy = json.loads(policy_path.read_text(encoding="utf-8")) if policy_path.is_file() else {}
-        multiview = policy.get("visual_views", "full") == "full+board-crop"
-    base_policy_path = Path(base_model) / "policy_config.json"
+    # External base_model always names full weights. Only later RL rounds use their own adapter directly.
+    if adapter_base is not None and (algorithm == "sft" or policy_round < 1):
+        raise ValueError("training requires a full-weight base model; merge the LoRA adapter first")
+    if continuation_adapter is not None:
+        if algorithm != "sft" or finetuning_method != "lora":
+            raise ValueError("continuation_adapter requires LoRA SFT")
+        adapter_base = _adapter_base_model(continuation_adapter)
+        if adapter_base is None:
+            raise ValueError("continuation_adapter must point to a LoRA checkpoint")
+    # Keep the selected version in metrics, but restore the exact pre-merge inputs for PEFT and resume.
+    training_path = continuation_adapter or base_model
+    base_policy_path = Path(training_path) / "policy_config.json"
     base_policy = json.loads(base_policy_path.read_text(encoding="utf-8")) if base_policy_path.is_file() else {}
+    if algorithm == "sft" and finetuning_method == "lora" and base_policy.get("merged_from"):
+        raise ValueError("LoRA SFT on merged weights requires the original adapter from the registry")
+    if base_policy.get("visual_views", "full") != "full":
+        raise ValueError("unsupported checkpoint visual views")
     if not rows or epochs < 1 or gradient_accumulation < 1:
         raise ValueError("training requires rows, positive epochs and gradient_accumulation")
     if not isinstance(seed, int) or isinstance(seed, bool) or not 0 <= seed < 2**32:
@@ -1196,7 +666,7 @@ def train(
         "finetuning_method": finetuning_method,
         "train_merger_mlp": train_merger_mlp,
         **top_layer_options,
-        "visual_views": "full+board-crop" if multiview else "full",
+        "visual_views": "full",
         "seed": seed,
         **({"history_steps": window} if window else {}),
         "history_outcomes": history_outcomes,
@@ -1209,10 +679,10 @@ def train(
     if checkpoint_dir is not None:
         checkpoint_dir = Path(checkpoint_dir)
         recipe = {
-            "version": 1, "base_model": str(base_model), "adapter_base": adapter_base,
+            "version": 1, "base_model": str(training_path), "adapter_base": adapter_base,
             "learning_rate": learning_rate, "gradient_accumulation": gradient_accumulation,
             "finetuning_method": finetuning_method, "output_format": output_format,
-            "seed": seed, "multiview": multiview, "train_merger_mlp": train_merger_mlp,
+            "seed": seed, "train_merger_mlp": train_merger_mlp,
             "mixed_precision": "bf16", "dataset_sha256": _sft_dataset_digest(rows),
             "batch_size": batch_size, "cache_preprocessed": cache_preprocessed,
             "gradient_checkpointing": gradient_checkpointing, "shuffle": shuffle,
@@ -1224,7 +694,8 @@ def train(
             state = json.loads((resume_path / "training_state.json").read_text(encoding="utf-8"))
             saved_recipe = {"batch_size": 1, "cache_preprocessed": False, "gradient_checkpointing": True,
                             "shuffle": False, **state["recipe"]}
-            if saved_recipe != recipe:
+            # Earlier single-screen runs stored an explicit flag in the resume recipe.
+            if saved_recipe.pop("multiview", False) or saved_recipe != recipe:
                 raise ValueError("SFT checkpoint recipe or dataset does not match this run")
             completed_epochs, epoch_batches = state["completed_epochs"], state.get("epoch_batches", 0)
             losses, updates = state["losses"], state["updates"]
@@ -1253,7 +724,7 @@ def train(
         from transformers import AutoConfig
 
         top_modules = _top_layer_modules(AutoConfig.from_pretrained(adapter_base or base_model), train_top_layers)
-    processor = AutoProcessor.from_pretrained(base_model)
+    processor = AutoProcessor.from_pretrained(training_path)
     # A model too large for one card (the launcher gives its pod ``cards`` of them) is split layer-wise across
     # them in this single process; Accelerate sees the device map and leaves placement alone.
     if cards > 1 and accelerator.num_processes != 1:
@@ -1263,7 +734,7 @@ def train(
     family = model_family(model.config)
     if finetuning_method == "lora":
         model = _lora_model(
-            model, torch, base_model if adapter_base is not None else None,
+            model, torch, training_path if adapter_base is not None else None,
             train_merger_mlp=train_merger_mlp, train_top_layers=train_top_layers,
         )
     model.train()
@@ -1305,7 +776,7 @@ def train(
     def masked_batch(row: dict[str, Any]) -> tuple[Any, Any]:
         nonlocal preprocessing_seconds
         before = time.monotonic()
-        result = _masked_batch(processor, row, torch, family=family, multiview=multiview)
+        result = _masked_batch(processor, row, torch, family=family)
         preprocessing_seconds += time.monotonic() - before
         return result
 
@@ -1342,7 +813,7 @@ def train(
         before_old_logprob = time.monotonic()
         model.eval()
         with torch.no_grad():
-            # Row by row on purpose: batched rows changed old_logprob by up to 0.16 nats (WORKLOG 11-25).
+            # Match the per-row policy forward pass so padding cannot skew the initial ratio.
             for index, row in enumerate(rows):
                 if "old_token_logprobs" in row:
                     continue
@@ -1509,7 +980,7 @@ def train(
         "train_merger_mlp": train_merger_mlp,
         **top_layer_options,
         "output_format": output_format,
-        "visual_views": "full+board-crop" if multiview else "full",
+        "visual_views": "full",
         "seed": seed,
         "group_size": group_size if algorithm in POLICY_ALGORITHMS else 0,
         **({"entropy_mean": sum(entropies) / len(entropies)} if entropies else {}),
@@ -1559,7 +1030,7 @@ def _sample_token_logprobs(torch: Any, logits: Any, labels: Any, temperature: fl
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--algorithm", choices=("sft", *sorted(POLICY_ALGORITHMS), "perception"), required=True)
+    parser.add_argument("--algorithm", choices=("sft", *sorted(POLICY_ALGORITHMS)), required=True)
     parser.add_argument("--base-model", required=True)
     parser.add_argument("--dataset", required=True)
     parser.add_argument("--output-dir", required=True)
@@ -1577,14 +1048,9 @@ def main() -> None:
     parser.add_argument("--finetuning-method", choices=("full", "lora"), default="full")
     parser.add_argument("--output-format", choices=tuple(POLICY_MAX_TOKENS), default="action-v1")
     parser.add_argument("--seed", type=int, default=20261117)
-    parser.add_argument("--direction", action="store_true", help="also train a 4-class direction head")
-    parser.add_argument("--direction-mlp", action="store_true", help="use a small MLP for the direction head")
-    parser.add_argument("--structured-state", action="store_true", help="also train goal and wall-layout heads")
-    parser.add_argument("--multiview", action="store_true", help="combine the full screenshot with a board crop")
     parser.add_argument("--train-merger-mlp", action="store_true", help="fully train the vision-language merger alongside language LoRA")
     parser.add_argument("--train-top-layers", type=int, default=0, help="SFT + LoRA: fully train the final N language layers")
     parser.add_argument("--top-layer-learning-rate", type=float, default=1e-6)
-    parser.add_argument("--task-views", action="store_true", help="route state heads to full or board-crop views")
     args = parser.parse_args()
     if args.checkpoint_dir is not None and args.algorithm != "sft":
         parser.error("--checkpoint-dir is supported only for SFT")
@@ -1592,52 +1058,33 @@ def main() -> None:
         parser.error("--batch-size must be positive")
     if args.algorithm != "sft" and args.shuffle:
         parser.error("--shuffle is supported only for SFT")
-    if args.algorithm == "perception" and (args.batch_size > 1 or args.cache_preprocessed):
-        parser.error("--batch-size > 1 and --cache-preprocessed are not supported for perception")
     if args.train_top_layers < 0:
         parser.error("--train-top-layers must be non-negative")
     if args.train_top_layers and (args.algorithm != "sft" or args.finetuning_method != "lora"):
         parser.error("--train-top-layers requires SFT with --finetuning-method lora")
     rows = load_dataset(args.dataset)
-    if args.algorithm == "perception":
-        metrics = train_perception(
-            args.base_model,
-            rows,
-            args.output_dir,
-            learning_rate=args.learning_rate,
-            epochs=args.epochs,
-            gradient_accumulation=args.gradient_accumulation,
-            seed=args.seed,
-            direction=args.direction or args.direction_mlp,
-            direction_mlp=args.direction_mlp,
-            structured_state=args.structured_state,
-            multiview=args.multiview,
-            task_views=args.task_views,
-        )
-    else:
-        metrics = train(
-            args.algorithm,
-            args.base_model,
-            rows,
-            args.output_dir,
-            learning_rate=args.learning_rate,
-            epochs=args.epochs,
-            gradient_accumulation=args.gradient_accumulation,
-            group_size=args.group_size,
-            finetuning_method=args.finetuning_method,
-            output_format=args.output_format,
-            seed=args.seed,
-            multiview=args.multiview,
-            train_merger_mlp=args.train_merger_mlp,
-            train_top_layers=args.train_top_layers,
-            top_layer_learning_rate=args.top_layer_learning_rate,
-            checkpoint_dir=args.checkpoint_dir,
-            resume_every_updates=args.resume_every_updates,
-            batch_size=args.batch_size,
-            cache_preprocessed=args.cache_preprocessed,
-            gradient_checkpointing=args.gradient_checkpointing,
-            shuffle=args.shuffle,
-        )
+    metrics = train(
+        args.algorithm,
+        args.base_model,
+        rows,
+        args.output_dir,
+        learning_rate=args.learning_rate,
+        epochs=args.epochs,
+        gradient_accumulation=args.gradient_accumulation,
+        group_size=args.group_size,
+        finetuning_method=args.finetuning_method,
+        output_format=args.output_format,
+        seed=args.seed,
+        train_merger_mlp=args.train_merger_mlp,
+        train_top_layers=args.train_top_layers,
+        top_layer_learning_rate=args.top_layer_learning_rate,
+        checkpoint_dir=args.checkpoint_dir,
+        resume_every_updates=args.resume_every_updates,
+        batch_size=args.batch_size,
+        cache_preprocessed=args.cache_preprocessed,
+        gradient_checkpointing=args.gradient_checkpointing,
+        shuffle=args.shuffle,
+    )
     print(json.dumps(metrics, sort_keys=True))
 
 

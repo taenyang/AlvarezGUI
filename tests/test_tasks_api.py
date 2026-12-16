@@ -61,7 +61,7 @@ class TasksApiTest(unittest.TestCase):
             "task_type": "shopping",
             "instruction": "在测试商城中购买指定商品",
             "app_image": "android-shop-v1",
-            "policy_version": "minicpm-sft-v1",
+            "policy_version": "policy-sft-v1",
             "max_steps": 100,
             "priority": 5,
         }
@@ -95,7 +95,7 @@ class TasksApiTest(unittest.TestCase):
             task_type="shopping",
             instruction="在测试商城中购买指定商品",
             app_image="android-shop-v1",
-            policy_version="minicpm-sft-v1",
+            policy_version="policy-sft-v1",
             max_steps=100,
             priority=5,
         ).model_dump(mode="json")

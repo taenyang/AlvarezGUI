@@ -130,8 +130,13 @@ class OsworldRuntimeTest(unittest.TestCase):
         self.assertEqual((observation["screen_width"], observation["screen_height"]), (1920, 1080))
 
         runtime.execute("s", {"type": "tap", "x": 500, "y": 500})
-        self.assertEqual(self.server.calls[-1], ("/execute", {"command": "pyautogui.click(960, 540)",
-                                                              "shell": False}))
+        path, payload = self.server.calls[-1]
+        self.assertEqual(path, "/execute")
+        # The guest execs argv; a bare "pyautogui..." string would be shlex-split and fail to run.
+        self.assertFalse(payload["shell"])
+        self.assertEqual(payload["command"][:2], ["python", "-c"])
+        self.assertTrue(payload["command"][2].endswith("pyautogui.click(960, 540)"))
+        self.assertIn("pyautogui.FAILSAFE = False", payload["command"][2])
 
         runtime.destroy("s")
         self.assertEqual(runtime._sandboxes["s"].state, SandboxState.STOPPED)
@@ -145,7 +150,7 @@ class OsworldRuntimeTest(unittest.TestCase):
         runtime.observe("s")
         text = 'he said "hi"\nsecond line'
         runtime.execute("s", {"type": "text", "text": text})
-        self.assertEqual(self.server.calls[-1][1]["command"], f"pyautogui.write({json.dumps(text)})")
+        self.assertTrue(self.server.calls[-1][1]["command"][2].endswith(f"pyautogui.write({json.dumps(text)})"))
 
     def test_initialize_runs_setup_and_terminate_scores_with_the_task_evaluator(self) -> None:
         runtime = self.runtime()
@@ -266,6 +271,14 @@ class OsworldRuntimeTest(unittest.TestCase):
         with self.assertRaises(RuntimeOperationError):
             runtime.create("s")
 
+    def test_failed_guest_input_is_an_invalid_action(self) -> None:
+        runtime = self.runtime()
+        runtime.create("s")
+        runtime.observe("s")
+        self.server.replies["/execute"] = {"output": "", "error": "Traceback ...", "returncode": 1}
+        result = runtime.execute("s", {"type": "tap", "x": 1, "y": 1})
+        self.assertTrue(result["reward"]["invalid_action"])
+
     def test_health_on_unknown_sandbox_asks_the_consumer_to_create_it(self) -> None:
         # The consumer only creates on SandboxNotFoundError; any other error fails the allocation.
         with self.assertRaises(SandboxNotFoundError):
@@ -347,9 +360,24 @@ class OsworldTaskTest(unittest.TestCase):
         self.assertNotIn("osworld-train", sets)  # an empty side stays out of the console
 
     def test_actions_accept_the_desktop_types(self) -> None:
-        validate_action({"type": "double_click", "x": 1, "y": 2})
-        validate_action({"type": "right_click", "x": 1, "y": 2})
-        validate_action({"type": "scroll", "x": 1, "y": 2, "dy": -3})
-        validate_action({"type": "hotkey", "keys": ["ctrl", "shift", "s"]})
+        validate_action({"type": "double_click", "x": 1, "y": 2}, "desktop")
+        validate_action({"type": "right_click", "x": 1, "y": 2}, "desktop")
+        validate_action({"type": "scroll", "x": 1, "y": 2, "dy": -3}, "desktop")
+        validate_action({"type": "hotkey", "keys": ["ctrl", "shift", "s"]}, "desktop")
         with self.assertRaises(ValueError):
-            validate_action({"type": "hotkey", "keys": ["ctrl; rm"]})
+            validate_action({"type": "hotkey", "keys": ["ctrl; rm"]}, "desktop")
+        with self.assertRaises(ValueError):  # Phone tasks never accept desktop actions.
+            validate_action({"type": "double_click", "x": 1, "y": 2})
+
+    def test_instruction_is_the_goal_and_images_come_from_setup_downloads(self) -> None:
+        # The action schema belongs to the desktop output format, not the task text.
+        self.assertEqual(osworld_tasks.format_instruction(" Set the image to Palette-Based. "),
+                         "Set the image to Palette-Based.")
+        task = {"config": [
+            {"type": "download", "parameters": {"files": [
+                {"url": "https://hf.co/gimp/x/computer.PNG?download=1", "path": "/home/user/Desktop/computer.png"},
+                {"url": "https://hf.co/calc/x/sheet.xlsx", "path": "/home/user/sheet.xlsx"}]}},
+            {"type": "launch", "parameters": {"command": ["gimp"]}},
+        ]}
+        self.assertEqual(osworld_tasks.image_urls(task), ["https://hf.co/gimp/x/computer.PNG?download=1"])
+        self.assertEqual(osworld_tasks.image_urls({}), [])
