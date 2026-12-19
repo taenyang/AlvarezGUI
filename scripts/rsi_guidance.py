@@ -5,10 +5,75 @@ from pathlib import Path
 
 
 MARKOR_RULES = r"""- Read the three source notes in the requested order. Preserve case and distinguish similar characters.
-- Create the destination with the requested name. Focus the body and enter all three texts in order.
+- Create the requested name. For an extensionless file, focus the separate extension field, erase the suffix including the dot; faint .md hint may remain. Enter the three texts in order.
 - Leave exactly one EMPTY line between notes: use two newline characters (\n\n) at each boundary, not one. The three texts belong on lines one, three and five.
-- Save and return to the file list. If Markor appended .md or .txt to the requested extensionless name, long-press the new file, choose Rename, remove just the suffix including the dot and confirm.
+- Save and return to the file list. Only if an actual unwanted suffix remains, long-press the file, choose Rename, remove just the suffix including the dot and confirm.
 - Finish with the exact requested filename, without reopening the note."""
+
+
+# Shared, versioned exceptions to generic UI heuristics. Never include evaluation values.
+METHODS = {
+    "MarkorMergeNotes": MARKOR_RULES,
+    "NotesTodoItemCount": (
+        "One upward boundary probe after a successful scroll, followed by the answer on the unchanged "
+        "last screen, can be necessary to establish the end of the list. Never repeat it. Do not describe "
+        "earlier counts as currently visible. Carry forward the running total from earlier screens."),
+}
+
+
+def seed_plan(target, seeds, previous=()):
+    """Preview only training parameters with stable pre-launch features; no oracle or evaluator data."""
+    from alvarezgui.node_agent.android_world_tasks import TRAIN_SEEDS, instantiate
+    from rsi_replay import excluded_seed
+    task = target["task"]
+    gap = (target.get("gap") or "") + " " + (target.get("recovery_skill") or "")
+    if task not in {"OsmAndMarker", "OsmAndFavorite", "MarkorEditNote", "MarkorCreateNoteFromClipboard",
+                    "SportsTrackerLongestDistanceActivity", "OsmAndTrack"}:
+        return seeds, {}
+    match = None
+    if task in {"OsmAndMarker", "OsmAndFavorite"}:
+        if re.search(r"地名|聚落|同名|道路|桥梁|settlement|place name", gap, re.I):
+            match = "name"
+        elif re.search(r"经纬度|坐标|coordinates?", gap, re.I):
+            match = "location_pair"
+    elif task == "MarkorEditNote":
+        if re.search(r"替换|覆盖|全选|replace", gap, re.I):
+            match = "replace"
+        elif re.search(r"追加|末尾|append", gap, re.I):
+            match = "footer"
+        elif re.search(r"开头|顶部|prepend", gap, re.I):
+            match = "header"
+    elif task == "SportsTrackerLongestDistanceActivity" and re.search(r"游泳|swimm", gap, re.I):
+        match = "swimming"
+
+    def feature(seed):
+        params = instantiate(task, seed).params
+        if task in {"OsmAndMarker", "OsmAndFavorite"}:
+            return "location_pair" if re.fullmatch(r"\s*-?[\d.]+,\s*-?[\d.]+\s*", params["location"]) else "name"
+        if task == "MarkorEditNote":
+            return params["edit_type"]
+        if task == "MarkorCreateNoteFromClipboard":
+            return Path(params["file_name"]).suffix
+        if task == "OsmAndTrack":
+            return f"{len(params['waypoints'])} stops"
+        return params["category"]
+
+    # Round-robin across categories, preferring unseen ones on refill. Preserve
+    # the seeded sample order within each category and never relax a hard match.
+    buckets = {}
+    features = {}
+    for seed in seeds:
+        if seed not in TRAIN_SEEDS or excluded_seed(seed):
+            continue
+        kind = feature(seed)
+        if match and kind != match:
+            continue
+        features[str(seed)] = kind
+        buckets.setdefault(kind, []).append(seed)
+    seen = {feature(s) for s in previous if s in TRAIN_SEEDS and not excluded_seed(s)}
+    ordered = [buckets[k] for k in sorted(buckets, key=lambda k: k in seen)]
+    plan = [group[i] for i in range(max(map(len, ordered), default=0)) for group in ordered if i < len(group)]
+    return plan, {"previewed": len(seeds), "matched": len(plan), "required": match, "features": features}
 
 
 def reference(pool, task):
@@ -16,7 +81,7 @@ def reference(pool, task):
     ids = [eid for eid in pool.episodes if eid.startswith(task + ":")]
     if not ids:
         return None, []
-    eid = min(ids, key=lambda k: (len(pool.episodes[k]), k))
+    eid = min(ids, key=lambda k: (pool.episodes[k][-1]["step_id"], k))
     return eid, pool.episodes[eid]
 
 

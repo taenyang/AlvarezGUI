@@ -164,6 +164,7 @@ def test_thought_punctuation_is_folded_but_typed_text_is_not():
     _, thought_rows, _ = build({"T:1": [row, done]}, steps=8, allow_unfinished=False)
     target = json.loads(thought_rows[0]["conversations"][1]["content"])
     assert target["thought"] == "I'll type the cafe note"
+    assert thought_rows[0]["thought"] == target["thought"]
     assert target["text"] == "café — naive"  # Typed into a real field: never folded.
 
 
@@ -194,4 +195,8 @@ def test_audit_rejects_noisy_episodes_and_flags_non_visual_thoughts() -> None:
     })
     assert {k: v["verdict"] for k, v in report.items()} == {
         "T:1": "keep", "T:2": "reject", "T:3": "fix", "T:4": "reject", "T:5": "reject"}
-    assert any("3x" in i for i in report["T:2"]["issues"])  # also over 1.5x the shortest
+    assert any("3x" in i for i in report["T:2"]["issues"])
+    # Standalone audit keeps its median check. RSI uses only the official step budget.
+    rsi = audit({"T:1": ep("a", [end]), "T:2": ep("b", [end]),
+                 "T:3": ep("c", [tap(i) for i in range(10)] + [end])}, check_median=False)
+    assert rsi["T:3"]["verdict"] == "keep"

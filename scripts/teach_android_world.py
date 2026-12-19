@@ -19,12 +19,13 @@ screenshot but is flagged `mistake: true`, and the step that follows it becomes 
 written. Training then sees "this screen, this wrong action, and the action that recovers from it" —
 the state a policy actually lands in, which a perfect demonstration never contains.
 Every step is appended to `<out>/<task>-<seed>/steps.jsonl` as soon as it runs, so an
-interrupted session loses nothing: rerun with --resume to replay those steps in a fresh
-sandbox (same seed, same initial state) and continue from where it stopped.
+interrupted manual session can use --resume to replay legacy steps in a fresh sandbox.
+The bench requires a digest-bound look per action. Never replay these in another VM.
 """
 import argparse
 import dataclasses
 import fcntl
+import hashlib
 import itertools
 import json
 import os
@@ -38,8 +39,10 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from alvarezgui.config import Settings
+from alvarezgui.teacher_capture import matches_review, match_capture, note_flags
 from alvarezgui.node_agent.android_tasks import default_instruction
-from alvarezgui.node_agent.android_world_tasks import validate_teacher_action
+from alvarezgui.node_agent.android_world_tasks import runtime_for_task, validate_teacher_action
+from alvarezgui.node_agent.teacher_broker import TeacherLease
 from alvarezgui.node_agent.factory import runtime_from_settings
 from alvarezgui.node_agent.firecracker import FirecrackerAndroidRuntime
 from alvarezgui.node_agent.runtime import RuntimeOperationError
@@ -77,19 +80,24 @@ def _rewrite_log(log: Path, rows: list[dict]) -> None:
 def main(args) -> int:
     warnings.filterwarnings("ignore")
     env_files = (Path(__file__).resolve().parents[1] / ".env", args.env_file)
-    runtime = runtime_from_settings(Settings(_env_file=env_files))
-    if not isinstance(runtime, FirecrackerAndroidRuntime):
-        raise SystemExit("RUNTIME_BACKEND is not firecracker")
-    if args.rootfs is not None:
-        runtime.config = dataclasses.replace(runtime.config, rootfs_image=args.rootfs.resolve(strict=True))
+    settings = Settings(_env_file=env_files)
+    backend = runtime_for_task(args.task)
+    emulator = backend == 'docker_emulator'
+    if emulator and (args.rootfs is not None or args.resume):
+        raise SystemExit('Emulator recording requires a fresh shared lease, not --rootfs/--resume')
     image = f"android_world:{args.task}:{args.seed}"
-    instruction = default_instruction("android_world", image)
+    instruction = None if emulator else default_instruction('android_world', image)
     out = args.out / f"{args.task}-{args.seed}"
     out.mkdir(parents=True, exist_ok=True)
     sandbox = f"teach-{uuid.uuid4().hex[:12]}"
+    episode_uid = f"ep_{uuid.uuid4().hex}"
     rows: list[dict] = []
     log = out / "steps.jsonl"
     replay = [json.loads(x) for x in log.read_text().splitlines() if x.strip()] if args.resume and log.exists() else []
+    if replay and replay[0].get("episode_uid"):
+        episode_uid = replay[0]["episode_uid"]
+    if any('intervention' in row or 'capture' in row for row in replay):
+        raise SystemExit('frame-bound recordings cannot be replayed; start a new attempt')
     if not args.resume:
         if (out / "trajectory.jsonl").exists() or log.exists():
             raise SystemExit(f"{out} already has a recording; use --resume or another seed")
@@ -100,18 +108,27 @@ def main(args) -> int:
 
     # Separate teacher processes otherwise can both see the same free /30 before
     # either publishes its route. Only serialize VM creation, not task setup or steps.
-    runtime.config.state_dir.mkdir(parents=True, exist_ok=True)
-    with (runtime.config.state_dir / "teacher-create.lock").open("a") as guard:
-        fcntl.flock(guard, fcntl.LOCK_EX)
-        runtime.create(sandbox)
+    if emulator:
+        runtime = TeacherLease(settings.data_dir, args.task, args.seed)
+        sandbox = runtime.sandbox
+    else:
+        runtime = runtime_from_settings(settings)
+        if not isinstance(runtime, FirecrackerAndroidRuntime):
+            raise SystemExit('RUNTIME_BACKEND is not firecracker')
+        if args.rootfs is not None:
+            runtime.config = dataclasses.replace(runtime.config, rootfs_image=args.rootfs.resolve(strict=True))
+        runtime.config.state_dir.mkdir(parents=True, exist_ok=True)
+        with (runtime.config.state_dir / 'teacher-create.lock').open('a') as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            runtime.create(sandbox)
     try:
         if args.commands == Path("-"):
             signal.signal(signal.SIGTERM, stop_bench)
         # Empty expected instruction: tasks whose goal is only decided during setup would fail the
         # runtime's match check, so the goal actually in effect is read back and used for every row.
-        initialized = runtime.initialize_task(sandbox, "android_world", image, "")
-        instruction = initialized.get("instruction") or instruction
-        emit(event="ready", task=args.task, seed=args.seed, instruction=instruction, sandbox=sandbox)
+        initialized = runtime.init if emulator else runtime.initialize_task(sandbox, 'android_world', image, '')
+        instruction = initialized.get('instruction') or instruction
+        emit(event='ready', task=args.task, seed=args.seed, instruction=instruction, sandbox=sandbox, runtime_backend=backend)
         # A dedicated bench pipe must see EOF if its parent dies. Hand-driven FIFOs
         # stay open across the separate shell commands used to write each action.
         commands = sys.stdin if args.commands == Path("-") else os.fdopen(os.open(args.commands, os.O_RDWR), "r")
@@ -119,6 +136,7 @@ def main(args) -> int:
             ([json.dumps({"thought": r.get("thought", ""), "action": json.loads(r["conversations"][1]["content"])})]
              + (["mistake"] if r.get("mistake") else []))
             for r in replay)
+        looked = None
         for line in itertools.chain(replayed, commands):
             line = line.strip()
             if not line or line.startswith("#"):
@@ -141,13 +159,17 @@ def main(args) -> int:
                 time.sleep(3)  # Live steps had seconds between them; back-to-back replay taps land mid-transition.
             # Firecracker already retries each screen request four times. A wedged
             # guest needs a fresh sandbox, not another queue of screencap processes.
-            observation = observe(runtime, sandbox, attempts=2 if args.commands == Path("-") else 4)
+            if emulator and line == 'look':
+                observation = runtime.look()  # Freeze guest while the teacher considers the proposal.
+            else:
+                observation = observe(runtime, sandbox, attempts=2 if args.commands == Path('-') else 4)
             if observation is None:
                 continue  # No screenshot, so no row to record; the teacher can look again.
             source = urlsplit(observation["image_uri"])
             frame = out / ("look.png" if line == "look" else f"{len(rows):03d}.png")
             shutil.copyfile(unquote(source.path), frame)
             if line == "look":
+                looked = (len(rows), hashlib.sha256(frame.read_bytes()).hexdigest(), observation.get('foreground_package'))
                 emit(event="look", step=len(rows), frame=str(frame))
                 continue
             try:
@@ -156,27 +178,84 @@ def main(args) -> int:
                 emit(event="bad_json", error=str(exc), frame=str(frame))
                 continue
             thought = ""
+            intervention = capture = None
+            viewed, looked = looked, None  # A look authorizes at most one proposal.
+            bound = isinstance(action, dict) and 'action' in action and 'input_sha256' in action
+            if getattr(args, 'require_capture', False) and (not bound or action.get('input_step') != len(rows)):
+                emit(event='stale_frame', step=len(rows))
+                continue
             if isinstance(action, dict) and "action" in action:
+                intervention = action.get("intervention")
+                expected = action.get('input_sha256')
                 thought, action = action.get("thought", ""), action["action"]
             try:
                 action = validate_teacher_action(action, instruction)
+                if bound or intervention is not None:
+                    original = (out / 'look.png').read_bytes() if viewed else b''
+                    digest = hashlib.sha256(original).hexdigest()
+                    if (is_replay or not viewed or viewed[:2] != (len(rows), digest)
+                            or (bound and expected != digest)
+                            or (intervention is not None and (not isinstance(intervention, dict)
+                                                           or intervention.get('frame_sha256') != digest))):
+                        emit(event='stale_frame', step=len(rows))
+                        continue
+                    current = frame.read_bytes()
+                    # A text caret may blink during inference. Retry observations only;
+                    # never resend the proposed input or ignore changed text pixels.
+                    retry_caret = args.task in {'MarkorAddNoteHeader', 'MarkorChangeNoteContent', 'SystemCopyToClipboard',
+                                                 'SimpleSmsSend', 'SimpleSmsReply', 'SimpleSmsReplyMostRecent',
+                                                 'SimpleSmsResend', 'SimpleSmsSendClipboardContent',
+                                                 'SimpleSmsSendReceivedAddress', 'MarkorCreateNoteAndSms'}
+                    retries = 3 if retry_caret else 0
+                    match = None
+                    for attempt in range(retries + 1):
+                        if attempt:
+                            time.sleep(0.25)
+                            observation = observe(runtime, sandbox, attempts=1, optional=True)
+                            if observation is None:
+                                break
+                            current = Path(unquote(urlsplit(observation['image_uri']).path)).read_bytes()
+                        if observation.get('foreground_package') != viewed[2]:
+                            break
+                        match = match_capture(args.task, original, current, action, intervention=intervention is not None)
+                        if match:
+                            break
+                    if not match:
+                        emit(event='stale_frame', step=len(rows))
+                        continue
+                    execution_hash = hashlib.sha256(current).hexdigest()
+                    capture = dict(step_id=len(rows), input_sha256=digest, execution_sha256=execution_hash,
+                                   match=match, flags=note_flags(thought, action))
+                    if current != original:
+                        frame.with_suffix('.execution.png').write_bytes(current)
+                        if intervention is not None:
+                            intervention['execution_frame_sha256'] = execution_hash
+                    # The numbered file initially holds the FIRST execution capture.
+                    # A retry may match the original exactly even when that file does not.
+                    frame.write_bytes(original)
                 result = runtime.execute(sandbox, action)
             except (RuntimeOperationError, ValueError) as exc:
                 # A transient adb failure, or an action the schema rejects (a coordinate outside 0..999),
                 # used to end the session and lose the episode; the step simply did not happen, so report
                 # it and let the teacher look and retry. The error names the exact terminate correction.
+                if emulator and isinstance(exc, RuntimeOperationError):
+                    emit(event='runtime_failed', step=len(rows), error=str(exc)[:300])
+                    return 1
                 emit(event="action_failed", step=len(rows), error=str(exc)[:300], frame=str(frame))
                 continue
             reward = result["reward"]
             rows.append({
-                "id": f"{args.task}:{args.seed}:{len(rows)}",
+                "id": f"{args.task}:{args.seed}:{len(rows)}", "episode_uid": episode_uid,
                 "episode_id": f"{args.task}:{args.seed}", "group_id": args.task, "step_id": len(rows),
-                "image": str(frame.resolve()),
+                'runtime_backend': backend,
+                "image": str(frame.resolve()), "foreground_package": observation.get("foreground_package"),
                 "conversations": [
                     {"role": "user", "content": instruction},
                     {"role": "assistant", "content": json.dumps(action, separators=(",", ":"))},
                 ],
                 "reward": reward, "done": result["done"], "app_image": image, "thought": thought,
+                **({'capture': capture} if capture is not None else {}),
+                **({"intervention": intervention} if intervention is not None else {}),
                 # A correction: the recovery the teacher chose after marking the previous step wrong.
                 **({"corrects_step": rows[-1]["step_id"]} if rows and rows[-1].get("mistake") else {}),
             })
@@ -198,8 +277,8 @@ def main(args) -> int:
         final = observe(runtime, sandbox, attempts=1, optional=True)
         if final is not None:  # Only a picture for the record; never worth losing the trajectory over.
             shutil.copyfile(unquote(urlsplit(final["image_uri"]).path), out / "final.png")
-        if solved:
-            # Rejection sampling: only graded-correct trajectories become training data.
+        if solved and not all((r.get("intervention") or {}).get("actor") == "student" for r in rows):
+            # Student-only successes are not demonstrations; keep steps.jsonl for diagnosis.
             (out / "trajectory.jsonl").write_text(
                 "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
         with (args.out / "episodes.jsonl").open("a", encoding="utf-8") as f:
@@ -207,7 +286,7 @@ def main(args) -> int:
                                 "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")}) + "\n")
         emit(event="finished", solved=solved, steps=len(rows),
              mistakes=sum(1 for row in rows if row.get("mistake")),
-             saved=str(out / "trajectory.jsonl") if solved else None)
+             saved=str(out / "trajectory.jsonl") if (out / "trajectory.jsonl").is_file() else None)
         return 0 if solved else 1
     finally:
         runtime.destroy(sandbox)
@@ -221,5 +300,9 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--commands", type=Path, required=True, help="FIFO or - for the bench's stdin pipe")
     parser.add_argument("--rootfs", type=Path)
-    parser.add_argument("--resume", action="store_true", help="replay <out>/<task>-<seed>/steps.jsonl first")
-    raise SystemExit(main(parser.parse_args()))
+    parser.add_argument('--require-capture', action='store_true', help='require the step and frame digest from look')
+    parser.add_argument("--resume", action="store_true", help="replay legacy unbound steps only")
+    args = parser.parse_args()
+    if args.require_capture and args.resume:
+        parser.error('bound attempts cannot be resumed')
+    raise SystemExit(main(args))

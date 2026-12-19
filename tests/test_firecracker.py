@@ -766,6 +766,27 @@ class FirecrackerTest(unittest.TestCase):
                     self.runtime(root, network_enabled=True, network_host_ip=host_ip,
                                  network_prefix_len=prefix_len)._check_assets()
 
+    def test_recipe_delete_disables_window_animation_only_for_affected_tasks(self):
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "alvarezgui.node_agent.android.AndroidRuntime._initialize_android_world", return_value={"instruction": "goal"}
+        ) as initialize:
+            runtime = self.runtime(Path(temp))
+            runtime._adb = Mock()
+            for name in ("RecipeDeleteMultipleRecipesWithConstraint", "RecipeDeleteDuplicateRecipes",
+                         "RecipeAddMultipleRecipes", "MarkorEditNote"):
+                with self.subTest(name=name):
+                    task = resolve_android_task("android_world", f"android_world:{name}:974")
+                    runtime._adb.reset_mock()
+                    result = runtime._initialize_android_world("s", task)
+                    initialize.assert_called_with("s", task)
+                    self.assertEqual(result, {"instruction": "goal"})
+                    if name.startswith("RecipeDelete"):
+                        runtime._adb.assert_called_once_with(
+                            "s", "shell", "settings", "put", "global", "window_animation_scale", "0", timeout=None
+                        )
+                    else:
+                        runtime._adb.assert_not_called()
+
     def test_screen_bridge_retries_only_idempotent_gets(self):
         """A slow 1080x2400 screencap timing out once must not end the trial; a tap is never sent twice."""
         def flaky(outcomes):

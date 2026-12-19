@@ -37,6 +37,10 @@ class EvaluationStepsTest(unittest.TestCase):
             "eval_baseline": "sft-v16-cont-final-merged"}}
         self.assertEqual(TrainingAgent.evaluation_request(None, run, "v")["model_versions"],
                          ["sft-v16-cont-final-merged", "v"])
+        run["config"].update(seed=42, eval_seed=None)
+        self.assertEqual(TrainingAgent.evaluation_request(None, run, "v")["seed"], 42)
+        run["config"]["eval_seed"] = 0
+        self.assertEqual(TrainingAgent.evaluation_request(None, run, "v")["seed"], 0)
 
     def test_official_step_budget_is_passed_to_the_evaluation(self) -> None:
         run = {"run_id": "r", "algorithm": "sft", "config": {

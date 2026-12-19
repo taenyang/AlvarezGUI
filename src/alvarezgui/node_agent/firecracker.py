@@ -21,6 +21,7 @@ from typing import Any, BinaryIO
 from urllib.parse import urlsplit, urlunsplit
 
 from alvarezgui.node_agent.android import AndroidRuntime, _now, _validate_id
+from alvarezgui.node_agent.android_tasks import AndroidTask
 from alvarezgui.node_agent.runtime import (
     Capabilities,
     Health,
@@ -482,6 +483,14 @@ class FirecrackerAndroidRuntime(AndroidRuntime):
     def phone_agent_host(self, sandbox_id: str) -> str:
         del sandbox_id
         return _GUEST_GATEWAY if self.config.network_enabled else self.config.network_host_ip
+
+    def _initialize_android_world(self, sandbox_id: str, task: AndroidTask) -> dict[str, Any]:
+        if task.android_world and task.android_world[0].startswith("RecipeDelete"):
+            # On the Android 16 guest, overlapping Broccoli delete-dialog and activity
+            # animations can strand both framebuffer slots in DEQUEUED. SurfaceFlinger
+            # then blocks in prepareFrameAsync and even direct screencap hangs.
+            self.shell(sandbox_id, "settings", "put", "global", "window_animation_scale", "0")
+        return super()._initialize_android_world(sandbox_id, task)
 
     def _adb_target(self, sandbox_id: str) -> str:
         if self.config.network_enabled:

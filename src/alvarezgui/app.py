@@ -74,6 +74,7 @@ from alvarezgui.node_agent.runtime import (
     SnapshotNotFoundError,
 )
 from alvarezgui.registry import (
+    ANDROID_SFT_SCHEMA,
     CheckpointCleanupError,
     CheckpointUnmanagedError,
     IncompatibleBaseModelError,
@@ -82,8 +83,10 @@ from alvarezgui.registry import (
     MetricPoint,
     ModelInUseError,
     ModelVersionRequest,
+    RecipeRef,
     RegistryConflictError,
     RegistryStore,
+    SaveRecipeRequest,
     TaskSpec,
     TrainingRunRequest,
     VersionNotFoundError,
@@ -92,8 +95,9 @@ from alvarezgui.db import connect, get_db
 from alvarezgui.device_lab import DeviceLab, add_device_routes
 from alvarezgui.h800_launcher import CFS_ROOT, MERGE_TARGET, cfs_checkpoint, cfs_staged_copy, serving_file
 from alvarezgui.policy_training import DatasetValidationError, _validate_row, validate_rows
-from alvarezgui.rsi import (EVAL_NAMES, EVAL_TASKS, GATE3, RECORD, RsiStore, compatible_stage,
-                             outdated_champion, spot_check_error, validate_recording)
+from alvarezgui.sft_plan import make_plan
+from alvarezgui.rsi import (EVAL_NAMES, EVAL_TASKS, GATE3, LEGACY_EVAL_IMAGES, RECORD, RsiStore,
+                             apply_old_recheck, outdated_champion, review_goal, validate_recording)
 from alvarezgui.task_store import (
     CancelRequest,
     IdempotencyConflictError,
@@ -170,12 +174,20 @@ class RsiRoundRequest(BaseModel):
     """
     base_version: str = Field(min_length=1, max_length=200)
     prev_eval_id: str = Field(min_length=1, max_length=100)
+    recipe: RecipeRef | None = None
+    same_state: bool = False  # opt in to live student inference; never deploy automatically
     auto_diagnose: bool = True  # write the targets' gaps from the failing screenshots in the background
 
 
 CONSOLE_DIR = Path(__file__).parent / "console"
 REPO_DIR = Path(__file__).resolve().parents[2]
 DOC_IMAGES_DIR = REPO_DIR / "docs" / "images"
+# Only publish the guide's articles, never arbitrary files from the checkout.
+GUIDE_ARTICLES = {
+    "docs/sandbox.md",
+    "docs/osworld.md", "docs/sft.md", "docs/rl.md", "docs/rsi.md", "android-agent/README.md",
+    "docs/legacy-trajectory-audit.md", "docs/rsi-failure-analysis.md",
+}
 PHONE_INFER_PATH = "/api/v1/phone/infer"
 # The login page loads these before a session exists; the rest of /console/static stays behind login.
 PUBLIC_PATHS = {"/console/login", "/console/static/style.css", "/console/static/theme.js", PHONE_INFER_PATH}
@@ -335,6 +347,15 @@ def create_app(
             raise HTTPException(status_code=404)
         return FileResponse(REPO_DIR / "README.md", media_type="text/markdown; charset=utf-8")
 
+    @app.get("/console/guide/{article:path}", include_in_schema=False)
+    def console_guide_article(article: str) -> FileResponse:
+        if article not in GUIDE_ARTICLES:
+            raise HTTPException(status_code=404)
+        path = REPO_DIR / article
+        if not path.is_file() or path.resolve() != path:
+            raise HTTPException(status_code=404)
+        return FileResponse(path, media_type="text/markdown; charset=utf-8")
+
     @app.get("/console/docs/images/{name}", include_in_schema=False)
     def console_doc_image(name: str) -> FileResponse:
         if name not in {path.name for path in DOC_IMAGES_DIR.glob("*.png")}:
@@ -455,6 +476,37 @@ def create_app(
         except RegistryConflictError:
             raise HTTPException(status_code=409, detail="dataset version already exists") from None
 
+    @app.get("/api/v1/training/recipes")
+    def list_recipes(connection: psycopg.Connection = Depends(database)) -> list[dict]:
+        return RegistryStore(connection).list_recipes()
+
+    @app.post("/api/v1/training/recipes", status_code=201)
+    def save_recipe(request: SaveRecipeRequest, connection: psycopg.Connection = Depends(database)) -> dict:
+        return RegistryStore(connection).save_recipe(request)
+
+    def preview_sft(request: TrainingRunRequest, connection: psycopg.Connection) -> dict:
+        if request.algorithm != 'sft' or not request.dataset_version:
+            raise HTTPException(status_code=422, detail='训练计划预览仅适用于 SFT')
+        config = request.config
+        try:
+            rows = dataset_by_version(request.dataset_version, connection)
+            validate_rows(rows, config.output_format, 'sft')
+            return make_plan(rows, config.sft_plan or {}, epochs=config.epochs, batch_size=config.batch_size,
+                             gradient_accumulation=config.gradient_accumulation, learning_rate=config.learning_rate,
+                             seed=config.seed, shuffle=config.shuffle).summary
+        except (ValueError, TypeError, KeyError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    @app.post('/api/v1/training/preview')
+    def preview_training(request: TrainingRunRequest, connection: psycopg.Connection = Depends(database)) -> dict:
+        try:
+            RegistryStore(connection).check_recipe(request.config)
+        except VersionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except RegistryConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return preview_sft(request, connection)
+
     @app.post("/api/v1/training/runs")
     def create_training_run(
         request: TrainingRunRequest,
@@ -464,14 +516,16 @@ def create_app(
     ) -> dict:
         if not idempotency_key.strip():
             raise HTTPException(status_code=422, detail="Idempotency-Key must not be blank")
+        if request.config.sft_plan is not None:
+            preview_sft(request, connection)
         try:
             result, created = RegistryStore(connection).create_training_run(
                 request, idempotency_key.strip()
             )
         except VersionNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
-        except RegistryConflictError:
-            raise HTTPException(status_code=409, detail="idempotency key conflict") from None
+        except RegistryConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
         response.status_code = 201 if created else 200
         return result
 
@@ -771,26 +825,35 @@ def create_app(
             raise HTTPException(status_code=404, detail="image is not a PNG")
         return Response(content=payload, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
 
-    @app.get("/api/v1/teacher-data-policy")
-    def teacher_data_policy() -> dict[str, Any]:
-        return json.loads(Path(__file__).with_name("teacher_data_policy.json").read_text())
-
     @app.get("/api/v1/datasets/{version}/qc")
     def get_dataset_qc(version: str, connection: psycopg.Connection = Depends(database)) -> dict[str, Any]:
         """The quality-control report the build wrote beside train.jsonl; datasets built before the policy have none."""
         row = next((d for d in RegistryStore(connection).list_datasets() if d["dataset_version"] == version), None)
         if row is None:
             raise HTTPException(status_code=404, detail="dataset not found")
+        directory = Path(unquote(urlparse(row["source"]).path)).parent
         try:
-            qc = json.loads(serving_file(str(Path(unquote(urlparse(row["source"]).path)).with_name("qc.json"))))
-            if qc.get("round_id"):
-                rnd = RsiStore(connection).get(qc["round_id"])
-                if rnd and rnd["dataset_version"] == version and rnd["decision"]:
-                    qc["gate3"] = {"eval_id": rnd["eval_id"], "verdict": rnd["decision"]["verdict"],
-                                   "promote": rnd["decision"]["promote"]}
-            return qc
-        except OSError:
-            raise HTTPException(status_code=404, detail="dataset has no qc report") from None
+            qc = json.loads(serving_file(str(directory / "qc.json")))
+        except FileNotFoundError:
+            qc = None
+        # Migrated releases keep their original QC untouched. The v8 root never had a QC file.
+        if not (qc or {}).get("trajectory"):
+            try:
+                migration = json.loads(serving_file(str(directory / "migration.json")))
+            except FileNotFoundError:
+                migration = None
+            if migration and migration.get("dataset_version") == version:
+                qc = qc or {"dataset_version": version, "base": migration["base"], "rows": migration["rows"],
+                            "replay_rows": migration["replay_rows"], "added": [], "policy_version": "历史基础集"}
+                qc.update(trajectory=migration["trajectory"], migration_audit=migration["audit"])
+        if qc is None:
+            raise HTTPException(status_code=404, detail="dataset has no qc report")
+        if qc.get("round_id"):
+            rnd = RsiStore(connection).get(qc["round_id"])
+            if rnd and rnd["dataset_version"] == version and rnd["decision"]:
+                qc["gate3"] = {"eval_id": rnd["eval_id"], "verdict": rnd["decision"]["verdict"],
+                               "promote": rnd["decision"]["promote"]}
+        return qc
 
     @app.get("/api/v1/datasets/{version}/download")
     def download_dataset(version: str, connection: psycopg.Connection = Depends(database)) -> FileResponse:
@@ -822,7 +885,7 @@ def create_app(
     def upload_dataset(
         file: UploadFile = File(...),
         dataset_version: str = Form(..., pattern=NAME_PATTERN),  # Trust boundary: a path component.
-        schema_version: str = Form(default="action-v1", min_length=1),
+        schema_version: str = Form(default=ANDROID_SFT_SCHEMA, min_length=1),
         connection: psycopg.Connection = Depends(database),
     ) -> dict:
         """A zip as downloaded (rows.jsonl + images/) or a bare JSONL whose image paths already exist here."""
@@ -869,7 +932,8 @@ def create_app(
                         break
             if errors:
                 raise ValueError("\n".join(errors))
-            validate_rows(rows, str(rows[0].get("output_format", "action-v1")))
+            output_format = str(rows[0].get("output_format", "action-v1"))
+            validate_rows(rows, output_format)
         except (KeyError, ValueError, zipfile.BadZipFile) as exc:  # JSONDecodeError/UnicodeDecodeError too.
             shutil.rmtree(target_dir, ignore_errors=True)
             raise HTTPException(status_code=422, detail=f"invalid dataset:\n{exc}") from None
@@ -878,7 +942,7 @@ def create_app(
         try:
             return RegistryStore(connection).register_dataset(DatasetRequest(
                 dataset_version=dataset_version, source=str(target),
-                schema_version=schema_version, sample_count=len(rows)))
+                schema_version=schema_version, output_format=output_format, sample_count=len(rows)))
         except RegistryConflictError:
             shutil.rmtree(target_dir, ignore_errors=True)
             raise HTTPException(status_code=409, detail="dataset version already exists") from None
@@ -1122,7 +1186,8 @@ def create_app(
         except ModelInUseError as exc:
             raise HTTPException(status_code=409, detail={
                 "code": "MODEL_IN_USE",
-                "message": "model version is referenced",
+                "message": ("模型正用于待提交的训练后成对评测" if exc.references.get("pending_eval_baselines")
+                            else "model version is referenced"),
                 "references": exc.references,
                 "training_run_ids": exc.training_run_ids,
                 "evaluation_ids": exc.evaluation_ids,
@@ -1459,7 +1524,10 @@ def create_app(
             try:
                 if ConsoleStore(connection).evaluation_task_ids(request.prev_eval_id):
                     raise HTTPException(status_code=409, detail="evaluation is still running")
-                row = RsiStore(connection).create(request.base_version, request.prev_eval_id)
+                row = RsiStore(connection).create(request.base_version, request.prev_eval_id,
+                                                  same_state=request.same_state, recipe=request.recipe)
+            except VersionNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from None
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from None
         # Policy: diagnose before recording. The gaps are written from the base model's failing screenshots by a
@@ -1472,6 +1540,9 @@ def create_app(
     def get_rsi_round(round_id: str, connection: psycopg.Connection = Depends(database)) -> dict:
         with connection.transaction():
             row = RsiStore(connection).get(round_id)
+            if row and row["status"] == "EVALUATING" and row["eval_id"]:
+                # The round stays EVALUATING until the operator rules on the finished pair.
+                row["evaluation_finished"] = ConsoleStore(connection).evaluation_task_ids(row["eval_id"]) == []
         if row is None:
             raise HTTPException(status_code=404, detail="round not found")
         return row
@@ -1523,7 +1594,7 @@ def create_app(
             return RsiStore(connection).update(round_id, targets=[existing[t["task"]] for t in clean])
 
     @app.post("/api/v1/rsi/rounds/{round_id}/start")
-    def start_rsi_round(round_id: str, step: str = Query(pattern="^(diagnose|record|review|build|train)$"),
+    def start_rsi_round(round_id: str, step: str = Query(pattern="^(diagnose|record|build|train|follow)$"),
                         connection: psycopg.Connection = Depends(database)) -> dict:
         """Run the round's next stage on this host; the script reports progress back through RsiStore."""
         with connection.transaction():
@@ -1532,24 +1603,19 @@ def create_app(
             if row is None:
                 raise HTTPException(status_code=404, detail="round not found")
             require_rsi_models(connection, row["base_version"])
-        allowed = {"diagnose": {"DIAGNOSED"}, "record": {"DIAGNOSED", "REVIEWED", "PAUSED"},
-                   "review": {"RECORDED", "REVIEWED"}, "build": {"REVIEWED"}, "train": {"BUILT"}}
+        allowed = {"diagnose": {"DIAGNOSED"}, "record": {"DIAGNOSED", "PAUSED"},
+                   "build": {"RECORDED", "REVIEWED"}, "train": {"BUILT"}, "follow": {"SUBMITTED", "FAILED"}}
+        if bool(row["run_id"]) != (step == "follow"):
+            raise HTTPException(status_code=409, detail="training run does not match requested step")
         if row["status"] not in allowed[step] and not (row["status"] == "FAILED" and not row["run_id"]):
             raise HTTPException(status_code=409, detail=f"cannot {step} from {row['status']}")
         if step in ("build", "train") and outdated_champion(row, store.champion()["version"]):
             raise HTTPException(status_code=409, detail="当前最佳底座已变更，请重新建轮")
-        if step == "build":
-            path = rsi_dir(round_id) / "gate2.json"
-            report = json.loads(path.read_text()) if path.exists() else {}
-            if not all(compatible_stage(report, k) for k in ("gate1", "gate2", "joint")) or report.get("needs_joint"):
-                raise HTTPException(status_code=409, detail="复核缺失、版本或人工判定已变更，请先重新联合复核或补录")
-            if error := spot_check_error(report):
-                raise HTTPException(status_code=409, detail=error)
         if step == "train" and not row["dataset_version"]:
-            raise HTTPException(status_code=409, detail="build a reviewed dataset first")
+            raise HTTPException(status_code=409, detail="build a dataset first")
         if step == "record" and not row["targets"]:
             raise HTTPException(status_code=409, detail="没有靶题")
-        # Teacher data policy, record stage: diagnose before recording. Every target needs the specific skill or
+        # RSI recording: diagnose before recording. Every target needs the specific skill or
         # recovery the base model is missing, written after looking at its failing frames; a success rate is not one.
         missing = [t["task"] for t in row["targets"] if not (t.get("gap") or "").strip()]
         if step == "record" and missing:
@@ -1569,84 +1635,39 @@ def create_app(
             raise HTTPException(status_code=404, detail="round not found")
         return current_settings.data_dir / "rsi" / round_id
 
-    def rsi_episode_rows(round_id: str, episode_id: str) -> list[dict]:
-        """One recorded episode of a round, as rsi_round.py loads it (a later teacher dir wins a shared seed)."""
+    def rsi_trajectory(round_id: str, episode_id: str) -> Path:
+        """Match rsi_round.py: a later teacher directory wins a shared seed."""
         task, _, seed = episode_id.rpartition(":")
         if not re.fullmatch(NAME_PATTERN, task) or not seed.isdigit():
             raise HTTPException(status_code=422, detail="bad episode id")
-        paths = sorted((rsi_dir(round_id) / "recording").glob(f"*/{task}-{seed}/trajectory.jsonl"))
-        if not paths:
+        root = (rsi_dir(round_id) / "recording").resolve()
+        paths = sorted(root.glob(f"*/{task}-{seed}/trajectory.jsonl"))
+        if not paths or not paths[-1].resolve().is_relative_to(root):
             raise HTTPException(status_code=404, detail="episode not recorded")
-        rows = [json.loads(line) for line in paths[-1].read_text().splitlines() if line.strip()]
+        return paths[-1]
+
+    def rsi_episode_rows(round_id: str, episode_id: str) -> list[dict]:
+        path = rsi_trajectory(round_id, episode_id)
+        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
         return sorted((r for r in rows if r["episode_id"] == episode_id), key=lambda r: r["step_id"])
-
-    @app.get("/api/v1/rsi/rounds/{round_id}/review")
-    def rsi_review(round_id: str) -> dict:
-        """Gate 2 as the reviewer model left it, with the operator's overrides (`human`)."""
-        path = rsi_dir(round_id) / "gate2.json"
-        if not path.exists():
-            raise HTTPException(status_code=404, detail="no gate 2 review yet")
-        return json.loads(path.read_text())
-
-    @app.put("/api/v1/rsi/rounds/{round_id}/review")
-    def rsi_review_override(round_id: str, overrides: dict[str, str | None] = Body(),
-                            connection: psycopg.Connection = Depends(database)) -> dict:
-        """Operator spot check: {episode_id: "reject" | "keep" | null}. keep takes the recording as is, null clears."""
-        with connection.transaction():
-            row = RsiStore(connection).get(round_id, lock=True)
-            if row is None:
-                raise HTTPException(status_code=404, detail="round not found")
-            if row["status"] not in {"REVIEWED", "RECORDED", "FAILED"}:
-                raise HTTPException(status_code=409, detail=f"round is {row['status']}")
-            path = rsi_dir(round_id) / "gate2.json"
-            if not path.exists():
-                raise HTTPException(status_code=404, detail="no gate 2 review yet")
-            review = json.loads(path.read_text())
-            for episode_id, choice in overrides.items():
-                if episode_id not in review["episodes"] or choice not in ("keep", "reject", None):
-                    raise HTTPException(status_code=422, detail=f"bad override {episode_id}={choice!r}")
-                entry = review["episodes"][episode_id]
-                if entry.get("human") != choice:
-                    task = episode_id.rsplit(":", 1)[0]
-                    review.get("joint", {}).pop(task, None)
-                    for eid in list(review.get("spot_checks", {})):
-                        if eid.rsplit(":", 1)[0] == task:
-                            review["spot_checks"].pop(eid)
-                    review.setdefault("needs_joint", {})[task] = True
-                entry.pop("human", None)
-                if choice:
-                    entry["human"] = choice
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(review, ensure_ascii=False, indent=1))
-            tmp.replace(path)
-            return review
-
-    @app.post("/api/v1/rsi/rounds/{round_id}/episodes/{episode_id}/checked")
-    def rsi_spot_check(round_id: str, episode_id: str, fingerprint: str = Body(embed=True),
-                       connection: psycopg.Connection = Depends(database)) -> dict:
-        """Acknowledge inspecting the exact proposed edit, without overriding it with the original."""
-        with connection.transaction():
-            row = RsiStore(connection).get(round_id, lock=True)
-            if not row or row["status"] != "REVIEWED":
-                raise HTTPException(status_code=409, detail="当前轮次不在抽查阶段")
-            path = rsi_dir(round_id) / "gate2.json"
-            report = json.loads(path.read_text()) if path.exists() else {}
-            task = episode_id.rsplit(":", 1)[0]
-            joint = report.get("joint", {}).get(task, {})
-            if (not fingerprint or joint.get("fingerprint") != fingerprint or not compatible_stage(report, "joint")
-                    or episode_id not in report.get("proposed", {})):
-                raise HTTPException(status_code=409, detail="非拟入集轨迹或复核已更新，请刷新")
-            report.setdefault("spot_checks", {})[episode_id] = fingerprint
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(report, ensure_ascii=False, indent=1))
-            tmp.replace(path)
-            return {"checked": episode_id, "remaining": spot_check_error(report)}
 
     @app.get("/api/v1/rsi/rounds/{round_id}/episodes/{episode_id}")
     def rsi_episode(round_id: str, episode_id: str) -> list[dict]:
-        return [{"step_id": r["step_id"], "thought": r.get("thought", ""), "mistake": bool(r.get("mistake")),
-                 "action": r["conversations"][-1]["content"] if isinstance(r.get("conversations"), list) else None}
-                for r in rsi_episode_rows(round_id, episode_id)]
+        rows = rsi_episode_rows(round_id, episode_id)
+        steps = [{"step_id": r["step_id"], "thought": r.get("thought", ""), "mistake": bool(r.get("mistake")),
+                  "actor": (r.get("intervention") or {}).get("actor", "teacher"),
+                  "evidence": (r.get("intervention") or {}).get("evidence"),
+                  "error_type": (r.get("intervention") or {}).get("error_type"),
+                  "proposal": (r.get("intervention") or {}).get("proposal") if (r.get("intervention") or {}).get("actor") == "correction" else None,
+                  "action": r["conversations"][-1]["content"] if isinstance(r.get("conversations"), list) else None}
+                 for r in rows]
+        # Retain the steps-array contract without repeating a long recipe at every step.
+        if steps:
+            try:
+                steps[0]["instruction"] = review_goal(rows[0])
+            except ValueError:
+                steps[0]["instruction"] = None
+        return steps
 
     @app.get("/api/v1/rsi/rounds/{round_id}/episodes/{episode_id}/frames/{step_id}")
     def rsi_frame(round_id: str, episode_id: str, step_id: int) -> FileResponse:
@@ -1675,7 +1696,9 @@ def create_app(
                 raise HTTPException(status_code=409, detail="需先排查环境并重跑评测")
             require_rsi_models(connection, row["base_version"], row["model_version"])
             decision = store.verdict(row["eval_id"], row["base_version"], row["model_version"],
-                                     [t["task"] for t in row["targets"]], infra_checked=infra_checked)
+                                     [t["task"] for t in row["targets"]], infra_checked=infra_checked,
+                                     gate_version=(row["diagnosis"].get("stage_versions") or {}).get("gate3", 9),
+                                     reference=row["diagnosis"].get("reference_version"))
             decision["infra_checked"] = infra_checked
             if decision["invalid"]:
                 # Return normally so both the decision and the reason survive transaction commit.
@@ -1683,8 +1706,11 @@ def create_app(
             champion = store.champion(lock=True)
             parent = row["diagnosis"].get("champion", champion)
             if row["base_version"] != champion["version"] or parent["version"] != row["base_version"]:
-                decision["promote"] = False
+                decision.update(promote=False, old_recheck=False)
                 decision["reasons"].append("实验轮或当前最佳底座已变更，不替换底座")
+            apply_old_recheck(decision, row["diagnosis"].get("old_recheck"))
+            if decision["old_recheck"]:
+                return store.update(round_id, decision=decision, note="旧题保护：需手动同场复验一次，或取消本轮")
             return store.update(round_id, decision=decision, note=None,
                                 status="PROMOTED" if decision["promote"] else "ROLLED_BACK")
 
@@ -1696,12 +1722,16 @@ def create_app(
             row = store.get(round_id, lock=True)
             if row is None:
                 raise HTTPException(status_code=404, detail="round not found")
-            if row["status"] != "EVALUATING" or not (row["decision"] or {}).get("invalid"):
-                raise HTTPException(status_code=409, detail="only an invalid evaluation can be replaced")
+            decision = row["decision"] or {}
+            if row["status"] != "EVALUATING" or not (decision.get("invalid") or decision.get("old_recheck")):
+                raise HTTPException(status_code=409, detail="no pending evaluation retry")
             console = ConsoleStore(connection)
             if console.evaluation_task_ids(row["eval_id"]):
                 raise HTTPException(status_code=409, detail="evaluation is still running")
-            request = EvaluationRequest(model_versions=[row["base_version"], row["model_version"]],
+            versions = [row["base_version"], row["model_version"]]
+            if reference := row["diagnosis"].get("reference_version"):
+                versions.append(reference)
+            request = EvaluationRequest(model_versions=versions,
                                         tasks=EVAL_TASKS, trials_per_task=GATE3["eval_trials"], step_budget="official",
                                         temperature=0.0, seed=0, run_id=row["run_id"])
             try:
@@ -1709,7 +1739,13 @@ def create_app(
             except (VersionNotFoundError, RuntimeBackendRetiredError, IdempotencyConflictError) as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from None
             diagnosis = row["diagnosis"]
-            diagnosis.setdefault("invalid_evaluations", []).append({"eval_id": row["eval_id"], "decision": row["decision"]})
+            if decision.get("old_recheck"):
+                targets = {t["task"] for t in row["targets"]}
+                diagnosis["old_recheck"] = {"eval_id": row["eval_id"], "decision": decision,
+                                            "old_losses": [m["task"] for m in decision["tasks"]["moves"]
+                                                           if m["task"] not in targets and m["delta"] < 0]}
+            else:
+                diagnosis.setdefault("invalid_evaluations", []).append({"eval_id": row["eval_id"], "decision": decision})
             return store.update(round_id, diagnosis=diagnosis, eval_id=result["eval_id"], decision=None,
                                 note="已重新提交完整成对评测")
 
@@ -1757,7 +1793,8 @@ def create_app(
             raise HTTPException(status_code=404, detail="evaluation not found")
         if (evaluation["status"] == "FINISHED" and len(evaluation["model_versions"]) == 2 and
                 evaluation["trials_per_task"] == GATE3["old_task_trials"] and evaluation["step_budget"] == "official"
-                and evaluation["temperature"] == 0 and len(evaluation["task_set"]) == len(EVAL_TASKS)
+                and evaluation["temperature"] == 0
+                and len(evaluation["task_set"]) in (len(EVAL_TASKS), len(LEGACY_EVAL_IMAGES))
                 and all(t["task_type"] == "android_world" for t in evaluation["task_set"])):
             evaluation["daily_regression"] = RsiStore(connection).verdict(eval_id, *evaluation["model_versions"], daily=True)
         return evaluation

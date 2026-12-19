@@ -111,7 +111,7 @@ class SglangService:
         history = recent(request.history, self.history_steps)
         content.append({"type": "text",
                         "text": policy_instruction(request.instruction, output_format, history, request.hint,
-                                                  history_outcomes=self.history_outcomes)})
+                                                  history_outcomes=self.history_outcomes, base_model=not self.trained)})
         body = {"model": "default", "messages": [{"role": "user", "content": content}],
                 "temperature": request.temperature,
                 "max_tokens": request.max_tokens or self.max_tokens or MAX_TOKENS[output_format],

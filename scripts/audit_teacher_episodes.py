@@ -19,14 +19,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_teacher_dataset import load
+from alvarezgui.rsi_policy import GATE1 as _GATE1
 
-# Thresholds live in the policy the console shows, so the two cannot drift apart.
-POLICY = json.loads((Path(__file__).resolve().parents[1] / "src/alvarezgui/teacher_data_policy.json").read_text())
-_GATE1 = next(stage["thresholds"] for stage in POLICY["stages"] if stage["key"] == "gate1")
 NON_VISUAL = re.compile(_GATE1["non_visual_pattern"], re.I)
 MAX_MISTAKES = _GATE1["max_mistakes"]
 MAX_REPEAT = _GATE1["max_repeat"]                # identical consecutive actions (thought ignored)
-MAX_LENGTH_RATIO = _GATE1["max_length_ratio"]    # vs. the median successful episode of the same task
+STANDALONE_MEDIAN_RATIO = 1.5  # Legacy standalone audit only; RSI uses the official budget.
 DUP_JACCARD = _GATE1["dup_jaccard"]              # thought-word overlap with another episode of the same task
 
 
@@ -39,7 +37,7 @@ def words(rows):
     return {w for row in rows if not row.get("mistake") for w in re.findall(r"[a-z]+", row.get("thought", "").lower())}
 
 
-def audit(episodes):
+def audit(episodes, *, check_median=True):
     """{episode_id: rows} -> {episode_id: {"verdict", "issues", ...}}."""
     by_task = defaultdict(dict)
     for eid, rows in episodes.items():
@@ -47,7 +45,7 @@ def audit(episodes):
     report = {}
     for task, members in by_task.items():
         ok = lambda rows: rows[-1]["done"] and rows[-1]["reward"].get("success")
-        lengths = [len(r) for r in members.values() if ok(r)]
+        lengths = [len(r) for r in members.values() if ok(r)] if check_median else []
         typical = statistics.median(lengths) if lengths else None
         vocab = {eid: words(rows) for eid, rows in members.items()}
         for eid, rows in members.items():
@@ -62,8 +60,8 @@ def audit(episodes):
             mistakes = [row["step_id"] for row in rows if row.get("mistake")]
             if len(mistakes) > MAX_MISTAKES:
                 reject(f"{len(mistakes)} mistakes {mistakes}")
-            if typical and len(rows) > MAX_LENGTH_RATIO * typical:
-                reject(f"{len(rows)} steps > {MAX_LENGTH_RATIO}x median {typical}")
+            if typical and len(rows) > STANDALONE_MEDIAN_RATIO * typical:
+                reject(f"{len(rows)} steps > {STANDALONE_MEDIAN_RATIO}x median {typical}")
             keys = [json.dumps(action(row), sort_keys=True) for row in rows]
             run = max(len(list(g)) for _, g in itertools.groupby(keys))
             if run >= MAX_REPEAT:

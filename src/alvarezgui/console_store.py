@@ -91,7 +91,7 @@ class EvaluationRequest(BaseModel):
     step_budget: Literal["fixed", "official"] = "fixed"
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     seed: int = 0
-    runtime_backend: Literal["firecracker", "docker_emulator", "osworld"] = "firecracker"
+    runtime_backend: Literal["auto", "firecracker", "docker_emulator", "osworld"] = "auto"
     # The H800 launcher deploys the models for this evaluation; older evaluations may record "4090".
     accelerator: Literal["h800"] = "h800"
     # None: each model serves the format it was trained on (a base model defaults to action-v1).
@@ -100,24 +100,41 @@ class EvaluationRequest(BaseModel):
     output_format: Literal["action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1"] | None = None
     run_id: str | None = None
 
+    def backend_for(self, spec: TaskSpec) -> str:
+        if spec.task_type == "android_world":
+            from alvarezgui.node_agent.android_world_tasks import parse_app_image, runtime_for_task
+
+            name, _ = parse_app_image(spec.app_image)  # TaskSpec already validated the image.
+            return runtime_for_task(name)
+        if spec.task_type == "osworld":
+            return "osworld"
+        # Android fixtures can run on either worker.
+        return "firecracker" if self.runtime_backend == "auto" else self.runtime_backend
+
     @model_validator(mode="after")
     def _bounded(self) -> "EvaluationRequest":
-        from alvarezgui.node_agent.android_world_tasks import (
-            DOCKER_TASKS, is_formal_eval_image, parse_app_image,
-        )
+        from alvarezgui.node_agent.android_world_tasks import is_formal_eval_image
 
+        if any(spec.task_type == "osworld" for spec in self.tasks):
+            from alvarezgui.node_agent.osworld_tasks import DRIVE_TASKS, drive_settings_dir
+
+            if any(spec.task_type != "osworld" for spec in self.tasks):
+                raise ValueError("OSWorld and Android require separate model action protocols")
+            # Refuse an unconfigured Drive batch before allocating desktops or starting model inference.
+            if any(spec.app_image.removeprefix("osworld:") in DRIVE_TASKS for spec in self.tasks):
+                if drive_settings_dir() is None:
+                    raise ValueError("OSWorld 题集包含 Google Drive 任务，请先配置专用测试账号；初始化可能删除云端文件")
+        elif self.runtime_backend == "osworld" and not self.run_id:
+            raise ValueError("osworld runtime requires OSWorld tasks")
         for spec in self.tasks:
+            # Older training agents sent the rollout backend even for an unrelated evaluation pool.
+            if not self.run_id and self.runtime_backend not in ("auto", self.backend_for(spec)):
+                raise ValueError(f"{spec.app_image} requires {self.backend_for(spec)}; use runtime_backend=auto")
             if spec.task_type == "android_world":
-                parsed = parse_app_image(spec.app_image)
-                required_backend = (
-                    "docker_emulator" if parsed is not None and parsed[0] in DOCKER_TASKS else "firecracker"
-                )
-                if self.runtime_backend != required_backend or not is_formal_eval_image(spec.app_image):
-                    raise ValueError("AndroidWorld task/runtime mismatch or non-preflighted seed")
+                if not is_formal_eval_image(spec.app_image):
+                    raise ValueError("AndroidWorld non-preflighted seed")
                 if spec.instruction is not None:
                     raise ValueError("AndroidWorld evaluations use the frozen task instruction")
-            elif spec.task_type == "osworld" and self.runtime_backend != "osworld":
-                raise ValueError("osworld task requires the osworld runtime")
         return self
 
 
@@ -212,7 +229,20 @@ def summarize_trials(trials: list[dict[str, Any]]) -> dict[str, Any]:
     for t in scored:
         key = (t["task_type"], t["app_image"])
         passed[key] = passed.get(key, False) or t["outcome"] == "success"
+    # Missing final_reward is not a measured zero. Keep the existing platform
+    # denominator separate from the raw OSWorld score and its coverage.
+    osworld = {}
+    if trials and all(t['task_type'] == 'osworld' for t in trials):
+        grades = [t['reward_total'] for t in finished if t.get('graded')]
+        osworld = {
+            'graded': len(grades),
+            'grading_coverage': len(grades) / len(trials),
+            'mean_graded_reward': statistics.fmean(grades) if grades else None,
+            'mean_all_reward': sum(grades) / len(trials) if len(finished) == len(trials) else None,
+            'graded_at_limit': sum(t.get('termination_reason') == 'max_steps' for t in finished),
+        }
     return {
+        **osworld,
         "trials": len(trials),
         "finished": len(finished),
         "scored": len(scored),
@@ -419,7 +449,12 @@ class ConsoleStore:
 
     def create_evaluation(self, request: EvaluationRequest, idempotency_key: str) -> tuple[dict[str, Any], bool]:
         values = request.model_dump(mode="json")
+        backends = [request.backend_for(spec) for spec in request.tasks]
+        runtime_backend = backends[0] if len(set(backends)) == 1 else "mixed"
         fingerprint_values = dict(values)
+        if request.runtime_backend == "auto" and runtime_backend != "mixed":
+            # Preserve idempotency for pre-auto requests that defaulted to Firecracker.
+            fingerprint_values["runtime_backend"] = runtime_backend
         if request.output_format is None:
             del fingerprint_values["output_format"]
         if request.step_budget == "fixed":  # replays of requests made before step_budget existed
@@ -429,7 +464,7 @@ class ConsoleStore:
         # Replays of requests made before later fields existed: runtime_backend (then always firecracker),
         # and accelerator (then defaulting to 4090, which was left out of the fingerprint).
         variants = [fingerprint_values]
-        if request.runtime_backend == "firecracker":
+        if fingerprint_values["runtime_backend"] == "firecracker":
             legacy = {key: value for key, value in fingerprint_values.items() if key != "runtime_backend"}
             variants.append(legacy)
             if request.name is None:
@@ -443,7 +478,8 @@ class ConsoleStore:
             existing = self.connection.execute(
                 """
                 SELECT ev.eval_id, ev.name,
-                       (SELECT min(runtime_backend) FROM tasks WHERE eval_id = ev.eval_id) AS runtime_backend,
+                       (SELECT CASE WHEN min(runtime_backend) <> max(runtime_backend) THEN 'mixed'
+                                    ELSE min(runtime_backend) END FROM tasks WHERE eval_id = ev.eval_id) AS runtime_backend,
                        ev.request_fingerprint
                 FROM evaluations AS ev WHERE ev.idempotency_key = %s
                 """,
@@ -458,7 +494,6 @@ class ConsoleStore:
                     "runtime_backend": existing["runtime_backend"],
                 }, False
             RegistryStore(self.connection).require_full_weights(request.model_versions)
-            runtime_backend = request.runtime_backend
             if request.run_id is not None:
                 run = self.connection.execute(
                     "SELECT runtime_backend FROM training_runs WHERE run_id = %s",
@@ -466,8 +501,7 @@ class ConsoleStore:
                 ).fetchone()
                 if run is None:
                     raise VersionNotFoundError(f"training run not found: {request.run_id}")
-                runtime_backend = run["runtime_backend"]
-                if runtime_backend == "fake":
+                if run["runtime_backend"] == "fake":
                     raise RuntimeBackendRetiredError("historical fake runtime is read-only")
             self.connection.execute(
                 """
@@ -493,6 +527,12 @@ class ConsoleStore:
                     request.step_budget,
                 ),
             )
+            # Hand baseline protection to the evaluation in the same transaction as admission.
+            if request.run_id and idempotency_key == f"{request.run_id}:auto-eval":
+                self.connection.execute(
+                    "UPDATE training_runs SET baseline_pending = false WHERE run_id = %s AND baseline_pending "
+                    "AND config->>'eval_baseline' = ANY(%s)", (request.run_id, request.model_versions),
+                )
             tasks = TaskStore(self.connection)
             for model_version in request.model_versions:
                 for task_index, spec in enumerate(request.tasks):
@@ -507,7 +547,7 @@ class ConsoleStore:
                                 priority=EVAL_PRIORITY,
                                 temperature=request.temperature,
                                 seed=seed,
-                                runtime_backend=runtime_backend,
+                                runtime_backend=backends[task_index],
                             ),
                             f"{eval_id}:{model_version}:{task_index}:{seed}",
                             {"eval_id": eval_id},
@@ -523,7 +563,8 @@ class ConsoleStore:
                        (ev.model_endpoint IS NOT NULL
                         OR cardinality({READY_MODELS_SQL}) = jsonb_array_length(ev.model_versions)) AS model_ready,
                        {READY_MODELS_SQL} AS ready_models,
-                       min(t.runtime_backend) AS runtime_backend,
+                       CASE WHEN min(t.runtime_backend) <> max(t.runtime_backend) THEN 'mixed'
+                            ELSE min(t.runtime_backend) END AS runtime_backend,
                        count(t.task_id) AS trials,
                        count(t.task_id) FILTER (WHERE t.status IN ('QUEUED','ALLOCATING','RUNNING_ENV','WAITING_MODEL'))
                            AS active,
@@ -552,7 +593,8 @@ class ConsoleStore:
                        (ev.model_endpoint IS NOT NULL
                         OR cardinality({READY_MODELS_SQL}) = jsonb_array_length(ev.model_versions)) AS model_ready,
                        {READY_MODELS_SQL} AS ready_models,
-                       (SELECT min(runtime_backend) FROM tasks WHERE eval_id = ev.eval_id) AS runtime_backend
+                       (SELECT CASE WHEN min(runtime_backend) <> max(runtime_backend) THEN 'mixed'
+                                    ELSE min(runtime_backend) END FROM tasks WHERE eval_id = ev.eval_id) AS runtime_backend
                 FROM evaluations AS ev WHERE ev.eval_id = %s
                 """,
                 (eval_id,),
@@ -906,6 +948,10 @@ class ConsoleStore:
                     if step["model_output"] and "latency_ms" in step["model_output"]
                 ],
             }
+            if row['task_type'] == 'osworld':
+                trial.update(graded='total' in final_reward,
+                             termination_reason=final_reward.get('termination_reason'),
+                             osworld_timing=final_reward.get('osworld_timing'))
             if include_steps:
                 trial["step_records"] = ([{"step_id": s["step_id"], "action": s["action"]} for s in steps]
                                          if actions_only else steps)

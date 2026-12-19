@@ -96,6 +96,21 @@ class ServerTest(unittest.TestCase):
                          {"platform": 64, "cpu": None, "memory": None, "network": 63})  # /24 pool of /30s, less the template builder's.
         firecracker.close()
 
+    @patch('alvarezgui.server.connect')
+    @patch('alvarezgui.server.ConsoleStore')
+    def test_osworld_heartbeat_resizes_the_runtime_and_consumer(self, store, connect):
+        from alvarezgui.server import heartbeat
+
+        settings = Settings(_env_file=None, runtime_backend='osworld', sandbox_capacity=1,
+                            postgres_password='test', minio_root_password='12345678')
+        consumer = consumer_for_settings(settings, Mock(), None)
+        self.addCleanup(consumer.close)
+        for count in (8, 2):
+            store.return_value.heartbeat_node.return_value = {'sandboxes': count}
+            heartbeat(settings, consumer)
+            self.assertEqual(consumer.worker_count, count)
+            self.assertEqual(len(consumer.runtime._free_ports), count)
+
     def test_windows_resources_without_proc_or_loadavg(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             settings = Settings(data_dir=Path(directory), postgres_password="test", minio_root_password="12345678")

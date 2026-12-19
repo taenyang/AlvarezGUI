@@ -11,7 +11,7 @@
     document.documentElement.dataset.theme = theme;
   })();
 </script>
-<link rel="stylesheet" href="/console/static/style.css?v=36">
+<link rel="stylesheet" href="/console/static/style.css?v=47">
 </head>
 <body>
 <header class="topbar">
@@ -39,12 +39,13 @@
 <button class="guide-fab" type="button" data-guide-open aria-label="使用教程" title="使用教程">?</button>
 <dialog class="guide-dialog" data-guide-dialog aria-labelledby="guide-title">
   <div class="guide-dialog-header">
+    <button type="button" data-guide-back hidden>← 返回</button>
     <h2 id="guide-title">使用教程</h2>
     <form method="dialog"><button type="submit" aria-label="关闭使用教程" title="关闭">×</button></form>
   </div>
   <div data-guide-content></div>
 </dialog>
 <script src="/console/static/theme.js"></script>
-<script type="module" src="/console/static/app.js?v=55"></script>
+<script type="module" src="/console/static/app.js?v=82"></script>
 </body>
 </html>

@@ -2,24 +2,15 @@
 train one epoch on the base model and queue the paired evaluation. The console creates the round
 (POST /api/v1/rsi/rounds) and shows its progress; this script does the long-running work on this host.
 
-    .venv/bin/python scripts/rsi_round.py rsi_<id>              # record -> review -> bounded refill -> spot check
+    .venv/bin/python scripts/rsi_round.py rsi_<id>              # record -> build -> train -> follow
     .venv/bin/python scripts/rsi_round.py rsi_<id> --dry-run    # print the plan, change nothing
     .venv/bin/python scripts/rsi_round.py rsi_<id> --from build # resume at a step (record|build|train)
 
-Recipe: continue the champion's original LoRA + merger MLP, evaluate against its full weights, lr 2e-5,
-1 epoch, accum 32, new rows x3, 20% per-task episode replay of the champion lineage without #rN copies or
-seed 200 / 1500-1599 recovery windows. The base dataset is the one the base model was trained on.
-
-Teacher: GPT-6.3 first (fastest and never filtered in the 12-16 bench); an episode it is blocked on is
-re-recorded by the backup teacher (--fallback, default claude-opus-5-5). Seeds follow the teacher policy: a
-seed that fails twice is replaced, a task is skipped only after three different seeds failed. Gate 1 (audit_teacher_episodes) runs on every episode; gate 2 (frame
-review) follows recording automatically: each episode goes to the other vendor's model (Opus recordings to
-GPT, GPT ones to Opus), which returns keep/fix/reject with thought rewrites and missed `mistakes`; the result is
-var/rsi/<round>/gate2.json and the round stops at REVIEWED for the operator's spot check in the console.
+Recipe: original teacher targets, no post-hoc rewriting. Replay 20% of each historical task.
+A comparison round reuses a prior round's recordings and replay draw, not its trained weights.
 """
 import argparse
 import base64
-import hashlib
 import io
 import json
 import os
@@ -30,12 +21,13 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
+from urllib.error import HTTPError
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -45,18 +37,18 @@ from dotenv import dotenv_values  # noqa: E402
 from psycopg.rows import dict_row  # noqa: E402
 import psycopg  # noqa: E402
 
-from audit_teacher_episodes import POLICY, audit  # noqa: E402
-from build_teacher_dataset import build, load, publish  # noqa: E402
-from alvarezgui.node_agent.android_world_tasks import TRAIN_SEEDS, official_max_steps  # noqa: E402
+from build_teacher_dataset import load  # noqa: E402
+from alvarezgui.trajectory import TrajectoryDataset, assemble  # noqa: E402
+from alvarezgui.node_agent.android_world_tasks import TRAIN_SEEDS, NOOP_EVAL_TASKS, official_max_steps, runtime_for_task  # noqa: E402
 from alvarezgui.policy_training import validate_rows  # noqa: E402
-from alvarezgui.policy_output import THOUGHT_MAX_WORDS  # noqa: E402
-from rsi_guidance import MARKOR_RULES, check_guidance, failed_traces, guidance_prompt, reference  # noqa: E402
-from rsi_joint import joint_parts, parse_joint  # noqa: E402
-from rsi_quality import eligible, post_audit, select_variants  # noqa: E402
-from alvarezgui.registry import RegistryStore  # noqa: E402
+from rsi_guidance import (METHODS, check_guidance, failed_traces, guidance_prompt, reference,  # noqa: E402
+                          seed_plan)
+from rsi_quality import raw_examples  # noqa: E402
+from alvarezgui.registry import ANDROID_SFT_SCHEMA, RegistryStore, SFTRecipeConfig  # noqa: E402
 from alvarezgui.rsi import (EVAL_NAMES, GATE3, RECORD, STAGE_VERSIONS, RsiStore, compatible_stage,  # noqa: E402
-                            outdated_champion, spot_check_error, validate_recording)
-from rsi_replay import budget_error as over_budget, excluded_seed, load_pool  # noqa: E402
+                            EVAL_TASKS, outdated_champion, validate_recording)
+from alvarezgui.rsi_policy import ASSEMBLE, POLICY  # noqa: E402
+from rsi_replay import excluded_seed, load_pool  # noqa: E402
 from alvarezgui.h800_launcher import CFS_ROOT  # noqa: E402
 from alvarezgui.training_agent import ControlPlane  # noqa: E402
 
@@ -64,13 +56,8 @@ DATA = Path("/home/alvarez-datasets")
 CFS = CFS_ROOT / "alvarez-data"
 PRIMARY = "gpt-6.3-astra"
 FALLBACK = "claude-opus-5-5"
-ASSEMBLE = next(stage["thresholds"] for stage in POLICY["stages"] if stage["key"] == "assemble")
-REPEAT = ASSEMBLE["repeat_new"]
-if not 1 <= REPEAT <= 3:
-    raise ValueError("repeat_new must be between 1 and 3")
 REPLAY_FRACTION = ASSEMBLE["replay_fraction"]
 MAX_BUDGET_RATIO = ASSEMBLE["max_budget_ratio"]
-MAX_MISTAKES = next(stage["thresholds"]["max_mistakes"] for stage in POLICY["stages"] if stage["key"] == "gate1")
 SOURCE_BY_TEACHER = {"claude": "opus-teacher", "gpt": "gpt-teacher"}  # policy: one source per teacher
 SEED_TRIES_PER_TASK = RECORD["failed_seeds"]  # distinct seeds before a task is skipped
 ATTEMPTS_PER_SEED = RECORD["attempts_per_seed"]
@@ -78,7 +65,7 @@ SANDBOX_RETRIES = 2  # fresh VMs per teacher attempt, not new seeds or model fai
 BENCH_TIMEOUT = 3 * 3600
 MAX_STEPS = 40  # floor for the teacher's budget; long tasks get more (teacher_steps)
 MAX_TEACHER_STEPS = 150
-STEPS = ("diagnose", "record", "review", "build", "train")
+STEPS = ("diagnose", "record", "build", "train", "follow")
 ENDED = {"PROMOTED", "ROLLED_BACK", "CANCELED"}
 RECIPE = {
     "finetuning_method": "lora", "train_merger_mlp": True, "output_format": "thought-action-v1",
@@ -96,79 +83,6 @@ def connect():
                            password=cfg["POSTGRES_PASSWORD"], row_factory=dict_row, autocommit=True), cfg
 
 
-def raw_fingerprint(rows: list[dict]) -> str:
-    digest = hashlib.sha256(json.dumps(rows, sort_keys=True, ensure_ascii=False).encode())
-    for row in rows:
-        digest.update(Path(row["image"]).read_bytes())
-    return digest.hexdigest()
-
-
-def apply_review(eid: str, rows: list[dict], review: dict) -> list[dict]:
-    """Gate-2 edits: thought rewrites ({"step_id", "thought"}) and extra `mistakes` (step ids the recorder did not
-    catch -- the API teacher only flags no-op steps). A marked step stays in history, the next step becomes its
-    correction, exactly as a mistake sent while recording. Each edit must hit a real step (as v16)."""
-    pending = {int(item["step_id"]): item["thought"] for item in review.get("rewrites", [])}
-    if len(pending) != len(review.get("rewrites", [])) or any(not isinstance(v, str) or not v.strip() for v in pending.values()):
-        raise SystemExit(f"{eid}: duplicate or empty rewrite")
-    for step, thought in pending.items():  # the prompt promises <=N words; catch it here, not at training
-        if len(thought.split()) > THOUGHT_MAX_WORDS:
-            raise SystemExit(f"{eid}: rewrite on step {step} has {len(thought.split())} words > {THOUGHT_MAX_WORDS}")
-    marks = {int(step) for step in review.get("mistakes", [])}
-    ids = [row["step_id"] for row in rows]
-    if marks - set(ids[:-1]):  # the last step has nothing after it to correct it
-        raise SystemExit(f"{eid}: mistake mark hits no correctable step {sorted(marks - set(ids[:-1]))}")
-    if marks & set(pending):
-        raise SystemExit(f"{eid}: step both rewritten and marked mistake {sorted(marks & set(pending))}")
-    out = []
-    for row in rows:
-        if row["step_id"] in pending:
-            if row.get("mistake"):
-                raise SystemExit(f"{eid}: rewrite on mistake step {row['step_id']}")
-            row = {**row, "thought": pending.pop(row["step_id"])}
-        if row["step_id"] in marks:
-            row = {**row, "mistake": True}
-        if out and out[-1]["step_id"] in marks:
-            row = {**row, "corrects_step": out[-1]["step_id"]}
-        out.append(row)
-    if pending:
-        raise SystemExit(f"{eid}: rewrite hits no step {sorted(pending)}")
-    return out
-
-
-# Never let a teacher grade its own recording: the other vendor reviews first. Opus blocks on some frames (refusal
-# or a 200 with empty content), so the chain falls back to the other model from the recorder's vendor and only
-# then to the recorder itself; every fallback is marked self_review in the console.
-REVIEW_CHAIN = {
-    "gpt-teacher": ("claude-opus-5-5", "gpt-6-astra", "gpt-6.3-astra"),
-    "opus-teacher": ("gpt-6.3-astra", "gpt-6-astra", "claude-opus-5-5"),
-}
-MAX_REVIEW_FRAMES = 90  # one request; the gateway caps images per message near 100
-GATE2_RULES = "\n".join(f"- {rule}" for stage in POLICY["stages"] if stage["key"] == "gate2" for rule in stage["rules"])
-# Neutral QA wording on purpose: Opus refuses (stop_reason "refusal") when the same checks are framed as grading
-# training data for a GUI agent, but answers this framing (checked 12-16 on a 9-step recording).
-REVIEW_PROMPT = """Below is a recorded Android app session for the task: "{instruction}"
-Each step shows the screenshot the operator saw, followed by the operator's note and the action taken on that screen.
-The session reached the task's goal. Please QA it step by step.
-
-House rules for these recordings (Chinese):
-{rules}
-{gate1}
-For each step check:
-1. The note describes only what that step's screenshot shows (not the previous screen; no values, dates or hints
-   that are not on screen).
-2. Slips the operator did not flag (opened the wrong page then went back, picked the wrong item then cancelled,
-   typed wrongly then deleted, tapped something that did nothing): list their step_id in "mistakes"; the following
-   step is then read as the correction. Never list the last step. At most {max_mistakes} slip per session in total,
-   already-flagged ones included ({marked} flagged); more than that means reject.
-3. Require the shortest direct solution except for the single marked recovery. Reject unnecessary verification
-   actions such as pasting after a copy or reopening after saving just to check; checking the visible screen is OK.
-Verdict: keep (all fine), fix (give "rewrites" with a corrected note for each bad step, and/or "mistakes"),
-reject (cannot be repaired by rewriting notes or flagging a slip). Corrected notes: <=30 words, English, only what
-the screenshot shows. A step cannot be both rewritten and flagged.
-Reply with exactly one JSON object and nothing else:
-{{"verdict":"keep|fix|reject","notes":"<=150 Chinese characters: why","rewrites":[{{"step_id":0,"thought":"..."}}],"mistakes":[0]}}"""
-
-
 def frame(source: str | bytes) -> str:
     """Half-size JPEG: a 1080x2400 PNG per step would make a 70-step request tens of MB."""
     from PIL import Image
@@ -177,29 +91,6 @@ def frame(source: str | bytes) -> str:
     buffer = io.BytesIO()
     image.save(buffer, "JPEG", quality=80)
     return base64.b64encode(buffer.getvalue()).decode()
-
-
-def review_request(model: str, eid: str, rows: list[dict], gate1: dict) -> list:
-    """The message content for one episode, in the shape the gateway expects for `model`."""
-    instruction = rows[0].get("instruction") or eid
-    if not rows[0].get("instruction"):
-        convo = rows[0]["conversations"]
-        convo = json.loads(convo) if isinstance(convo, str) and convo.startswith("[{\"") else convo
-        if isinstance(convo, list):
-            instruction = convo[-2]["content"].split("\n")[0]
-    issues = [i for i in gate1.get("issues", []) if not i.startswith("reject")]
-    head = REVIEW_PROMPT.format(instruction=instruction, rules=GATE2_RULES, max_mistakes=MAX_MISTAKES,
-                                marked=sum(1 for row in rows if row.get("mistake")),
-                                gate1=("An automatic check flagged: " + "; ".join(issues) + "\n") if issues else "")
-    if eid.startswith("BrowserDraw:"):
-        head += "\nSelecting a palette swatch does not repaint the screen. Judge its effect on the next stroke."
-    parts = [("text", head)]
-    for row in rows:
-        act = row["conversations"][-1]["content"] if isinstance(row["conversations"], list) else ""
-        parts.append(("text", f"--- step {row['step_id']}" + (" [flagged slip]" if row.get("mistake") else "")))
-        parts.append(("image", frame(row["image"])))
-        parts.append(("text", f"note: {row.get('thought', '')}\naction: {act}"))
-    return to_content(model, parts)
 
 
 def to_content(model: str, parts: list[tuple[str, str]]) -> list:
@@ -211,7 +102,7 @@ def to_content(model: str, parts: list[tuple[str, str]]) -> list:
             {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + v}} for k, v in parts]
 
 
-def ask_models(models: tuple[str, ...], build, parse, *, blocked_only: bool = False, optional: bool = False) -> tuple[str | None, dict | None, list[str]]:
+def ask_models(models: tuple[str, ...], build, parse, *, optional: bool = False) -> tuple[str | None, dict | None, list[str]]:
     """First model that answers parseably: (model, parsed, errors). `build(model)` -> content, `parse(text)` -> dict.
 
     Measured 12-16 on RecipeDeleteMultipleRecipesWithConstraint:1141: Opus refused 3/3 however the request was laid
@@ -221,7 +112,6 @@ def ask_models(models: tuple[str, ...], build, parse, *, blocked_only: bool = Fa
     options = {"timeout": 45, "attempts": 1} if optional else {}
     errors = []
     for model in models:
-        blocked = False
         for _ in range(1 if optional else 3):
             try:
                 content = build(model)
@@ -230,7 +120,6 @@ def ask_models(models: tuple[str, ...], build, parse, *, blocked_only: bool = Fa
                                             "messages": [{"role": "user", "content": content}]},
                                             {"anthropic-version": "2023-06-01"}, **options)
                     if d.get("stop_reason") == "refusal":
-                        blocked = True
                         errors.append(f"{model}: refusal")
                         break
                     text = "".join(b.get("text", "") for b in d["content"] if b["type"] == "text")
@@ -238,48 +127,19 @@ def ask_models(models: tuple[str, ...], build, parse, *, blocked_only: bool = Fa
                     d = teacher_bench._post("/v1/chat/completions", {"model": model, "max_tokens": 16384,
                                             "messages": [{"role": "user", "content": content}]}, **options)
                     if d["choices"][0].get("finish_reason") == "content_filter" or d["choices"][0]["message"].get("refusal"):
-                        blocked = True
                         errors.append(f"{model}: content_filter")
                         continue
                     text = d["choices"][0]["message"]["content"] or ""
                 if not text.strip():  # 200 with nothing in it: Opus does this instead of a refusal on some screens
-                    blocked = True
                     errors.append(f"{model}: empty reply")
                     break
                 return model, parse(text), errors
             except (ValueError, KeyError, TypeError, IndexError, AttributeError, RuntimeError) as exc:
                 errors.append(f"{model}: {exc}"[:200])
-                blocked = str(exc).startswith(("401", "403"))
-        if blocked_only and not blocked:
-            break
     return None, None, errors
 
 
-def parse_review(eid: str, rows: list[dict], text: str) -> dict:
-    """The reviewer's JSON, checked the way assembly will apply it; raises ValueError when it would not apply."""
-    start, end = text.find("{"), text.rfind("}")
-    item = json.loads(text[start:end + 1])
-    verdict = item.get("verdict")
-    if verdict not in ("keep", "fix", "reject"):
-        raise ValueError(f"verdict {verdict!r}")
-    if verdict == "reject":
-        return {"verdict": verdict, "notes": str(item.get("notes", ""))[:300], "rewrites": [], "mistakes": []}
-    item = {"verdict": verdict, "notes": str(item.get("notes", ""))[:300],
-            "rewrites": [{"step_id": int(r["step_id"]), "thought": r["thought"]} for r in item.get("rewrites") or []],
-            "mistakes": sorted({int(m) for m in item.get("mistakes") or []})}
-    if verdict == "fix" and not (item["rewrites"] or item["mistakes"]):
-        raise ValueError("fix without rewrites or mistakes")
-    if verdict != "fix" and (item["rewrites"] or item["mistakes"]):
-        item["verdict"] = "fix"  # edits were given: they are what the verdict means
-    if item["verdict"] == "fix":
-        try:
-            apply_review(eid, rows, item)
-        except SystemExit as exc:
-            raise ValueError(str(exc)) from None
-    return item
-
-
-DIAGNOSE_FRAMES = 60  # split long attempts into contiguous requests, never sample away a screen
+DIAGNOSE_FRAMES = 50  # Gateway image limit per segment.
 DIAGNOSE_PROMPT = """Below are {n} recorded attempts by an Android operator at the task: "{instruction}"
 None of them reached the goal ({states}). Each step shows the operator's note and action; screenshots are attached
 for all steps of the supplied segment. The step limit for this task is {budget} steps.
@@ -436,16 +296,38 @@ def run_bench(cmd: list[str], env: dict) -> str | None:
     return f"bench_failed: exit {code}" if code else None
 
 
-RETRYABLE_INFRA = ("observe_failed", "recorder_failed", "bench_timeout")
-INFRA = RETRYABLE_INFRA + ("start_failed", "gateway_failed", "bench_failed", "no result", "unexpected:")
+RETRYABLE_INFRA = ('observe_failed', 'recorder_failed', 'bench_timeout', 'device_frame_drift')
+INFRA = RETRYABLE_INFRA + ("student_unavailable", "start_failed", "gateway_failed", "bench_failed", "no result", "unexpected:")
 
 
 def append_attempt(state, entry):
     state.setdefault("attempt_log", []).append({
         "seed": entry["seed"], "attempt": entry.get("attempt"), "model": entry.get("teacher"),
         "end": entry.get("end"), "infra": str(entry.get("end")).startswith(INFRA),
-        "retry": bool(entry.get("sandbox_retry")),
+        "retry": bool(entry.get("sandbox_retry")), "lane": entry.get("lane"),
+        "correction_step": entry.get("correction_step"),
+        "screen_503": entry.get("end") == "observe_failed" and entry.get("error") == "screen bridge GET /screen returned 503",
     })
+
+
+def replace_wedged_seed(state, seeds):
+    """On resume only, retire at most one seed per task after two full batches of screenshot 503s."""
+    pending = state.get("pending")
+    if not pending or state.get("replaced_screen_seed") or not state.get("infra_error"):
+        return
+    seed = pending["seed"]
+    pattern = [False] + [True] * SANDBOX_RETRIES
+    recent = state["attempt_log"][-2 * len(pattern):]
+    if ([a["retry"] for a in recent] != pattern * 2
+            or not all(a["seed"] == seed and a["screen_503"] for a in recent)):
+        return
+    replacement = next((s for s in seeds if s != seed and s not in state["solved"] and s not in state["failed_seeds"]), None)
+    if replacement is None:
+        return
+    reason = f"连续两批截图 503，换 seed {replacement}，保留原 {pending['failures']} 次教师失败记录"
+    state.setdefault("voided_seeds", {})[str(seed)] = reason
+    state["replaced_screen_seed"] = pending
+    state["pending"] = {"seed": replacement, "lane": pending["lane"], "failures": 0}
 
 
 class Round:
@@ -459,7 +341,7 @@ class Round:
         self.round_id = round_id
         self.dry_run = dry_run
         self.work = Path(os.environ.get("ALVAREZ_DATA_DIR", ROOT / "var")).resolve() / "rsi" / round_id
-        self.joint = {}
+        self.seed_previews = {}
         self.row = self.store.get(round_id)
         if self.row is None:
             raise SystemExit(f"round {round_id} not found")
@@ -503,6 +385,12 @@ class Round:
         if self.dry_run:
             print("DRY diagnose", [t["task"] for t in todo])
             return
+        pool = self.replay_pool()
+        counts = Counter(eid.rsplit(':', 1)[0] for eid in pool.episodes)
+        for target in targets:
+            task = target['task']
+            target.update(runtime_backend=runtime_for_task(task), replay_count=counts[task],
+                          gap_type='skill_gap' if counts[task] else 'coverage_gap')
         for target in todo:
             for key in ("gap", "evidence", "gap_by", "gap_from", "rules", "rules_by", "rules_for", "recovery",
                         "clean_count", "recovery_count", "recovery_skill", "diagnosis_policy"):
@@ -539,7 +427,8 @@ class Round:
                 if item is None:
                     return target["task"], None, errors
             # The synthesis chooses whether a slip matters across the attempts, not a union of incidental errors.
-            item["recovery_count"] = int(item["recovery"])
+            item["recovery_count"] = 0  # record naturally; a diagnostic hint is not a quota
+            item["recovery"] = False
             item["clean_count"] = target["seeds"] - item["recovery_count"]
             item["diagnosis_policy"] = POLICY["version"]
             item = {**item, "gap_by": model, "gap_from": [t["episode_id"] for t in trials]}
@@ -569,8 +458,12 @@ class Round:
         if not gap:
             return {}
         task = target["task"]
-        if task == "MarkorMergeNotes":
-            return {"rules": MARKOR_RULES, "rules_for": gap, "rules_by": "Markor 文件名与空行规程"}
+        if task in METHODS:
+            built_in = METHODS[task]
+            if task == "NotesTodoItemCount":
+                built_in = ("- Open the requested notebook via the sidebar. Count only rows with a checkbox on the left. "
+                            "Track overlaps between screens to avoid counting twice.\n- " + built_in)
+            return {"rules": built_in, "rules_for": gap, "rules_by": "录制规程"}
         if target.get("rules") and target.get("rules_for") == gap:
             return {}
         model, rules, errors = ask_models(
@@ -601,7 +494,17 @@ class Round:
                     used.add(item["seed"])
         rng = random.Random(f"{self.round_id}:{task}")
         pool = [s for s in TRAIN_SEEDS if s not in used and not excluded_seed(s)]
-        return rng.sample(pool, min(len(pool), count + SEED_TRIES_PER_TASK))
+        rng.shuffle(pool)
+        size = count + SEED_TRIES_PER_TASK
+        target = next(t for t in self.row["targets"] if t["task"] == task)
+        state = (self.row["recording"] or {}).get(task, {})
+        seeds, preview = seed_plan(target, pool[:RECORD["seed_preview"]], state.get("solved", []))
+        if preview and len(seeds) < size:
+            # Sparse subtypes (e.g. a particular activity) may have no hits in the first batch.
+            seeds, preview = seed_plan(target, pool, state.get("solved", []))
+        if preview:
+            self.seed_previews[task] = {**preview, "features": {str(s): preview["features"][str(s)] for s in seeds[:size]}}
+        return seeds[:size]
 
     @staticmethod
     def teacher_steps(task: str) -> int:
@@ -610,16 +513,20 @@ class Round:
         A flat 40 cannot record the multi-item tasks: Opus needed a median 64-77 steps on RecipeAddMultiple*
         (official budget 60), so those recordings would all stop short and be dropped as unsolved.
         """
+        if runtime_for_task(task) == 'docker_emulator':
+            return min(MAX_TEACHER_STEPS, max(MAX_STEPS, 2 * official_max_steps(task)))
         from android_world import registry  # heavy import; only the recording step needs it
         family = registry.TaskRegistry().get_registry(registry.TaskRegistry.ANDROID_WORLD_FAMILY)
         if task not in family:
             return MAX_STEPS
         return min(MAX_TEACHER_STEPS, max(MAX_STEPS, int(20 * family[task].complexity)))
 
-    def bench(self, task: str, seed: int, out: Path, rules: str = "") -> dict:
+    def bench(self, task: str, seed: int, out: Path, rules: str = "", *, student: bool = False) -> dict:
         cmd = [str(ROOT / ".venv/bin/python"), str(ROOT / "scripts/teacher_bench.py"), "--models", PRIMARY,
                "--fallback", self.fallback, "--tasks", task, "--seed", str(seed), "--out", str(out),
                "--max-steps", str(self.teacher_steps(task)), "--workers-per-model", "1"]
+        if student:
+            cmd += ["--student-version", self.row["base_version"]]
         if rules and not self.dry_run:  # the diagnosis, method only: teacher_bench appends it to every step's prompt for this task
             rules_file = self.work / "rules" / f"{task}.txt"
             rules_file.parent.mkdir(parents=True, exist_ok=True)
@@ -650,6 +557,26 @@ class Round:
             dst.symlink_to(source, target_is_directory=True)
         return {**result, "attempt": attempt.name}
 
+    def budget_feedback(self, task, state, rows):
+        """A successful exploration is evidence for replanning, never a truncated training target."""
+        steps = len(rows)
+        limit = int(official_max_steps(task) * MAX_BUDGET_RATIO)
+        if steps <= limit:
+            state.pop("compression", None)
+            state.pop("over_budget_streak", None)
+            return
+        state["over_budget_streak"] = state.get("over_budget_streak", 0) + 1
+        actions = Counter(json.loads(row["conversations"][-1]["content"])["type"] for row in rows)
+        state["compression"] = (f"Previous success took {steps} effective steps, limit {limit} including terminate. "
+                                "Change the route, not just values. Plan remaining actions before each step. "
+                                "Do not skip necessary reading or guess to meet the budget.")
+        if actions["back"] >= 3 or actions["home"] >= 2:
+            state["compression"] += " Avoid reopening already processed items and redundant app switches."
+        if actions["text"] >= 2:
+            state["compression"] += " Enter full fields in one action and use the visible Next key when available."
+        if actions["swipe"] >= 3:
+            state["compression"] += " Prefer a relevant visible search or filter when it covers the required fields."
+
     def recording_hint(self, task, state, history, rules, failures=()):
         # Guidance is optional. Keep the current method if a model is unavailable or
         # tries to carry values from an earlier task into the next demonstration.
@@ -673,37 +600,45 @@ class Round:
     def record_task(self, target, state, want, clean_count, recovery_count, seeds, out, checkpoint):
         """A worker owns a private task state; only checkpoint publishes a snapshot."""
         task = target["task"]
-        state.pop("skipped", None)
-        state.pop("infra_error", None)
         if (out / "PAUSE").is_file():
             return
+        replace_wedged_seed(state, seeds)
+        state.pop("skipped", None)
+        state.pop("infra_error", None)
         eid, history = reference(self.replay_pool(), task)
         base_rules = parse_rules(target["rules"]) if not self.dry_run else ""
-        if not self.dry_run and history and (state.get("reference") != eid or not state.get("history_hint")):
+        if task in METHODS:
+            state.pop("history_hint", None)
+            state.pop("reflection", None)
+        elif not self.dry_run and history and (state.get("reference") != eid or not state.get("history_hint")):
             state["reference"] = eid
-            if task == "MarkorMergeNotes":
-                state["history_hint"] = "Use two Enter presses between notes and remove any automatically added extension."
-            else:
-                self.recording_hint(task, state, history, base_rules)
+            self.recording_hint(task, state, history, base_rules)
         pending = state.get("pending")
         if pending:
             seeds = [pending["seed"], *(s for s in seeds if s != pending["seed"])]
         for seed in seeds:
+            if seed == state.get("replaced_screen_seed", {}).get("seed"):
+                continue
             if len(state["solved"]) >= want or len(state["failed_seeds"]) >= SEED_TRIES_PER_TASK:
                 break
             if seed in state["solved"] or seed in state["failed_seeds"]:
                 continue
+            if state.get("over_budget_streak", 0) >= RECORD["over_budget_stop"] and not state.get("pending"):
+                state["skipped"] = "连续成功但超出官方预算，需重新规划路径"
+                checkpoint(task, state)
+                return
             rules = base_rules
-            for key in ("history_hint", "reflection"):
+            if task not in METHODS and state.get("history_hint"):
+                rules += "\n" + state["history_hint"]
+            for key in ("reflection", "compression"):
                 if state.get(key):
                     rules += "\n" + state[key]
-            shortest = self.replay_pool().shortest.get(task)
-            if shortest:
-                rules += (f"\nAim for a short path: historical minimum {shortest} actions. "
-                          "Never guess, skip necessary steps or invent evidence to meet a length target.")
-            if state["solved"]:
-                rules += "\nUse a different starting layout, item position or entry path; changing values alone is not new coverage."
             lane = "recovery" if len(state["solved"]) >= clean_count and recovery_count else "clean"
+            # One direct slot per task becomes a live intervention attempt. A student that
+            # already solves the seed supplies no targets; record a fresh, ordinary teacher demo.
+            if (self.row.get("diagnosis", {}).get("same_state") and lane == "clean"
+                    and len(state["solved"]) == clean_count - 1):
+                lane = "intervention"
             lane = state.get("pending", {}).get("lane", lane)
             if lane == "recovery":
                 rules += ("\nDemonstrate only this diagnosed reversible slip: " + target["recovery_skill"]
@@ -711,8 +646,11 @@ class Round:
                             "unrelated no-op. Never commit an incorrect change or perform an irreversible slip.")
             else:
                 rules += "\nRecord a clean, direct solution without deliberate mistakes."
-            if state.get("entries"):
-                rules += "\nSeek a different meaningful entry/layout from these: " + "; ".join(state["entries"])[:650]
+            feature = state.get("seed_preview", {}).get("features", {}).get(str(seed))
+            if feature:
+                rules += f"\nExpected practice category: {feature}. Follow only the current goal and visible screen."
+            if state.get("over_budget_streak"):
+                rules += "\nUse the revised plan now. Do not repeat the previous over-budget route."
             used = state.get("pending", {}).get("failures", 0)
             for attempt in range(used, ATTEMPTS_PER_SEED):
                 state["pending"] = {"seed": seed, "failures": attempt, "lane": lane}
@@ -721,11 +659,15 @@ class Round:
                         checkpoint(task, state)
                         return
                     checkpoint(task, state)
-                    result = self.bench(task, seed, out, rules)
+                    if lane == "intervention":
+                        result = self.bench(task, seed, out, rules, student=True)
+                    else:
+                        result = self.bench(task, seed, out, rules)
                     end = str(result.get("end", ""))
-                    entry = {"task": task, "seed": seed, "solved": bool(result.get("solved")), "lane": lane,
+                    entry = {"task": task, "runtime_backend": runtime_for_task(task), "seed": seed, "solved": bool(result.get("solved")), "lane": lane,
                              "teacher": result.get("model"), "attempt": result.get("attempt"), "end": end,
-                             "error": result.get("error"), "sandbox_retry": retry}
+                             "error": result.get("error"), "sandbox_retry": retry,
+                             "correction_step": result.get("correction_step")}
                     if not end.startswith(INFRA):
                         break
                     if end.startswith(RETRYABLE_INFRA) and retry < SANDBOX_RETRIES:
@@ -736,13 +678,23 @@ class Round:
                     state["infra_error"] = f"{task}:{seed}: infrastructure failure: {end} {result.get('error', '')} (not counted)"
                     checkpoint(task, state, entry)
                     return
+                if lane == "intervention" and end in ("student_solved", "uncertain", "invalid_student_output"):
+                    # No usable live correction. Use any remaining attempt for a clean demo.
+                    if attempt + 1 < ATTEMPTS_PER_SEED:
+                        lane = "clean"
+                        state["pending"].update(lane=lane, failures=attempt + 1)
+                        checkpoint(task, state, entry)
+                        continue
                 if result.get("solved"):
                     state["solved"].append(seed)
                     state.setdefault("seed_lane", {})[str(seed)] = lane
                     teacher = result.get("model") or PRIMARY
                     state["teachers"][teacher] = state["teachers"].get(teacher, 0) + 1
                     state.setdefault("seed_teacher", {})[str(seed)] = teacher
-                elif end == "too_many_mistakes" or attempt + 1 == ATTEMPTS_PER_SEED:
+                    trace = out / teacher.replace("/", "_") / f"{task}-{seed}" / "trajectory.jsonl"
+                    if not self.dry_run and trace.is_file():
+                        self.budget_feedback(task, state, [json.loads(line) for line in trace.read_text().splitlines() if line])
+                elif attempt + 1 == ATTEMPTS_PER_SEED:
                     state["failed_seeds"].append(seed)
                 else:
                     state["pending"]["failures"] = attempt + 1
@@ -762,25 +714,31 @@ class Round:
             state["skipped"] = f"{len(state['failed_seeds'])} seeds failed"
             checkpoint(task, state)
 
-    def record(self, replacements: dict | None = None) -> None:
+    def record(self) -> None:
         missing = [name for name, value in (("TEACHER_GATEWAY", self.teacher_gateway), ("TEACHER_API_KEY", self.teacher_key))
                    if not value]
         if missing and not self.dry_run:
             self.fail(f"{', '.join(missing)} not set: add to var/platform.env")
-        if not self.row["targets"] or any(t["task"] not in EVAL_NAMES or not (t.get("gap") or "").strip()
+        if not self.row['targets'] or any(t['task'] not in EVAL_NAMES or t['task'] in NOOP_EVAL_TASKS
+                                          or t.get('runtime_backend', runtime_for_task(t['task'])) != runtime_for_task(t['task'])
+                                          or not (t.get('gap') or '').strip()
                                           or not RECORD["min_variants"] <= t["seeds"] <= 6 for t in self.row["targets"]):
-            self.fail("靶题必须来自正式 Firecracker 题集，已有诊断，且每题至少录制两条")
+            self.fail('靶题必须是可录制的 AndroidWorld 正式操作题，运行环境匹配，已有诊断且每题至少两条')
         out = self.work / "recording"
         if not self.dry_run:
             out.mkdir(parents=True, exist_ok=True)
         workers = int(os.environ.get("RSI_RECORD_WORKERS") or getattr(self, "cfg", {}).get("RSI_RECORD_WORKERS") or 4)
         if not 1 <= workers <= 8:
             self.fail("RSI_RECORD_WORKERS must be between 1 and 8")
+        emulator_workers = int(os.environ.get('RSI_EMULATOR_WORKERS') or getattr(self, 'cfg', {}).get('RSI_EMULATOR_WORKERS') or 2)
+        if not 1 <= emulator_workers <= 2:
+            self.fail('RSI_EMULATOR_WORKERS must be 1 or 2')
         progress = deepcopy(self.row["recording"] or {})
         targets = [dict(t) for t in self.row["targets"]]
         if len({t["task"] for t in targets}) != len(targets):
             self.fail("duplicate recording task")
-        self.set(status="RECORDING", recording=progress, note=f"最多 {workers} 题并发录制，同题串行，完成后自动复核")
+        self.set(status='RECORDING', recording=progress,
+                 note=f'Firecracker 最多 {workers} 题，Emulator 最多 {emulator_workers} 题并行，同题串行；完成后自动构建并提交训练')
         os.environ.update(TEACHER_API_KEY=self.teacher_key or "", TEACHER_GATEWAY=self.teacher_gateway or "")
         log = out / "results.jsonl"
         # Backfill counters and evidence for pre-concurrency attempts on resume.
@@ -791,20 +749,23 @@ class Round:
                 entry = json.loads(line)
                 if entry["task"] in progress:
                     append_attempt(progress[entry["task"]], entry)
-        self.replay_pool()  # Load once on the coordinator; workers never query the replay DB.
+        history_pool = self.replay_pool()  # Workers never query the replay DB.
+        coverage = Counter(eid.rsplit(':', 1)[0] for eid in history_pool.episodes)
+        self.seed_previews = {}
         jobs = []
         for target in targets:
             task, want = target["task"], target["seeds"]
+            backend = runtime_for_task(task)
+            target.update(runtime_backend=backend, replay_count=coverage[task],
+                          gap_type='skill_gap' if coverage[task] else 'coverage_gap')
             state = progress.setdefault(task, {"solved": [], "failed_seeds": [], "teachers": {}, "attempt_log": []})
+            if state.get('runtime_backend', backend) != backend:
+                self.fail(f'{task}: runtime changed since recording')
+            state['runtime_backend'] = backend
             state.update(failed_seed_limit=SEED_TRIES_PER_TASK, attempt_limit=ATTEMPTS_PER_SEED)
-            initial_solved = len(state["solved"])
             recovery_count = target.get("recovery_count", int(bool(target.get("recovery"))))
             clean_count = target["seeds"] - recovery_count
-            if replacements is not None:
-                want = initial_solved + replacements.get(task, 0)
-                recovery_count = state.get("coverage", {}).get("missing", {}).get("recovery", 0)
-                clean_count = initial_solved + max(0, want - initial_solved - recovery_count)
-            if state.get("pending") and replacements is None:
+            if state.get("pending"):
                 want = max(want, len(state["solved"]) + 1)
             if len(state["solved"]) >= want:
                 continue
@@ -812,7 +773,15 @@ class Round:
                 continue
             if not self.dry_run:
                 target.update(self.teacher_rules(target))
-            jobs.append((target, deepcopy(state), want, clean_count, recovery_count, self.seeds_for(task, want)))
+            seeds = self.seeds_for(task, want)
+            if task in self.seed_previews:
+                state["seed_preview"] = self.seed_previews[task]
+            if not seeds and not state.get("pending"):
+                state["skipped"] = "训练区间没有可用的匹配 seed"
+                state["no_matching_seed"] = True
+                continue
+            state.pop("no_matching_seed", None)
+            jobs.append((target, deepcopy(state), want, clean_count, recovery_count, seeds))
         self.set(targets=targets, recording=progress)
         lock = Lock()
 
@@ -828,8 +797,11 @@ class Round:
                 self.set(recording=progress)
 
         errors = []
-        with ThreadPoolExecutor(workers) as pool:
-            futures = {pool.submit(self.record_task, *job, out, checkpoint): job[0]["task"] for job in jobs}
+        with ThreadPoolExecutor(workers) as pool, ThreadPoolExecutor(emulator_workers) as devices:
+            futures = {}
+            for job in jobs:
+                executor = devices if job[0]['runtime_backend'] == 'docker_emulator' else pool
+                futures[executor.submit(self.record_task, *job, out, checkpoint)] = job[0]['task']
             for future in as_completed(futures):
                 task = futures[future]
                 try:
@@ -848,7 +820,7 @@ class Round:
             self.fail("；".join(errors))  # other tasks finished; resume only outstanding work
         self.set(status="RECORDED", recording=progress)
 
-    # ---------------------------------------------------------------- review (gate 2)
+    # ---------------------------------------------------------------- raw demonstrations
 
     def solved_episodes(self) -> dict:
         out = self.work / "recording"
@@ -863,191 +835,6 @@ class Round:
         if solved - raw.keys():
             self.fail(f"missing solved trajectories: {sorted(solved - raw.keys())}")
         return raw
-
-    def review_one(self, eid: str, rows: list[dict], gate1: dict) -> dict:
-        if len(rows) > MAX_REVIEW_FRAMES:
-            # Overlap one frame so the previous segment's last action can be checked against its result.
-            split = len(rows) // 2
-            left, right = (self.review_one(eid, segment, gate1) for segment in (rows[:split + 1], rows[split:]))
-            for part in (left, right):
-                if part["verdict"] in ("reject", "unreviewed"):
-                    return part
-            merged = {**left, "notes": left["notes"] + "; " + right["notes"],
-                      "reviewer": ", ".join(dict.fromkeys((left["reviewer"], right["reviewer"]))),
-                      "self_review": bool(left.get("self_review") or right.get("self_review"))}
-            for key in ("rewrites", "mistakes"):
-                merged[key] = left[key] + [v for v in right[key] if v not in left[key]]
-            merged["verdict"] = "fix" if merged["rewrites"] or merged["mistakes"] else "keep"
-            return merged
-        teacher = teacher_of(rows[0], self.row["recording"] or {})
-        chain = REVIEW_CHAIN[teacher]
-        cross = chain[0]
-        # Cross-vendor first; a blocked reviewer hands the episode to the next model in the chain.
-        model, item, errors = ask_models(chain,
-                                         lambda m: review_request(m, eid, rows, gate1),
-                                         lambda text: parse_review(eid, rows, text), blocked_only=True)
-        if item is None:
-            return {"verdict": "unreviewed", "notes": "复核失败：" + " | ".join(errors)[:280], "teacher": teacher}
-        return {**item, "reviewer": model, "teacher": teacher,
-                **({"self_review": True, "fallback_from": cross} if model != cross else {})}
-
-    def joint_review(self, target: dict, old: dict, new: dict) -> dict:
-        teachers = Counter(teacher_of(rows[0], self.row["recording"]) for rows in new.values())
-        chain = REVIEW_CHAIN[teachers.most_common(1)[0][0]]
-        self.refresh()
-        try:
-            parts = joint_parts(target, old, new, frame)
-        except (ValueError, OSError) as exc:
-            return {"verdict": "unreviewed", "notes": str(exc)[:200]}
-        model, items, errors = ask_models(chain, lambda m: to_content(m, parts),
-                                          lambda text: parse_joint(text, target, old, new), blocked_only=True)
-        if items is None:
-            return {"verdict": "unreviewed", "notes": " | ".join(errors)[:350]}
-        return {"verdict": "reviewed", "reviewer": model, "episodes": items,
-                "self_review": model != chain[0] or len(teachers) > 1}
-
-    def review(self, *, refill: bool = False) -> None:
-        """Keep human decisions, only review new/unreviewed episodes, bound automatic replacements."""
-        if self.dry_run:
-            print("DRY review", sum(len(t["solved"]) for t in self.row["recording"].values()), "existing episodes")
-            return
-        os.environ.update(TEACHER_API_KEY=self.teacher_key or "", TEACHER_GATEWAY=self.teacher_gateway or "")
-        path = self.work / "gate2.json"
-        prior = json.loads(path.read_text()) if path.exists() else {}
-        if not all(compatible_stage(prior, key) for key in ("gate1", "gate2")):
-            # Never reuse model verdicts across policy versions. Retain explicit operator decisions.
-            prior = {"episodes": {eid: {"human": entry["human"], "verdict": "unreviewed"}
-                                  for eid, entry in prior.get("episodes", {}).items() if entry.get("human")}}
-        result = prior.get("episodes", {})
-        self.joint = prior.get("joint", {}) if compatible_stage(prior, "joint") else {}
-        for cycle in range(RECORD["max_replacements"] + 1):
-            self.refresh()
-            raw = self.solved_episodes()
-            gate1 = audit(raw)
-            todo = {}
-            raw_keys = {eid: raw_fingerprint(rows) for eid, rows in raw.items()}
-            for eid, rows in raw.items():
-                previous = result.get(eid, {})
-                if previous.get("raw_key") not in (None, raw_keys[eid]):
-                    result.pop(eid, None)
-                    previous = {}
-                if previous.get("human") or previous.get("verdict") in ("keep", "fix", "reject"):
-                    continue
-                limit = int(official_max_steps(eid.rsplit(":", 1)[0]) * MAX_BUDGET_RATIO)
-                if gate1[eid]["verdict"] == "reject":
-                    result[eid] = {"verdict": "reject", "notes": "gate1: " + "; ".join(gate1[eid]["issues"])[:250]}
-                elif len(rows) > limit + MAX_MISTAKES:
-                    result[eid] = {"verdict": "reject", "notes": f"超出官方预算 {limit} 步，补标 mistake 也无法进集"}
-                else:
-                    todo[eid] = rows
-            self.set(status="REVIEWING", note=f"第二关复核 {len(todo)} 条")
-            with ThreadPoolExecutor(4) as pool:
-                for eid, item in zip(todo, pool.map(lambda e: self.review_one(e, todo[e], gate1[e]), todo)):
-                    result[eid] = item
-                    self.refresh()
-            for eid, key in raw_keys.items():
-                result[eid] = {**result[eid], "raw_key": key}
-            kept, dropped, coverage = self.select(raw, gate1, result, enforce=False)
-            proposed = {eid: {"recovery": any(r.get("mistake") for r in rows),
-                              "fallback": bool(result[eid].get("self_review") or
-                                               self.joint[eid.rsplit(":", 1)[0]].get("self_review"))}
-                        for eid, rows in kept.items() if not coverage[eid.rsplit(":", 1)[0]]["need"]}
-            report = {"reviewed_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "policy": POLICY["version"],
-                      "stage_versions": STAGE_VERSIONS, "proposed": proposed,
-                      "spot_checks": {eid: check for eid, check in prior.get("spot_checks", {}).items()
-                                      if eid in proposed and check == self.joint[eid.rsplit(":", 1)[0]].get("fingerprint")},
-                      "episodes": dict(sorted(result.items())), "coverage": coverage, "dropped": dropped, "joint": self.joint,
-                      "drop_template": [eid for eid, why in dropped.items() if why.startswith("template duplicate")]}
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(report, ensure_ascii=False, indent=1))
-            tmp.replace(path)
-            progress = self.row["recording"]
-            replacements = {}
-            for target in self.row["targets"]:
-                task = target["task"]
-                state = progress[task]
-                state["coverage"] = coverage[task]
-                state["entries"] = sorted({e["entry"] for e in self.joint.get(task, {}).get("episodes", {}).values()})
-                remaining = target["seeds"] + RECORD["max_replacements"] - len(state["solved"])
-                need = coverage[task]["need"]
-                pending = any(e.startswith(task + ":") and v["verdict"] == "unreviewed" and not v.get("human")
-                              for e, v in result.items())
-                if not need:
-                    state.pop("skipped", None)
-                elif pending or coverage[task]["pending_joint"]:
-                    state["skipped"] = "有轨迹未完成复核，请重试复核"
-                elif remaining <= 0 or len(state["failed_seeds"]) >= SEED_TRIES_PER_TASK:
-                    state["skipped"] = f"达到补录上限，仍缺 {need} 条有效示范"
-                elif refill:
-                    replacements[task] = min(remaining, need)
-            self.set(recording=progress)
-            if not replacements or cycle == RECORD["max_replacements"]:
-                break
-            self.record(replacements)
-        counts = Counter(item["verdict"] for item in result.values())
-        self.set(status="REVIEWED", note="第二关：" + "，".join(f"{k} {v}" for k, v in sorted(counts.items()))
-                 + "。抽查后点构建；覆盖不足的题不会入集")
-
-    # ---------------------------------------------------------------- build
-
-    def select(self, raw: dict, gate1: dict, gate2: dict, *, enforce: bool) -> tuple[dict, dict, dict]:
-        chosen, dropped = {}, {}
-        self.gate1, self.gate2, self.after = gate1, gate2, {}
-        for eid, rows in sorted(raw.items()):
-            review = gate2.get(eid, {})
-            verdict = review.get("human") or review.get("verdict")
-            if not eligible(eid, rows):
-                dropped[eid] = "ineligible task or seed"
-            elif gate1[eid]["verdict"] == "reject":
-                dropped[eid] = f"gate1: {gate1[eid]['issues']}"
-            elif verdict not in ("keep", "fix"):
-                who = "operator" if review.get("human") else "gate2"
-                dropped[eid] = f"{who}: " + str(review.get("notes", "not reviewed"))[:200]
-            else:
-                try:
-                    edited = apply_review(eid, rows, review if verdict == "fix" else {})
-                except (SystemExit, ValueError, TypeError, KeyError) as exc:
-                    dropped[eid] = f"invalid review: {exc}"
-                    continue
-                check = self.after[eid] = post_audit(eid, edited)
-                if check["verdict"] in ("reject", "fix"):
-                    dropped[eid] = f"post-review: {check['issues']}"
-                elif reason := over_budget(eid, edited):
-                    dropped[eid] = reason
-                else:
-                    chosen[eid] = edited
-        pool = self.replay_pool()
-        for eid in chosen.keys() & pool.sources.keys():
-            dropped[eid] = "duplicate of historical episode"
-            del chosen[eid]
-        history = [row for rows in pool.episodes.values() for row in rows]
-        kept, excluded, coverage = select_variants(chosen, history, self.row["targets"], enforce=enforce,
-                                                   joint=self.joint, reviewer=None if enforce else self.joint_review)
-        return kept, {**dropped, **excluded}, coverage
-
-    def episodes(self) -> tuple[dict, dict]:
-        raw = self.solved_episodes()
-        path = self.work / "gate2.json"
-        if not path.exists():
-            self.set(status="RECORDED", note="还没有第二关复核结果：先点复核")
-            raise SystemExit("gate 2 review missing")
-        review = json.loads(path.read_text())
-        if not all(compatible_stage(review, key) for key in ("gate1", "gate2", "joint")):
-            self.set(status="REVIEWED", note="策略已更新，先重新复核")
-            raise SystemExit("stale gate 2")
-        if any(review["episodes"].get(eid, {}).get("raw_key") != raw_fingerprint(rows) for eid, rows in raw.items()):
-            self.set(status="REVIEWED", note="原始轨迹已变化，请重新复核")
-            raise SystemExit("stale raw review")
-        self.joint = review.get("joint", {})
-        chosen, dropped, self.coverage = self.select(raw, audit(raw), review["episodes"], enforce=True)
-        if any(c["pending_joint"] for c in self.coverage.values()):
-            self.set(status="REVIEWED", note="联合复核缺失或内容变更，请重新复核后再构建")
-            raise SystemExit("missing or stale joint review")
-        if set(chosen) != set(review.get("proposed", {})):
-            self.set(status="REVIEWED", note="入集清单已变化，先重新联合复核")
-            raise SystemExit("stale selection")
-        self.review_report = review
-        return chosen, dropped
 
     @lru_cache(maxsize=1)
     def replay_pool(self):
@@ -1079,79 +866,112 @@ class Round:
 
     def build(self) -> None:
         self.refresh()
-        self.set(status="BUILDING")
-        chosen, dropped = self.episodes()
-        if not chosen:
-            self.set(status="REVIEWED", note="没有满足审核和覆盖要求的靶题，请复核或补录")
-            raise SystemExit("no eligible variants")
-        if error := spot_check_error(self.review_report):
-            self.set(status="REVIEWED", note=error)
-            raise SystemExit(error)
+        self.set(status="BUILDING", note="校验原始轨迹并按题组装")
+        raw = self.solved_episodes()
         base_name, _ = self.base_dataset()
         pool = self.replay_pool()
-        replay, replay_report = pool.sample(self.round_id)
-        _, new_rows, report = build(chosen, 8, False)
-        if report["episodes"] != len(chosen) or report["target_rows"] != len(new_rows):
-            self.fail("build unexpectedly dropped reviewed targets")
-        version = f"teacher-rsi-{self.round_id[4:12]}"
+        tasks = {t["task"] for t in self.row["targets"]}
         recording = self.row["recording"] or {}
-        for source in sorted(set(SOURCE_BY_TEACHER.values())):
-            publish([row for row in new_rows if teacher_of(row, recording) == source],
-                    None if self.dry_run else DATA / version / "images", source)
+        interventions = {f"{task}:{seed}": (self.row["base_version"], state["seed_teacher"][seed])
+                         for task, state in recording.items() for seed, lane in state.get("seed_lane", {}).items()
+                         if lane == "intervention"}
+        chosen, dropped = raw_examples(raw, pool.sources, tasks, plans=self.row["targets"], interventions=interventions)
+        if not chosen:
+            self.fail("没有通过完整性、子型与步数校验的轨迹：" + str(Counter(dropped.values())))
+        diagnosis = self.row.get("diagnosis", {})
+        source_round = diagnosis.get("source_round")
+        reference = None
+        if source_round:
+            source = self.store.get(source_round)
+            if not source or source["base_version"] != self.row["base_version"] or not source["dataset_version"]:
+                self.fail("source round must have the same base and a published dataset")
+            source_qc = json.loads((CFS / source["dataset_version"] / "qc.json").read_text())
+            if source_qc["round_id"] != source_round:
+                self.fail("source QC round mismatch")
+            reference = source_qc["replay_pool"]
+        corrections = {}
+        for eid, rows in chosen.items():
+            if eid in interventions:
+                first = rows[0]
+                step = first["step_id"]
+                corrections[eid] = {"step_id": step, "weight": first["sft_weight"], "student": interventions[eid][0],
+                                    "state_sha256": raw[eid][step]["intervention"]["state_sha256"]}
+        new_rows = [row for rows in chosen.values() for row in rows]
+        replay, replay_report = pool.sample(source_round or self.round_id, history=diagnosis.get("protection_history"),
+                                            targets=tasks, new_rows=len(new_rows), reference=reference)
+        version = f"teacher-rsi-{self.round_id[4:12]}"
+        existing = []
+        if not self.dry_run:
+            for directory in (DATA / version, CFS / version):
+                report = directory / "qc.json"
+                if report.exists():
+                    old = json.loads(report.read_bytes())
+                    if old.get("round_id") != self.round_id or not old.get("trajectory"):
+                        self.fail("refusing to overwrite an existing dataset; create a new round")
+                    existing.append(old["trajectory"]["manifest_sha256"])
+        for row in new_rows:
+            row["source"] = teacher_of(row, recording)
         if chosen.keys() & pool.sources.keys():
             self.fail("duplicate of historical episode")
         if not replay and pool.tasks:
             self.fail("no eligible historical replay episodes")
         rng = random.Random(0)
-        copies = [row if k == 0 else {**row, "id": f"{row['id']}#r{k}", "episode_id": f"{row['episode_id']}#r{k}"}
-                  for k in range(REPEAT) for row in new_rows]
-        combined = copies + replay
-        validate_rows(combined, "thought-action-v1", algorithm="sft")
+        combined = new_rows + replay
+        validate_rows(combined, RECIPE["output_format"], algorithm="sft")
         assert len({row["id"] for row in combined}) == len(combined)
         rng.shuffle(combined)
         first_rows = {row["episode_id"]: row for row in reversed(new_rows)}
         qc = {"dataset_version": version, "policy_version": POLICY["version"], "round_id": self.round_id,
+              "schema_version": ANDROID_SFT_SCHEMA, "output_format": RECIPE["output_format"],
               "episodes": len(chosen), "stage_versions": STAGE_VERSIONS, "replay_pool": replay_report,
-              "spot_checks": self.review_report.get("spot_checks", {}),
+              "selection": "raw-v1", "source_round": source_round, "corrections": corrections,
+              "source_dataset": source["dataset_version"] if source_round else None,
+              "uncovered_targets": sorted(tasks - {r["group_id"] for r in new_rows}),
+              "max_new_rows_per_task": ASSEMBLE["max_new_rows_per_task"],
+              'new_rows_by_runtime': dict(Counter(r.get('runtime_backend', 'unknown') for r in new_rows)),
+              "new_rows_by_task": dict(Counter(r["group_id"] for r in new_rows)),
               "base": {"dataset_version": base_name, "model": self.row["base_version"], "rows": len(replay),
-                       "use": f"replay {REPLAY_FRACTION:.0%} of eligible historical episodes per task, no oversampling copies, "
+                       "use": f"replay {REPLAY_FRACTION:.0%} per task plus protected routes, no oversampling copies, "
                               f"no seed {ASSEMBLE['replay_excluded_seeds']}"},
-              "rows": len(combined), "new_rows": len(new_rows), "replay_rows": len(replay), "repeat_new": REPEAT,
+              "rows": len(combined), "new_rows": len(new_rows), "replay_rows": len(replay), "repeat_new": 1,
               "new_episodes_by_task": dict(Counter(eid.rsplit(":", 1)[0] for eid in chosen)),
               "added": [{"episode_id": eid, "task": eid.rsplit(":", 1)[0], "seed": int(eid.rsplit(":", 1)[1]),
+                         'runtime_backend': first_rows[eid].get('runtime_backend'),
                          "round": self.round_id, "source": teacher_of(first_rows[eid], recording),
                          "teacher": recording[eid.rsplit(":", 1)[0]]["seed_teacher"][eid.rsplit(":", 1)[1]],
-                         "rows": sum(not r.get("mistake") for r in chosen[eid]),
-                         "gate1": self.gate1[eid]["verdict"], "gate2": self.gate2[eid]["verdict"],
-                         "human": self.gate2[eid].get("human"), "post_audit": self.after[eid],
-                         "joint": self.joint[eid.rsplit(":", 1)[0]]["episodes"][eid],
-                         "lane": "recovery" if any(r.get("mistake") for r in chosen[eid]) else "clean",
-                         "reviewer": self.gate2[eid].get("reviewer"),
-                         "self_review": self.gate2[eid].get("self_review", False),
-                         "mistakes": [r["step_id"] for r in chosen[eid] if r.get("mistake")],
-                         "thought_rewrites": 0 if self.gate2[eid].get("human") else len(self.gate2[eid].get("rewrites", []))} for eid in sorted(chosen)],
-              "dropped": [{"episode_id": eid, "reason": why, "gate1": self.gate1[eid]["verdict"],
-                           "gate2": self.gate2.get(eid, {}).get("verdict"), "human": self.gate2.get(eid, {}).get("human")}
-                          for eid, why in dropped.items()],
-              "coverage": self.coverage, "replay_fraction": REPLAY_FRACTION,
-              "joint_reviewers": {k: {f: v.get(f) for f in ("reviewer", "self_review", "fingerprint")}
-                                  for k, v in self.joint.items()},
-              "gates": {stage["key"]: {"title": stage["title"], "owner": stage["owner"]} for stage in POLICY["stages"]},
+                         "rows": len(chosen[eid]), "thought_rewrites": 0,
+                         "lane": recording[eid.rsplit(":", 1)[0]].get("seed_lane", {}).get(eid.rsplit(":", 1)[1], "clean"),
+                         "student_model": corrections.get(eid, {}).get("student"),
+                         "student_prefix_steps": corrections.get(eid, {}).get("step_id", 0),
+                         "mistakes": [r["step_id"] for r in raw[eid] if r.get("mistake")]} for eid in sorted(chosen)],
+              "dropped": [{"episode_id": eid, "reason": why} for eid, why in dropped.items()],
+              "replay_fraction": REPLAY_FRACTION,
+              "gates": {stage["key"]: {"title": stage["title"], "owner": stage["owner"]} for stage in POLICY["stages"] if stage["key"] != "gate1"},
               "gate3": None}
+        dataset = assemble(raw, chosen, combined, qc, pool.origins, DATA, dry_run=self.dry_run, replay_root=CFS)
+        exported = dataset.export(DATA)
+        # Fail closed on prompt, target, history or sampling drift, including imported legacy rows.
+        for before, after in zip(combined, exported, strict=True):
+            if any(before.get(k) != after.get(k) for k in ("id", "conversations", "history", "runtime_backend", "sft_weight", "sft_bucket", "sft_supervision", "reward", "done")):
+                raise ValueError(f"trajectory export changed {before['id']}")
+        files = dataset.files(qc, exported)
+        if any(previous != qc["trajectory"]["manifest_sha256"] for previous in existing):
+            self.fail("dataset version already contains different trajectories; create a new round")
         print(json.dumps({k: v for k, v in qc.items() if k != "dropped"}, ensure_ascii=False, indent=2))
         if self.dry_run:
             self.row["dataset_version"] = version
             return
-        text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in combined)
+        (CFS / version).mkdir(parents=True, exist_ok=True)
+        subprocess.run(["rsync", "-a", f"{DATA / version / 'images'}/", f"{CFS / version / 'images'}/"], check=True)
         for directory in (DATA / version, CFS / version):
             directory.mkdir(parents=True, exist_ok=True)
-            (directory / "train.jsonl").write_text(text)
-            (directory / "qc.json").write_text(json.dumps(qc, ensure_ascii=False, indent=2))
-        subprocess.run(["rsync", "-a", f"{DATA / version / 'images'}/", f"{CFS / version / 'images'}/"], check=True)
+            for name, text in files.items():
+                (directory / name).write_text(text, encoding="utf-8")
+            (directory / "qc.json").write_text(json.dumps(qc, ensure_ascii=False, indent=2), encoding="utf-8")
         self.connection.execute(
-            "INSERT INTO datasets (dataset_version, source, schema_version, sample_count) VALUES (%s, %s, %s, %s)"
-            " ON CONFLICT (dataset_version) DO NOTHING",
-            (version, f"file://{DATA / version / 'train.jsonl'}", "thought-action-v1", len(combined)))
+            "INSERT INTO datasets (dataset_version, source, schema_version, output_format, sample_count) "
+            "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (dataset_version) DO NOTHING",
+            (version, f"file://{DATA / version / 'train.jsonl'}", ANDROID_SFT_SCHEMA, RECIPE["output_format"], len(combined)))
         self.set(status="BUILT", dataset_version=version, note=None)
 
     # ---------------------------------------------------------------- train
@@ -1163,46 +983,88 @@ class Round:
         if not model or model["status"] == "RETIRED" or model["adapter"]:
             self.fail(f"RSI requires an active full-weight base model: {base}")
         if not self.row["dataset_version"]:
-            self.fail("build a reviewed dataset before training")
+            self.fail("build a dataset before training")
         if outdated_champion(self.row, self.store.champion()["version"]):
             self.fail("champion changed before submission; create a new round")
         if not self.dry_run:
             qc = json.loads((CFS / self.row["dataset_version"] / "qc.json").read_text())
             if (qc.get("round_id") != self.round_id or qc["base"]["model"] != base or
-                    not all(compatible_stage(qc, key) for key in ("gate1", "gate2", "joint", "assemble"))):
+                    qc.get("selection") != "raw-v1" or not compatible_stage(qc, "assemble")):
                 self.fail("stale or mismatched dataset QC; rebuild before training")
+            TrajectoryDataset.load(CFS / self.row["dataset_version"]).verify_images(CFS)
         body = {"algorithm": "sft", "base_model": base, "dataset_version": self.row["dataset_version"],
                 "environment_version": "android-firecracker-v1", "reward_version": "android-task-v1",
                 "runtime_backend": "firecracker",
                 "config": {**RECIPE, "model_name": f"sft-rsi-{self.round_id[4:12]}", "eval_baseline": base}}
+        diagnosis = self.row.get("diagnosis", {})
+        if snapshot := diagnosis.get("recipe"):
+            config = SFTRecipeConfig.model_validate(snapshot["config"])
+            if not config.rsi_compatible:
+                self.fail("incompatible RSI training recipe")
+            # Evaluation policy stays with RSI; the recipe's seed only controls training.
+            body["config"].update(config.model_dump(), eval_seed=0,
+                                  recipe={k: snapshot[k] for k in ("name", "version")})
+        reference = diagnosis.get("reference_version")
+        if reference:
+            RegistryStore(self.connection).require_full_weights([reference])
+            # The normal launcher would queue a pair. Submit exactly one three-way request in follow instead.
+            body["config"]["eval_trials"] = 0
         if self.dry_run:
             print("DRY POST /api/v1/training/runs", json.dumps(body, ensure_ascii=False))
             return
         cp = ControlPlane(f"http://{self.cfg['POSTGRES_HOST']}:{self.cfg.get('CONSOLE_PORT', 8600)}",
                           self.cfg["CONSOLE_PASSWORD"])
-        run = cp.call("POST", "/api/v1/training/runs", body, {"Idempotency-Key": f"{self.round_id}:train"})
+        try:
+            run = cp.call("POST", "/api/v1/training/runs", body, {"Idempotency-Key": f"{self.round_id}:train"})
+        except HTTPError as exc:
+            if exc.code not in (404, 409, 422):
+                raise
+            # Include the actual dataset/plan mismatch instead of only 'Unprocessable Entity'.
+            detail = json.loads(exc.read()).get("detail")
+            self.fail(f"训练提交失败（{exc.code}）：{detail}")
         self.set(status="SUBMITTED", run_id=run["run_id"])
         print("submitted", run["run_id"])
 
     # ---------------------------------------------------------------- follow
 
     def follow(self) -> None:
-        """Wait for the auto-evaluation the trained model's merge queues, then record its id."""
+        """Follow a normal automatic pair or queue a diagnostic three-way comparison after merge."""
         while not self.dry_run:
             self.refresh()
-            run = self.connection.execute("SELECT status FROM training_runs WHERE run_id = %s",
+            run = self.connection.execute("SELECT status, metrics FROM training_runs WHERE run_id = %s",
                                           (self.row["run_id"],)).fetchone()
             if run is None or run["status"] in {"FAILED", "CANCELED"}:
                 self.fail(f"training run {self.row['run_id']} {run and run['status']}")
             evaluation = self.connection.execute(
                 "SELECT eval_id, model_versions FROM evaluations WHERE run_id = %s AND idempotency_key = %s",
                 (self.row["run_id"], f"{self.row['run_id']}:auto-eval")).fetchone()
-            if evaluation and len(evaluation["model_versions"]) == 2 and evaluation["model_versions"][0] == self.row["base_version"]:
+            reference = self.row["diagnosis"].get("reference_version")
+            if not evaluation and run["status"] == "SUCCEEDED":
+                merged = run["metrics"]["model_version"] + "-merged"
+                failed = CFS_ROOT / "alvarez-merges" / merged / "FAILED"
+                if failed.exists():
+                    self.fail("合并失败：" + failed.read_text()[-500:])
+                if reference and RegistryStore(self.connection).get_model_version(merged):
+                    RegistryStore(self.connection).require_full_weights([self.row["base_version"], merged, reference])
+                    cp = ControlPlane(f"http://{self.cfg['POSTGRES_HOST']}:{self.cfg.get('CONSOLE_PORT', 8600)}",
+                                      self.cfg["CONSOLE_PASSWORD"], timeout=120)
+                    body = {"model_versions": [self.row["base_version"], merged, reference], "tasks": EVAL_TASKS,
+                            "trials_per_task": GATE3["eval_trials"], "step_budget": "official", "temperature": 0.0,
+                            "seed": 0, "run_id": self.row["run_id"], "name": f"RSI {self.round_id} 原文对照"}
+                    cp.call("POST", "/api/v1/evaluations", body,
+                            {"Idempotency-Key": f"{self.row['run_id']}:auto-eval"})
+                    continue
+            if evaluation:
+                versions = evaluation["model_versions"]
+                if (len(versions) < 2 or versions[0] != self.row["base_version"] or
+                        versions[2:] != ([reference] if reference else []) or
+                        (reference and versions[1] != run["metrics"]["model_version"] + "-merged")):
+                    self.fail("评测模型与本轮不匹配")
                 self.set(status="EVALUATING", eval_id=evaluation["eval_id"],
-                         model_version=evaluation["model_versions"][1])
+                         model_version=evaluation["model_versions"][1], note=None)
                 print("paired evaluation", evaluation["eval_id"], "- rule on it from the console when it ends")
                 return
-            time.sleep(300)
+            time.sleep(30)
 
 
 def main() -> None:
@@ -1219,7 +1081,9 @@ def main() -> None:
             "SELECT pg_try_advisory_lock(hashtext(%s)) AS acquired", (rnd.round_id,)).fetchone()["acquired"]:
         raise SystemExit("another RSI stage is already running")
     rnd.refresh()
-    if rnd.row["status"] in ENDED or rnd.row["run_id"]:
+    if args.start == "follow" and not (rnd.row["run_id"] and rnd.row["status"] in {"SUBMITTED", "FAILED"}):
+        raise SystemExit("no submitted training run to follow")
+    if rnd.row["status"] in ENDED or (rnd.row["run_id"] and args.start != "follow"):
         raise SystemExit(f"round already {rnd.row['status']}")
     try:
         run_steps(rnd, args)
@@ -1239,13 +1103,13 @@ def run_steps(rnd, args) -> None:
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
         rnd.record()
-    if "review" in order:
-        rnd.review(refill=args.start == "record")
-        return  # gate 2 ends with the operator's spot check; build is started from the console
+        if rnd.dry_run:
+            return  # simulated recordings have no trajectory files
     if "build" in order:
         rnd.build()
     if "train" in order:
         rnd.train()
+    if "follow" in order:
         rnd.follow()
 
 

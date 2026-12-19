@@ -212,6 +212,61 @@ class PolicyTrainingTest(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "not a prefix"):
             _masked_batch(processor, {}, torch, family=QWEN3_VL)
 
+    def test_action_only_requires_canonical_thought_sft(self):
+        from alvarezgui.policy_training import validate_rows
+        row = dict(self._row(Path('image')), sft_supervision='action_only')
+        with self.assertRaises(DatasetValidationError):
+            validate_rows([row], 'action-v1', 'sft')
+        row['output_format'] = 'thought-action-v1'
+        row['conversations'][-1]['content'] = '{"thought":"Go back","type":"back"}'
+        validate_rows([row], 'thought-action-v1', 'sft')
+        with self.assertRaises(DatasetValidationError):
+            validate_rows([row], 'thought-action-v1', 'grpo')
+        for bad in ('pending', 'history_only', None, False):
+            with self.assertRaises(DatasetValidationError):
+                validate_rows([dict(row, sft_supervision=bad)], 'thought-action-v1', 'sft')
+        row['conversations'][-1]['content'] = '{"type":"back","thought":"Go back"}'
+        with self.assertRaisesRegex(DatasetValidationError, 'thought-first'):
+            validate_rows([row], 'thought-action-v1', 'sft')
+
+    def test_action_only_masks_mixed_boundary_token_but_keeps_action_and_eos(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest('requires torch; runs on CPU')
+        from alvarezgui.policy_training import _action_start
+        content = json.dumps({'thought': '中文 ","type":"fake".', 'type': 'text', 'text': '实际内容'},
+                             ensure_ascii=False, separators=(',', ':'))
+        start = content.index('type":"text')
+        encoded = {'input_ids': [4, 5, 6, 7], 'offset_mapping': [(0, start-4), (start-4, start),
+                                                               (start, start+4), (start+4, len(content))]}
+        tokenizer = Mock(return_value=encoded, pad_token_id=0)
+        processor = SimpleNamespace(tokenizer=tokenizer)
+        row = dict(output_format='thought-action-v1', sft_supervision='action_only',
+                   conversations=[dict(role='assistant', content=content)])
+        class Batch(dict):
+            @property
+            def input_ids(self):
+                return self['input_ids']
+        batch = Batch(input_ids=torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 0]]))
+        prompt = Batch(input_ids=torch.tensor([[1, 2, 3]]))
+        with patch('alvarezgui.policy_training._prepare', side_effect=[(batch, 9), (prompt, 3)]):
+            _, labels = _masked_batch(processor, row, torch, family=QWEN3_VL)
+        self.assertEqual(labels.tolist(), [[-100]*5 + [6, 7, 8, -100]])
+        self.assertEqual(batch.input_ids.tolist(), [[1, 2, 3, 4, 5, 6, 7, 8, 0]])
+        logits = torch.randn(1, 9, 10, requires_grad=True)
+        loss = _sft_sample_losses(torch, logits, labels)
+        expected = torch.nn.functional.cross_entropy(logits[0, 4:7], torch.tensor([6, 7, 8]))
+        torch.testing.assert_close(loss[0], expected)
+        loss.sum().backward()
+        self.assertEqual(logits.grad[0, :4].abs().sum().item(), 0)
+        self.assertGreater(logits.grad[0, 4:7].abs().sum().item(), 0)
+        self.assertEqual(logits.grad[0, 7:].abs().sum().item(), 0)
+        with self.assertRaisesRegex(DatasetValidationError, 'chat template'):
+            _action_start(tokenizer, content, [4, 5, 9, 7])
+        with self.assertRaisesRegex(DatasetValidationError, 'offsets'):
+            _action_start(None, content, [4, 5, 6, 7])
+
     def test_sft_collation_keeps_image_order_prompt_masks_and_padding(self) -> None:
         try:
             import torch
@@ -1261,6 +1316,25 @@ class PolicyTrainingTest(unittest.TestCase):
             imports.assert_not_called()
             self.assertEqual(run("resumed", 3, checkpoints=root), epochs[1:])
 
+    def test_sft_weight_scales_single_row_gradient(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("requires torch")
+        logits = torch.zeros((1, 3, 2), requires_grad=True)
+        labels = torch.tensor([[-100, -100, 1]])
+        loss = _sft_sample_losses(torch, logits, labels, [1.5])
+        self.assertAlmostEqual(loss.item(), 1.5 * math.log(2), places=6)
+        loss.mean().backward()
+        torch.testing.assert_close(logits.grad[0, 1], torch.tensor([.75, -.75]))
+        self.assertEqual(logits.grad[0, 0].abs().sum().item(), 0)
+
+    def test_invalid_sft_weights_rejected_before_training(self):
+        from alvarezgui.policy_training import validate_rows
+        for value in (True, -1, 0, 11, float("nan"), float("inf"), "2"):
+            with self.subTest(weight=value), self.assertRaisesRegex(DatasetValidationError, "sft_weight"):
+                validate_rows([dict(self._row(Path("unused")), sft_weight=value)], "action-v1", "sft")
+
     def test_sft_microbatches_match_sample_mean_gradients_updates_and_cache(self) -> None:
         try:
             import torch
@@ -1304,6 +1378,8 @@ class PolicyTrainingTest(unittest.TestCase):
                 for cache in (False, True):
                     with self.subTest(count=count, batch_size=batch_size, cache=cache), tempfile.TemporaryDirectory() as directory:
                         rows = [dict(self._row(Path("unused")), id=index) for index in range(count)]
+                        if count == 6:
+                            rows[0]["sft_weight"] = 3
                         model = TinyModel(count)
                         gradients = []
                         optimizer = torch.optim.SGD(model.parameters(), lr=.03)
@@ -1348,6 +1424,10 @@ class PolicyTrainingTest(unittest.TestCase):
                                             batch_size=batch_size, gradient_accumulation=accumulation,
                                             cache_preprocessed=cache, gradient_checkpointing=False,
                                             on_step=lambda step, values: callbacks.append((step, values)))
+                        if count == 6:
+                            self.assertEqual([m["train/loss_weight"] for _, m in callbacks], ([2.25] + [.75] * 5) * epochs)
+                            self.assertAlmostEqual(callbacks[0][1]["train/loss"],
+                                                   2.25 * math.log1p(math.exp(-.3 * (1 / 6 + .2))), places=5)
                         self.assertEqual(model.seen, list(range(count)) * epochs)
                         self.assertEqual(prepared, list(range(count)) * (1 if cache else epochs))
                         self.assertEqual(metrics["step_count"], count * epochs)

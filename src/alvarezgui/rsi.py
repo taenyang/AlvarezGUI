@@ -16,35 +16,50 @@ import json
 import uuid
 from collections import defaultdict
 from math import comb
-from pathlib import Path
 
 from psycopg.types.json import Json
 
-from alvarezgui.node_agent.android_world_tasks import TASK_SETS, official_max_steps, parse_app_image
+from alvarezgui.node_agent.android_world_tasks import (
+    DOCKER_TASKS, NOOP_EVAL_TASKS, TASK_SETS, official_max_steps, parse_app_image, runtime_for_task,
+)
 from alvarezgui.policy_output import invalid_policy_output
+from alvarezgui.registry import RecipeRef, RegistryStore
+from alvarezgui.rsi_policy import ASSEMBLE, POLICY, STAGES
 
 EVAL_TASKS = TASK_SETS["android_world-eval"]["tasks"]
 EVAL_IMAGES = {spec["app_image"] for spec in EVAL_TASKS}
 EVAL_NAMES = {image.split(":")[1] for image in EVAL_IMAGES}
+# Read-only history and replay protection still need the old operation-only comparisons.
+LEGACY_EVAL_IMAGES = {image for image in EVAL_IMAGES if image.split(":")[1] not in DOCKER_TASKS | NOOP_EVAL_TASKS}
 
-# Decision rule: gate 3 of the teacher data policy (fixed before a round runs; changing it mid-loop is how a
-# benchmark becomes a training set). The policy file is what the console shows on the data page.
-POLICY = json.loads((Path(__file__).with_name("teacher_data_policy.json")).read_text())
+# Fix the decision thresholds before running a round, not after seeing its results.
 STAGE_VERSIONS = POLICY["stage_versions"]
-MIN_SPOT_CHECKS = next(s["thresholds"]["min_spot_checks"] for s in POLICY["stages"] if s["key"] == "gate2")
+GATE3 = STAGES["gate3"]["thresholds"]
+RECORD = STAGES["record"]["thresholds"]
+
+
+def review_goal(row: dict) -> str:
+    """Use the actual recorded goal, including multiline values, not the evaluation seed's goal."""
+    instruction = row.get("instruction")
+    if not instruction:
+        convo = row.get("conversations")
+        if isinstance(convo, str):
+            convo = json.loads(convo)
+        if isinstance(convo, list):
+            instruction = next((msg.get("content") for msg in reversed(convo[:-1])
+                                if isinstance(msg, dict) and msg.get("role", "user") == "user"), None)
+    if not isinstance(instruction, str) or not instruction.strip():
+        raise ValueError("missing recorded task instruction")
+    return instruction.partition("\nTap/swipe coordinates are normalized")[0]
 
 
 def compatible_stage(report: dict, stage: str) -> bool:
     versions = report.get("stage_versions")
     if versions is None and (report.get("policy") or report.get("policy_version")) in {"teacher-data-policy-v7", "teacher-data-policy-v8"}:
-        # Both releases had the same per-episode checks; joint review now needs separate entry/skill IDs.
-        versions = {"record": 7, "gate1": 7, "gate2": 7}
+        versions = {"record": 7}
     return (versions or {}).get(stage) == STAGE_VERSIONS[stage]
 
 
-GATE3 = next(stage["thresholds"] for stage in POLICY["stages"] if stage["key"] == "gate3")
-
-RECORD = next(s["thresholds"] for s in POLICY["stages"] if s["key"] == "record")
 SEEDS_BY_BUCKET = dict.fromkeys(("never", "timeout"), RECORD["min_variants"])
 TARGET_ORDER = ("never", "timeout")
 
@@ -83,7 +98,7 @@ def diagnose(rows: list[dict], base_version: str) -> tuple[dict[str, list[dict]]
             continue
         ok = sum(t["state"] == "ok" for t in usable)
         timed_out = sum(t["state"] == "timeout" for t in usable)
-        entry = {"task": task, "ok": ok, "n": len(usable), "timeout": timed_out,
+        entry = {"task": task, "runtime_backend": runtime_for_task(task), "ok": ok, "n": len(usable), "timeout": timed_out,
                  "invalid_output": sum(t["state"] == "invalid_output" for t in usable)}
         if ok == 0:
             buckets["timeout" if timed_out * 2 >= len(usable) else "never"].append(entry)
@@ -97,15 +112,15 @@ def diagnose(rows: list[dict], base_version: str) -> tuple[dict[str, list[dict]]
 
 
 def targets(buckets: dict[str, list[dict]]) -> list[dict]:
-    """Every 0/4 task (wrong answer, then step limit); each target says how many seeds to record.
+    """Every recordable 0/4 task (wrong answer, then step limit); each target says how many seeds to record.
 
-    No cap since 12-16: gate 2 is automated and over-budget recordings are dropped at assembly, so a task the
+    No cap on diagnosis. Over-budget recordings are dropped at assembly, so a task the
     teacher cannot usefully record costs recording time only. Flaky tasks are not targeted; they already pass.
     """
     return [{"task": e["task"], "bucket": b, "seeds": SEEDS_BY_BUCKET[b],
              "base_ok": e["ok"], "base_n": e["n"], "base_timeout": e["timeout"],
-             "base_invalid_output": e.get("invalid_output", 0)}
-            for b in TARGET_ORDER for e in buckets.get(b, [])]
+             "base_invalid_output": e.get("invalid_output", 0), "runtime_backend": runtime_for_task(e['task'])}
+            for b in TARGET_ORDER for e in buckets.get(b, []) if e['task'] not in NOOP_EVAL_TASKS]
 
 
 def _rate(rows: list[dict]) -> tuple[int, int]:
@@ -135,8 +150,9 @@ def _per_task(rows: list[dict]) -> dict[str, dict]:
 
 
 def compare(base: list[dict], new: list[dict], targets: list[str] | None = None, *,
-            expected_tasks: set[str] | None = None, errors: tuple[str, ...] = (), daily: bool = False) -> dict:
-    """Gate 3 of the teacher data policy: per-task paired comparison of one evaluation.
+            expected_tasks: set[str] | None = None, errors: tuple[str, ...] = (), daily: bool = False,
+            gate_version: int = STAGE_VERSIONS["gate3"]) -> dict:
+    """RSI gate 3: per-task paired comparison of one evaluation.
 
     Each evaluation task has one parameter set (seed 1000000) at temperature 0, so its trials are near
     re-runs: tasks are the unit, never trials (v14: p=0.033 by trial, 0.17 by task). A task counts only when
@@ -177,7 +193,7 @@ def compare(base: list[dict], new: list[dict], targets: list[str] | None = None,
     new_rate = new_ok / new_n if new_n else 0.0
 
     target_moves = []
-    for task in targets or []:
+    for task in dict.fromkeys(targets or []):
         if task in full:
             target_moves.append({"task": task, "base": base_tasks[task]["ok"], "new": new_tasks[task]["ok"],
                                  "improved": new_tasks[task]["ok"] > base_tasks[task]["ok"]})
@@ -185,7 +201,12 @@ def compare(base: list[dict], new: list[dict], targets: list[str] | None = None,
     old_tasks = set(full) - set(targets or [])
     old_up = sum(m["task"] in old_tasks and m["delta"] > 0 for m in moves)
     old_down = sum(m["task"] in old_tasks and m["delta"] < 0 for m in moves)
+    target_net = (up - old_up) - (down - old_down)
+    old_base, old_new = (sum(side[t]["ok"] for t in old_tasks) for side in (base_tasks, new_tasks))
+    old_n = len(old_tasks) * len(slots)
+    collapses = sorted(t for t in old_tasks if base_tasks[t]["ok"] == len(slots) and not new_tasks[t]["ok"])
     reasons = list(errors)
+    protection = []
     invalid = bool(errors) or dropped_rate > GATE3["max_dropped_task_rate"] or not full
     if dropped_rate > GATE3["max_dropped_task_rate"] or not full:
         reasons.append(f"剔除率 {dropped_rate:.0%} > {GATE3['max_dropped_task_rate']:.0%}，本次评测无效，需重跑")
@@ -196,6 +217,16 @@ def compare(base: list[dict], new: list[dict], targets: list[str] | None = None,
             reasons.append(f"无显著变化：涨 {up} 题 − 掉 {down} 题 < {GATE3['regression_task_margin']}（噪声约 ±5 题）")
         if timeout_growth > GATE3["max_timeout_growth"]:
             reasons.append(f"超时 {base_timeouts}→{new_timeouts}，超过底座 {GATE3['max_timeout_growth']}×")
+        if targets is not None and not daily and gate_version >= 10:
+            if target_net <= 0:
+                reasons.append(f"靶题净涨 {target_net} 题，须为正（无可比靶题也不晋级）")
+            if old_base - old_new > GATE3["max_old_rate_drop"] * old_n:
+                protection.append(f"旧题成功率下降 {(old_base - old_new) / old_n:.2%}，超过 {GATE3['max_old_rate_drop']:.0%}")
+            if collapses:
+                protection.append("旧题全对变全错：" + "、".join(collapses))
+    # A useful candidate may be rechecked once. Do not spend another pair on a losing candidate.
+    recheck = bool(protection) and not reasons and not invalid
+    reasons.extend(protection)
     margin = GATE3["regression_task_margin"]
     if invalid:
         label = "无效"
@@ -205,19 +236,29 @@ def compare(base: list[dict], new: list[dict], targets: list[str] | None = None,
         label = "有些许提升"
     else:
         label = "无显著变化"
+    by_runtime = {}
+    for task in sorted(full):
+        backend = 'noop' if task in NOOP_EVAL_TASKS else runtime_for_task(task)
+        group = by_runtime.setdefault(backend, dict(tasks=0, n=0, base_ok=0, new_ok=0))
+        group['tasks'] += 1
+        group['n'] += len(slots)
+        group['base_ok'] += base_tasks[task]['ok']
+        group['new_ok'] += new_tasks[task]['ok']
     return {
+        'by_runtime': by_runtime,
         "verdict": label,
         "promote": not daily and not reasons,
         "mode": "daily" if daily else "acceptance",
         "invalid": invalid,
         "reasons": reasons,
-        "thresholds": GATE3, "stage_versions": STAGE_VERSIONS,
+        "thresholds": GATE3, "stage_versions": {**STAGE_VERSIONS, "gate3": gate_version},
         "tasks": {"compared": len(full), "dropped": dropped, "dropped_rate": round(dropped_rate, 4),
                   "up": up, "down": down, "same": same, "p": round(p, 4), "moves": moves},
         "timeouts": {"base": base_timeouts, "new": new_timeouts,
                      "growth": None if timeout_growth == float("inf") else round(timeout_growth, 3)},
-        "targets": target_moves,
+        "targets": target_moves, "target_net": target_net, "old_recheck": recheck,
         "non_targets": {"compared": len(old_tasks), "up": old_up, "down": old_down,
+                        "base_ok": old_base, "new_ok": old_new, "n": old_n, "collapses": collapses,
                         "same": len(old_tasks) - old_up - old_down},
         "invalid_outputs": {name: sum(r["state"] == "invalid_output" and r["task"] in full for r in rows)
                             for name, rows in (("base", base), ("new", new))},
@@ -238,7 +279,8 @@ def fetch_trials(connection, eval_id: str, *, official: bool = False) -> list[di
     """One trial per evaluation slot (version, task, seed): the last usable attempt, infra retried away."""
     rows = connection.execute(
         """
-        SELECT t.policy_version AS version, t.app_image, t.seed, t.status, t.max_steps, t.temperature, e.result, e.cancel_reason
+        SELECT t.policy_version AS version, t.app_image, t.seed, t.status, t.max_steps, t.temperature, e.result, e.cancel_reason,
+               t.runtime_backend, e.actual_runtime_backend
         FROM tasks AS t LEFT JOIN episodes AS e ON e.task_id = t.task_id
         WHERE t.eval_id = %s
         ORDER BY t.created_at, e.created_at NULLS FIRST
@@ -251,6 +293,9 @@ def fetch_trials(connection, eval_id: str, *, official: bool = False) -> list[di
         if not parsed or row["app_image"] not in EVAL_IMAGES:
             continue
         state = classify(row["result"], row["status"])
+        expected = runtime_for_task(parsed[0])
+        if (row.get('runtime_backend', expected) != expected or row.get('actual_runtime_backend') not in (None, expected)):
+            state = 'infra'
         if row["cancel_reason"] or (official and (row["max_steps"] != official_max_steps(parsed[0])
                                                   or row["temperature"] != 0)):
             state = "infra"
@@ -279,26 +324,17 @@ def outdated_champion(row: dict, current: str) -> bool:
     return parent == row["base_version"] and current != parent
 
 
-def spot_check_error(report: dict) -> str | None:
-    proposed = report.get("proposed", {})
-    checks = report.get("spot_checks", {})
-    reviewed = {eid for eid in proposed if checks.get(eid) and
-                checks[eid] == report.get("joint", {}).get(eid.rsplit(":", 1)[0], {}).get("fingerprint")}
-    if len(reviewed) < MIN_SPOT_CHECKS:
-        return f"请至少抽查 {MIN_SPOT_CHECKS} 条拟入集轨迹并保存确认"
-    for flag, label in (("recovery", "恢复"), ("fallback", "降级复核")):
-        required = {eid for eid, meta in proposed.items() if meta.get(flag)}
-        if required and not required & reviewed:
-            return f"请至少抽查一条{label}示范并保存确认"
-    return None
-
-
 def validate_recording(connection, row: dict) -> None:
     """Also gate rounds diagnosed before complete trial coverage was enforced."""
     diagnosis = row.get("diagnosis", {})
     if diagnosis.get("policy_version") and not compatible_stage(diagnosis, "record"):
         raise ValueError("录制规程已变化，需要按当前策略重新诊断")
+    if diagnosis.get("same_state"):
+        from alvarezgui.rsi_correction import deployment
+        deployment(connection, row["base_version"])
     for target in row["targets"]:
+        if target.get('runtime_backend', runtime_for_task(target['task'])) != runtime_for_task(target['task']):
+            raise ValueError(f"{target['task']}：录制环境与正式路由不匹配")
         count = target.get("recovery_count", int(bool(target.get("recovery"))))
         if (type(count) is not int or not 0 <= count <= 2 or count >= target.get("seeds", RECORD["min_variants"])
                 or bool(count) != bool(target.get("recovery")) or (count and not target.get("recovery_skill"))):
@@ -323,7 +359,32 @@ class RsiStore:
             "ORDER BY updated_at DESC, round_id DESC LIMIT 1").fetchone() or {
                 "round_id": None, "version": POLICY["initial_champion"], "eval_id": None}
 
-    def create(self, base_version: str, prev_eval_id: str) -> dict:
+    def protection_history(self, base_version: str) -> dict:
+        """Freeze the last completed comparisons at creation. Only task names and deltas feed replay."""
+        rows = self.connection.execute(
+            """SELECT r.eval_id, r.model_version, r.targets, r.diagnosis->>'reference_version' AS ref
+               FROM rsi_rounds r JOIN evaluations e USING (eval_id)
+               WHERE r.base_version = %s AND r.status IN ('EVALUATING','ROLLED_BACK','PROMOTED')
+               AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.eval_id = r.eval_id
+                               AND t.status NOT IN ('SUCCEEDED','FAILED','CANCELED'))
+               ORDER BY e.created_at DESC LIMIT %s""", (base_version, ASSEMBLE["protection_history"])).fetchall()
+        history = {}
+        for row in rows:
+            targets = {t["task"] for t in row["targets"]}
+            result = self.verdict(row["eval_id"], base_version, row["model_version"], history=False, reference=row["ref"])
+            if not result["invalid"]:
+                history[row["eval_id"]] = {m["task"]: m["delta"] for m in result["tasks"]["moves"]
+                                           if m["task"] not in targets and m["delta"] < 0}
+        return history
+
+    def create(self, base_version: str, prev_eval_id: str, *, same_state: bool = False,
+               recipe: RecipeRef | None = None) -> dict:
+        snapshot = None
+        if recipe is not None:
+            config = RegistryStore(self.connection).recipe_config(recipe)
+            if not config.rsi_compatible:
+                raise ValueError("RSI 配方必须使用 LoRA、开启视觉 merger 并选择 thought-action-v1")
+            snapshot = {**recipe.model_dump(), "config": config.model_dump(mode="json")}
         # Any base may be chosen; a non-champion base is an experiment round and the verdict never promotes it.
         parent = self.champion(lock=True)
         trials = fetch_trials(self.connection, prev_eval_id, official=True)
@@ -331,7 +392,10 @@ class RsiStore:
         if not any(buckets.values()):
             raise ValueError("没有完整判分的正式题，请使用已结束的四次验收评测")
         diagnosis = {"policy_version": POLICY["version"], "stage_versions": STAGE_VERSIONS, "champion": parent, "buckets": buckets, "trials": len(trials),
+                     "same_state": same_state, "protection_history": self.protection_history(base_version),
                      "infra": sum(t["state"] == "infra" for t in trials)}
+        if snapshot:
+            diagnosis["recipe"] = snapshot
         round_id = f"rsi_{uuid.uuid4().hex[:16]}"
         return self.connection.execute(
             """
@@ -370,35 +434,58 @@ class RsiStore:
             "DELETE FROM rsi_rounds WHERE round_id = %s RETURNING round_id", (round_id,)).fetchone() is not None
 
     def verdict(self, eval_id: str, base_version: str, new_version: str, targets: list[str] | None = None,
-                *, infra_checked: bool = False, history: bool = True, daily: bool = False) -> dict:
+                *, infra_checked: bool = False, history: bool = True, daily: bool = False, reference: str | None = None,
+                gate_version: int = STAGE_VERSIONS["gate3"]) -> dict:
         n_trials = GATE3["old_task_trials" if daily else "eval_trials"]
         spec = self.connection.execute(
             "SELECT model_versions, trials_per_task, step_budget, temperature, seeds, task_set "
             "FROM evaluations WHERE eval_id = %s", (eval_id,)).fetchone()
         errors = []
+        expected_tasks = EVAL_NAMES
         if not spec:
             errors.append("成对评测不存在")
         else:
-            if base_version == new_version or spec["model_versions"] != [base_version, new_version]:
+            expected = [base_version, new_version] + ([reference] if reference else [])
+            if len(set(expected)) != len(expected) or spec["model_versions"] != expected:
                 errors.append("模型组合与本轮不一致")
             if (spec["step_budget"] != "official" or spec["temperature"] != 0 or
                     spec["trials_per_task"] != n_trials or spec["seeds"] != list(range(n_trials))):
                 errors.append("评测预算、温度或 trial 设置不符合策略")
             images = [t["app_image"] for t in spec["task_set"] if t["task_type"] == "android_world"]
-            if len(spec["task_set"]) != len(EVAL_IMAGES) or set(images) != EVAL_IMAGES:
+            expected_images = EVAL_IMAGES
+            if (daily or not history) and set(images) == LEGACY_EVAL_IMAGES:
+                expected_images = LEGACY_EVAL_IMAGES
+                expected_tasks = EVAL_NAMES - DOCKER_TASKS - NOOP_EVAL_TASKS
+            if len(spec["task_set"]) != len(expected_images) or set(images) != expected_images:
                 errors.append("评测题集或题面 seed 不完整")
         trials = fetch_trials(self.connection, eval_id, official=True)
         decision = compare([t for t in trials if t["version"] == base_version],
                            [t for t in trials if t["version"] == new_version], targets,
-                           expected_tasks=EVAL_NAMES, errors=tuple(errors), daily=daily)
-        ungraded = 2 * len(EVAL_NAMES) * n_trials - sum(
+                           expected_tasks=expected_tasks, errors=tuple(errors), daily=daily, gate_version=gate_version)
+        ungraded = 2 * len(expected_tasks) * n_trials - sum(
             t["state"] != "infra" and t["version"] in (base_version, new_version)
             and t["trial"] in range(n_trials) for t in trials)
         if not decision["invalid"] and (ungraded >= GATE3["infra_batch_trials"] or decision["delta"] <= -GATE3["score_cliff"]):
             decision["infra_warning"] = f"未判分 {ungraded} 次，可比题成功率变化 {decision['delta']:+.1%}"
             if not infra_checked:
                 decision.update(verdict="无效", promote=False, invalid=True, reasons=[decision["infra_warning"] + "，需排查环境"])
-        if history and not daily and not decision["invalid"]:
+        if expected_tasks != EVAL_NAMES:
+            decision["promote"] = False  # A historical comparison cannot replace the current gate.
+        if reference:
+            # Three-way ablations are diagnostic only. Never loosen ordinary two-model acceptance.
+            contrast = compare([t for t in trials if t["version"] == reference],
+                               [t for t in trials if t["version"] == new_version], targets,
+                               expected_tasks=expected_tasks, errors=tuple(errors))
+            decision.update(promote=False, reference_version=reference, reference_comparison={
+                "base": contrast["base"], "new": contrast["new"], "delta": contrast["delta"],
+                "tasks": contrast["tasks"], "timeouts": contrast["timeouts"], "invalid": contrast["invalid"]})
+            if contrast["invalid"]:
+                decision.update(invalid=True, verdict="无效")
+                decision["reasons"].append("对照模型的可比题不足或请求规格错误")
+            decision["reasons"].append("三模型对照实验，不替换底座")
+        if reference or decision["invalid"]:
+            decision["old_recheck"] = False
+        if history and not daily and not reference and not decision["invalid"]:
             # Do not pool scores. Only annotate directionally reproducible moves for the exact same pair.
             previous = self.connection.execute(
                 """SELECT eval_id FROM evaluations WHERE model_versions::jsonb = %s::jsonb AND step_budget = 'official'
@@ -414,6 +501,16 @@ class RsiStore:
                 if not prior["invalid"]:
                     annotate_moves(decision, prior, previous["eval_id"])
         return decision
+
+
+def apply_old_recheck(decision: dict, previous: dict | None) -> None:
+    """One operator-triggered rerun at most; never allow a missing old task to clear a warning."""
+    if previous:
+        decision["old_recheck"] = False
+        missing = set(decision["tasks"]["dropped"]) & set(previous["old_losses"])
+        if missing:
+            decision["promote"] = False
+            decision["reasons"].append("复验缺少原退化旧题：" + "、".join(sorted(missing)))
 
 
 def annotate_moves(decision: dict, prior: dict, eval_id: str) -> None:

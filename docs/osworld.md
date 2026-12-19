@@ -1,0 +1,339 @@
+# OSWorld 桌面评测
+
+本文对应 OSWorld `824274da89357f35f0be3d2dcb5c1f568c0ebf80`、Ubuntu x86_64 qcow2 和 `happysixd/osworld-docker`。只使用可信的固定版本 checkout：题目包含来宾命令，worker 还会导入 checkout 的 Python 代码。
+
+**首次接入顺序**：[Worker 示例](sandbox.md#osworld) → [配置](#配置) → [静态检查和单题冒烟](#校验与冒烟) → [队列评测](#提交一次桌面评测) → [时序与判分](#评测时序与判分)。部署模板、常驻 Desktop Agent 和并发基准都是可选项，验收前不要同时改镜像、时序和模型。
+
+## 实机验收分组
+
+控制台选择 OSWorld 时默认使用 `osworld-eval-verified`。两个内置评测集按 2026-12-17 严格验收报告划分，互不重叠，合计覆盖官方 368 题。分组固定在仓库清单中，控制面和 worker 不需要访问本机报告。
+
+| 评测集 | 题数 | 范围 |
+|---|---:|---|
+| `osworld-eval-verified` | 348 | 实机验收通过的题，覆盖 10 个领域；并非模型答对的题 |
+| `osworld-eval-pending` | 20 | 12 道环境未通过（10 道初始化、2 道判分）及 8 道未验收的 Drive 题 |
+
+待验收集始终可查看、下载。未配置专用 Drive 账号时不能提交整组评测；只重验其中 12 道免 Drive 题可用下文的 `--failed-from`。不要将 348 题子集的成绩当作官方全量成绩。
+
+## 官方清单
+
+- 免 Drive 验收清单来自 `evaluation_examples/test_nogdrive.json`（360），不单独作为评测集展示，也不对 `examples` 目录做 glob。目录里另有一道不属于 `test_all.json` 的 Writer 题。
+- `osworld-eval-full` = `test_all.json`（368），只有导入题集时配置并找到专用 Drive 设置才添加。当前 `train` 为空，不提供内置 `osworld-train`。两套清单都含 26 道不可完成题；只有桌面动作 `{"type":"infeasible"}` 对应上游 `FAIL`，在这 26 题上得 1，其他题得 0。普通 `terminate` 对应 `DONE`，不解析 reason 来猜测意图。
+- 这两个数字表示题目定义已接入，不保证当前网络、来宾镜像或模型能完成所有题。不要把 360 题子集成绩当作全量成绩。
+
+## 配置
+
+控制面与 worker 的 `ALVAREZ_OSWORLD_TASKS_DIR` 均指向同一版本 `<checkout>/evaluation_examples/examples`。worker 设置 `ALVAREZ_OSWORLD_IMAGE`、`ALVAREZ_OSWORLD_VM_IMAGE`、`ALVAREZ_OSWORLD_KVM`。从 `ALVAREZ_OSWORLD_PORT_BASE` 开始，按控制台计划使用的最大并发数预留连续 `3 × 最大并发` 个本机端口。槽位 `i` 从 `base + 3*i` 起连续使用 guest HTTP、Chrome CDP、VLC 三个端口，仅绑定 `127.0.0.1`。`SANDBOX_CAPACITY` 是默认值，控制台调节经心跳同时更新消费者与端口池；缩容时在途任务继续使用原端口，直到活跃数低于新上限才接新任务。`ALVAREZ_OSWORLD_DOWNLOAD_PROXY` 仅代理素材下载，不代理模型服务、CDP 或来宾浏览器。外网站点可能超时、拒绝访问或返回验证页。
+
+如需对比直连和代理，单独指定 `ALVAREZ_OSWORLD_GUEST_PROXY=http://主机:端口`，默认关闭，不能含凭据。仅给任务以参数列表启动的 Chrome、VS Code，以及 apt、pip 和 VS Code 扩展安装命令传参，不设置宿主进程的 `HTTP_PROXY` / `HTTPS_PROXY`。两个桌面应用的本地地址和私网 IP 直连，H800、guest HTTP 和 CDP 仍由宿主直接访问。代理不保证网站可用；尤其是 VS Code 等待 Marketplace 请求超时后也能画出设置页，首帧通过不能证明能搜索或安装扩展。
+
+`ALVAREZ_OSWORLD_FIXTURE_DIR` 可将 Worker 的 `_fetch` 切换到本机只读素材包，默认不设置。格式与 `check_osworld_trajectories.py` 的 `assets/` 一致：`manifest.json` 将原始 URL（含查询串）的 SHA256 映射到文件内容的 SHA256，文件名为前者，均用小写十六进制。仅从可信来源生成、校验和发布目录，和沙箱可写缓存分开存放。Worker 启动时加载清单，取件时复制并校验内容及题目声明的摘要，成功后原子替换。缺失或损坏按环境错误处理，不回退到直连或素材代理；更新清单需重新加载 Worker。该设置不覆盖来宾联网、上游自带下载器或 Drive。
+
+关键配置如下，值是 [Settings](../src/alvarezgui/config.py) 的默认值，不是特定生产节点的并发承诺：
+
+| 变量（均以 `ALVAREZ_OSWORLD_` 开头） | 默认值 | 注意事项 |
+|---|---|---|
+| `IMAGE`、`VM_IMAGE` | 空 / 无 | 必须提供与固定版本匹配的 Docker 镜像和本地只读 Ubuntu qcow2；实际部署固定镜像 ID 或摘要 |
+| `TASKS_DIR` | `var/osworld/evaluation_examples/examples` | 控制面和 Worker 都应导出到进程环境；若不能沿父目录找到 `desktop_env`，显式导出 `ALVAREZ_OSWORLD_ROOT` |
+| `PORT_BASE`、`SCREEN` | 15000、`1920x1080` | 每槽 3 个固定端口，端口池不超过 65535。首次绘制探针按固定 1080p 环境标定 |
+| `CPUS`、`MEMORY`、`SHM_SIZE`、`DISK_SIZE` | 4、`4g`、`2g`、`32G` | 日志核对实际资源，预留宿主页缓存、素材下载和并发峰值空间 |
+| `KVM`、`TEMPLATE_DIR` | `true`、未设置 | 模板只支持 KVM。无模板先走冷启动；模板启动不跳过题目初始化 |
+| `EVAL_TIMING` | `reference` | 只影响队列评测，不能在单个请求体里切换 |
+| `DISABLE_THP`、`KEEP_BASE_CACHE`、`DESKTOP_AGENT`、`ADAPTIVE_SETTLE` | 均 `false` | 逐项验证；Agent 和自适应等待不用于 Reference 评测 |
+
+`osworld_tasks.py` 直接读取进程环境且缓存题目定义。调整 checkout、任务清单或 Drive 配置后，在空闲窗口重新加载控制面与 Worker。两个进程使用同一上游提交，不要依赖工作目录中偶然存在的模块。
+
+已有上游 metrics 环境还需要 controllers/getters 依赖。本机 Python 3.12 的增量安装示例（不需要另装 Playwright 浏览器，连接来宾 Chrome）：
+
+```sh
+uv pip install --python .venv/bin/python 'numpy==1.26.4' 'playwright==1.56.0' 'greenlet==3.2.4' websocket-client pydrive requests-toolbelt cssselect
+```
+
+旧 glibc 主机如果启动 Playwright 自带 Node 报错，在 worker 环境文件显式设置 `PLAYWRIGHT_NODEJS_PATH` 为兼容的本机 Node 可执行文件绝对路径。仅在部署时重启控制面和 OSWorld worker；新模型服务也需加载新的桌面动作协议。
+
+## 提交一次桌面评测
+
+在「模型评测」选完整版本和 `osworld-eval-verified`；只想验证模型链路时，先从已验收集抽一题。以下为 `POST /api/v1/evaluations` 的请求体，认证与幂等头见 [README](../README.md#api-示例)。替换 `desktop-base` 后提交会实际申请模型与桌面资源。
+
+```json
+{
+  "model_versions": ["desktop-base"],
+  "tasks": [{"task_type": "osworld", "app_image": "osworld:os/c288e301-e626-4b98-a1ab-159dcb162af5"}],
+  "runtime_backend": "auto", "output_format": "desktop-action-v1",
+  "step_budget": "fixed", "max_steps": 15,
+  "temperature": 0, "seed": 0, "trials_per_task": 1
+}
+```
+
+- API 使用完整 `domain/id`，不能把冒烟脚本接受的短前缀当成题目 ID。不要和 Android 混在一个请求里；不传 `instruction` 时从固定 checkout 读取。`official` 不会替桌面分配官方步数，仍使用 `max_steps`（API 缺省 5，平台允许 1–80）。
+- 未微调基座可按桌面动作空间选协议；已有 checkpoint 需匹配训练协议，不能用 Android 的 `thought-action-v1` 覆盖桌面格式。`tap`、`double_click`、`right_click` 坐标和 `swipe` 起止点用 `0..999`；`scroll.dy` 正值向下，`hotkey.keys` 为 1–4 个独立键名。完整定义见 [action.py](../src/alvarezgui/action.py)。
+- 在 `GET /api/v1/evaluations/{eval_id}` 看各 trial 的 `outcome`、`graded`、`reward_total`、`termination_reason`、`osworld_timing`、实际后端和步骤数。无最终判分时 `reward_total` 的默认 0 不是实际测得的 0，必须结合 `graded`。对比请求需固定题集、上游提交、基础盘与模板、动作协议、步数、代理和时序。
+
+## 评测时序与判分
+
+`ALVAREZ_OSWORLD_EVAL_TIMING` 是 Worker 开关，仅对携带 `eval_id` 的 OSWorld 队列任务生效，同一评测池的 Worker 应保持一致。`reference`（默认）对齐固定版本 `run.py` → `lib_run_single.run_single_example` 的关键等待；`fast` 用于高吞吐调试。无 `eval_id` 的训练 rollout、Device Lab、基准和冒烟脚本默认走快速路径。
+
+| 阶段 | `reference` | `fast` |
+|---|---|---|
+| 观测与输入 | 上游 `PythonController.get_screenshot()` 和 `execute_python_command()`，不启动 Agent、不发布 5001 | 模板按配置使用 Desktop Agent，其他情况使用来宾 HTTP |
+| 初始化结束到首次观测 | 等待 60 秒，不另叠加首帧探针 | 指定应用检查窗口和绘制 |
+| 队列模型推理期间 | Guest 持续运行，保持租约检查 | 暂停 Guest 后恢复 |
+| 键盘连发 | 在 setup 前尝试关闭并核实 GNOME 和 X11 设置，失败记警告 | 保留镜像设置 |
+| 普通输入后的额外等待 | 保留上游 PyAutoGUI 每次调用的 100 ms 默认暂停；`run.py --sleep_after_execution 0` 不再叠加延迟，不启用自适应 | Agent 关闭 PyAutoGUI 暂停，宿主默认等 300 ms，可选自适应 |
+| 最终判分前 | 等待 20 秒，再执行 postconfig | Writer/Calc/Impress 快照等 1 秒再进 postconfig；普通任务的 result 包含 `vm_file` 时在 postconfig 后再等 2 秒（每题一次） |
+
+两种模式都保留模型显式 `wait` 的毫秒时长。`reference` 使用每个沙箱独立的上游控制器；输入仅来自校验过的结构化动作，拖动的移入和拖放合成一次调用。上游可在确认请求尚未发送时重试；动作结果不明时本地中止并报告运行错误，不改走 Agent 重放。截图不可用时不换后端补帧。队列按调度记录中的任务类型和评测 ID 在创建时选择路径；脚本直接使用 Runtime 时也应在 `create(..., reference_timing=True)` 时选择，避免启动不需要的 Agent。
+
+`reference` 不是完整官方运行器：仍有自定义动作空间、单步预算、非法输出重试、模板、网络及部分 setup/getter 适配。不能将其结果直接标为官方成绩。评测变更前后应分别报告版本和时序，旧记录没有模式标记，不回填。
+
+- 普通 Metric 均由固定 checkout 的 `desktop_env.evaluators.metrics` 提供，依赖缺失不使用本地替代函数。`infeasible` 单独按 FAIL 语义处理。初始化或 postconfig 要生成的 `cache_file` 缺失为环境错误，不当作拿到零分的提交。
+- 两种时序下，最后一个有效动作耗尽步数时都执行一次最终判分。最后的动作、模型输出和得分保存在同一步，不额外插入 `terminate`。显式 `terminate` / `infeasible` 不二次判分。无效输出、取消和基础设施失败不触发补判。最终奖励携带 `termination_reason` 和 `osworld_timing`。
+- 控制台 `graded` 指有最终分数（含不可完成判定）的 trial；`grading_coverage` 的分母为请求中的全部 trial，重跑取最后一次。`mean_graded_reward` 是已判分浮点均分；`mean_all_reward` 仅全部结束后给出，未判分、取消、错误按零计，为保守口径。原平台 `success_rate` / `mean_reward` 仍剔除取消与基础设施错误。平均分与满分成功率不同。
+
+**怎样读一次低分**：2026-12-19 的 16 题 Reference 诊断请求 `eval_ec86e2677ba24978a4bca46247a35578` 使用 15 步、温度 0 和 `desktop-action-v1`。7 题步满且最终判分为 0，9 题格式重试耗尽未判分，因此 `success_rate=0/16`、`graded_at_limit=7`、`grading_coverage=7/16`，两种均分均为 0。这不等于判分器给 16 条有效提交都打了零分。该请求不是 348 题基线，未判分的格式错误也不属于可自动重跑的基础设施异常。
+
+验证方法：
+
+```sh
+# 静态清单仅包含任务 ID、步骤类型、路由、参数名等，不执行任务，也不导出原始命令或凭据。
+.venv/bin/python scripts/audit_osworld_adapters.py /home/github/OSWorld/evaluation_examples/examples \
+  --report var/ow-adapters.json
+# 上游 checkout 需安装其 gymnasium 等依赖。离线测试用受控输入对比聚合、Getter 和 Setup 请求，不启动 Drive 或 VM。
+ALVAREZ_OSWORLD_TASKS_DIR=/home/github/OSWorld/evaluation_examples/examples \
+  .venv/bin/python -m pytest -q tests/test_osworld_parity.py
+# 仅限空闲 KVM 主机；默认 29700–29708，3 个隔离克隆，不访问平台或模型。
+.venv/bin/python scripts/check_osworld_scoring.py --compare --report var/ow-scoring.json
+```
+
+实机对照包含两个合成 gedit 保存任务（最后一步 Ctrl+S 应得 1）和一个未编辑的官方 VS Code 题（主动结束应得 0）。`--compare` 另对每份已保存文件使用独立缓存，分别调用上游 `DesktopEnv.evaluate()` 与本地 `score`，以三个参考文本验证 `diff_text_file` 的 1、0 和 2/3 分；对照前后检查文件字节不变。该对照没有二次执行原任务的 postconfig，也不是全题集真实轨迹差分。
+
+### 固定 GUI 轨迹三路对照
+
+需要上游 Python 依赖、Pillow、固定 1080p 模板和空闲的 Linux KVM 主机。运行前确认没有其他基准占用端口。默认同时跑 2 组，每组 3 台独立机器（端口 29700–29717），`--parallel 4` 最多 12 台。输出目录必须是新目录。
+
+```sh
+.venv/bin/python scripts/check_osworld_trajectories.py --output var/ow-traces-a
+# 使用原素材和摘要复跑或选择固定题目；不提交平台任务、不调用模型。
+.venv/bin/python scripts/check_osworld_trajectories.py --assets var/ow-traces-a/assets \
+  --tasks 3ef2b351 d52d6308 0ed39f63 2cd43775 --output var/ow-traces-b
+```
+
+- `upstream` 用本地只绑定回环地址的冷启动容器，关闭录制更新，不运行官方 Provider 的端口分配；接入固定 checkout 的 `DesktopEnv._start_emulator/reset/step/evaluate`，使用上游 SetupController、PythonController、Getter、Metric。另两组均用模板恢复：Reference 走上游 PythonController，Fast 走 Desktop Agent。脚本检查 Reference 没有 Agent 端口、截图字节来自上游、每步只分派一条预期命令；`reference_captures` 和 `reference_inputs` 不含初始化及判分期间的请求。三组共用同一基础镜像、任务 JSON、预先缓存的输入及参考素材、规范化坐标换算和固定动作序列；不是独立验证坐标换算公式，也不是完整排行榜运行。
+- `--delay-ms` 模拟每次决策耗时，默认 650 ms，fast 冻结期间计时。每个非终止输入后保存首次观测缩略图；`results.jsonl` 包含动作像素参数、观测原始 PNG 摘要、指针抽查、分数、产物和部分文档 XML 指纹。`changed_pct` 为 480×270 灰度图中差值至少 16 的像素百分比；显示时钟、光标及动画可能造成差异。文档整体字节差异可能源于时间戳，正文 XML 也不是所有应用语义的充分条件。
+- `summary.json` 对比两组与上游的可比数、未完成项和得分差异。异常不按 0 分处理；轨迹不一致、评分异常、得分不同或清理失败会以非零状态退出。固定脚本含正负对照，不能用命中题数代替模型成绩。
+
+### Getter 与 Setup 的适配边界
+
+- 文件读取：一般 `vm_file` 单文件和多文件统一走来宾表单接口，保留 `gives` 原始顺序、未选兄弟文件和缺失项。404 才表示文件不存在，空文件是有效内容；reference 下缺失时最多读三次、间隔 5 秒，fast 对 404 只读一次。若 `/file` 只读请求收到截断响应（`ChunkedEncodingError`），fast 等 0.5 秒再读一次，reference 复用原有三次总预算。截断后仍缺失或持续截断按环境错误处理，绝不重放动作、postconfig 或评分。与上游普通 getter 不同，传输失败、异常 HTTP 状态和宿主缓存异常不吞为缺失提交；`validate_image` 仍用上游重试。`cloud_file` 保留代理，声明校验和时先检查格式，再校验临时文件，成功后原子替换缓存。
+- 命令读取：`vm_command_line` 与 `vm_command_error` 分别读取 stdout 和 stderr，允许非零退出码及空字符串；服务端报错或缺失需要的字段为环境错误，不能用空字符串代替，也不重放命令。初始化命令非零退出的检查比上游严格，窗口 HTTP 失败和网页拦截同样不会当正常页面处理。
+- `multi_apps/2373b66a`：配置了素材代理且没有来宾代理时，先确认固定模板的 APT 候选摘要与锁定的 Jammy 包一致，才通过宿主 HTTPS 下载 Ubuntu 官方 `sysstat` 包，宿主与来宾均核验后仅在临时来宾内安装。候选不匹配走原 APT 路径；校验失败直接报错。该适配不执行采样、不生成报告，也不保证与刷新仓库后的软件版本一致。
+
+## 首次观测与动作格式
+
+快速模式下，初始化在 `launch` / `open` 返回后不一定能看到应用。对于以 GIMP 启动、VS Code 启动后激活、LibreOffice Calc/Writer/Impress 打开文档或 `libreoffice --impress` 启动空演示文稿收尾的单应用题，`initialize_task` 在首次模型观测前调用来宾端 `osworld_ready.py`。不在每步执行，不改变终止判分，也不替用户确认导入对话框。无启动步骤、多应用题及打开文档后还有其他操作的 Office 题不应用这项检查。
+
+探针依赖固定 Ubuntu 模板的 X11、`wmctrl` 和 Pillow。按窗口类和标题排除启动画面，再检查 480×270 灰度缩略图的工具栏绘制情况，VS Code Settings 额外检查正文。约每 150 ms 采样一次，连续三次帧间差异足够小才返回；15 秒仍未就绪或探针异常均按初始化失败处理，不把空桌面交给模型。窗口标题和阈值依赖模板、语言与布局；更换镜像时应重新对照首帧与延迟观测。稳定像素不代表所有控件都可用。`setup_s` 包含此等待，`boot_s` 和交互段吞吐不包含。
+
+SGLang 和 HF 的桌面基座模型提示带合法坐标示例；训练数据与已有检查点的首轮提示不变。桌面点击、双击、右击和拖动格式出错时，评测重试按原动作类型给出示例，仍由严格解析器拒绝非法坐标，不推测缺失值。提示有无收益需以同模型同题复测确认，不能用格式检查单测代替模型成绩。
+
+## 可选：QEMU 桌面模板（仅 KVM）
+
+默认仍逐题冷启动。模板只用于新建沙箱，不是任意任务的中途存档。构建和恢复均使用上述镜像内的 QEMU 9.1，直接启动可迁移的设备配置；每题独立容器、用户态网络、qcow2 写层和 UEFI 副本。QMP 只用本机临时 Unix socket。恢复内存后等待 QEMU running、检查截图和来宾时钟，再执行原有的题目初始化。
+
+```sh
+# 在实际 worker 主机上执行。目标目录必须不存在，父目录须已存在，默认占用 29450–29452。
+.venv/bin/python scripts/build_osworld_template.py /home/github/osworld-vm/template-v1
+# 先在独立端口验收，不改 worker；报告中检查 boot_mode=template 和 boot_seconds。
+ALVAREZ_OSWORLD_TEMPLATE_DIR=/home/github/osworld-vm/template-v1 \
+  .venv/bin/python scripts/check_osworld.py --task os/c288e301 --report var/ow-template-check.jsonl
+```
+
+构建器冷启动空白桌面，写出内存、系统盘增量和固件，再恢复两次并验证第一次的文件没有带入第二次，成功后才发布。模板包含完整内存，只能使用本机可信、未登录账号的干净镜像；限制目录访问权，不提交仓库。挂载模板和基础盘时均只读；使用中的模板不要移动、覆盖或删除。
+
+启用时将 `ALVAREZ_OSWORLD_TEMPLATE_DIR` 设为模板目录绝对路径，空闲时仅重启 OSWorld worker；移除该变量并重启即可切回冷启动。更换主机、内核、Docker 镜像、基础盘、CPU 数或内存后，在新目录重建。运行时校验 manifest 和文件大小。QMP 或恢复后桌面就绪超时，先销毁该容器并在同一槽位重试一次。再次失败、模板不兼容或其他恢复错误会记录 warning，本题回退冷启动，60 秒后新建沙箱时重新尝试模板，不需重启。`boot_seconds` 仅统计创建到可用，不含任务初始化、判分与销毁；首次读取模板或并发时可能更慢。
+
+配置模板后，正式 worker 启动时会在后台校验模板并依次预读 `memory.bin`、`disk.qcow2`、`uefi.rom`，不扫描基础 Ubuntu 镜像，不阻塞心跳或首批任务。预读只填充 Linux 页缓存，不锁定内存，也不等于多个虚拟机共享 Guest RAM。失败只记 warning，不影响正常恢复尝试；若第一批任务早于预读结束，仍可能等待读盘。
+
+`ALVAREZ_OSWORLD_DISABLE_THP=true` 仅对快照克隆进程树关闭透明大页，减轻多台同时恢复时内存整理产生的延迟；需要上述 Linux x86_64 镜像内的 Perl，不修改宿主机设置，也不需重建模板。未配置时默认关闭这项优化。
+
+正式 worker 启动时独占以数据目录与 `NODE_ID` 标识的本地文件锁，消费任务前按 Docker 标签和名称前缀匹配并回收本 worker 上次异常退出的容器。不要让多台节点共用同一数据目录和节点 ID。未打标的旧容器、其他节点以及独立冒烟或压测容器不在回收范围；更换目录或节点 ID 前先清空在途任务。
+
+仅 Fast 队列路径在模型推理前暂停已有桌面；解冻后若已取得过观测，先用 `/screen_size` 探测 X 显示服务，尺寸与上一帧相同时不再生成随即丢弃的 PNG。没有上一帧、尺寸变化、接口不支持或超时时仍走截图就绪检查。首次启动、健康检查、每次模型观测仍使用真实截图，不复用旧帧。
+
+### 可选：保留不可变基础盘页缓存
+
+`ALVAREZ_OSWORLD_KEEP_BASE_CACHE=true`（默认关闭）仅对模板克隆生效。固定 QEMU 9.1 在接收迁移时会丢弃后端文件的宿主页缓存。同一基础盘反复恢复时，即使内存充足，应用二进制和字体也会重复从磁盘读取。此开关只在 `/boot.qcow2 → /template/disk.qcow2 → /System.qcow2` 链的最后一级使用 `backing.backing.file.drop-cache=off`；模板写层、每题私有盘、UEFI、模板构建和冷启动保持原逻辑。不会预加载整个基础盘、锁页、关闭写入同步或共享来宾内存。
+
+仅用于**本机不可变、只读的同一个基础盘**。不可有其他写入方，不可在运行中替换镜像；共享可写存储、跨主机热迁移、不同 QEMU 版本或不同 backing 链不适用。更换镜像按模板流程重建。空闲时重启 OSWorld worker 生效，关闭开关并重启即可回滚，无需重做模板。第一页尚未读入或内存紧张时仍会发生物理读；同机其他默认克隆也可能使缓存失效，因此需整批对照，不能按槽位随机混测此开关。
+
+## 可选：常驻 Desktop Agent（仅 Fast 模板克隆）
+
+`ALVAREZ_OSWORLD_DESKTOP_AGENT=true` 开启，默认关闭。仅需在空闲时重启 OSWorld worker 生效，关闭开关并重启即可回滚。无需修改官方 checkout、基础盘或重建模板。恢复后先走原有截图和校时，再经官方上传和启动接口在每个克隆内启动一个普通用户进程；首次导入计入建机时间。Docker 额外分配一个随机 `127.0.0.1` 端口，经 QEMU 转发到来宾 5001；不占用原有三个固定端口。每个克隆独立鉴权，随容器销毁。来宾仍须是可信的固定 Ubuntu x86_64 镜像。
+
+- 观测使用 Pillow XCB 直接抓取 X11，按固定版官方实现合成 XFixes 鼠标，内存中以 PNG level 1 / Z_RLE 无损编码并直接返回。每次重新抓取，不缓存旧帧。编码不同，比较截图请对比解码后的 RGB 像素，不要比较 PNG 文件哈希。
+- Agent 只接受结构化桌面动作，不执行请求提供的代码。沿用宿主的动作校验、坐标换算和显式 `wait`。Fast 默认宿主等待 300 ms；Reference 不调用此服务。任务初始化和判分走 Runtime 的独立适配路径，不通过 Desktop Agent。
+- 冷启动、Agent 启动失败、观测失败时使用官方链路；观测失败即为该克隆停用 Agent，重新获取官方截图。**已发出的动作不重试、不跟随重定向、不改走官方重发**；超时、异常或缺少成功确认时以运行错误中止，避免重复输入或点击。
+
+### 灰度与自适应等待（独立开关）
+
+灰度示例：在空闲的 OSWorld worker 配置下列三项并重启，仅端口池第 0 号槽位的模板克隆使用 Agent，其余槽位仍走官方路径。槽位按端口索引固定，不保证恰好 1/8 的任务命中；扩缩容不会迁移在途克隆。`ALVAREZ_OSWORLD_DESKTOP_AGENT_SLOTS` 为正整数；不设时 Agent 开关作用于所有槽位。回滚要关闭 Agent 主开关，而不是只删除槽位限制。
+
+```sh
+ALVAREZ_OSWORLD_DESKTOP_AGENT=true
+ALVAREZ_OSWORLD_DESKTOP_AGENT_SLOTS=1
+ALVAREZ_OSWORLD_ADAPTIVE_SETTLE=false
+```
+
+自适应等待默认关闭，仅在 Agent 槽位生效。单独切为 `true` 后，文本、滚动、单击、右键和部分编辑按键（如 Ctrl+A、Esc）在 Guest 内采样：先记录不含指针的 X11 画面，动作后按 6×6 像素块缩小比较，不编码或上传采样图。只有相对动作前画面有变化、连续三帧一致且达到动作最低等待（100–160 ms）才提前结束。未变化至少等 300 ms，持续变化约 500 ms 停止采样（不含阻塞的抓屏时间）。采样失败、分辨率变化或其他动作（如保存、回车、双击）保留宿主 300 ms 等待；显式 `wait` 不变。采样和动作只发一次请求，下一次观测仍重新抓屏。画面稳定不等于异步加载已经完成；光标闪烁、动画、无关重绘都可能影响判断，不应直接用于全量正式对比。
+
+## 模板并发基准
+
+在本地 Linux x86_64 Docker 主机上，用实际 worker 配置创建临时沙箱，不连接调度器或模型。先确认无其他大规模负载，预留每槽 3 个连续端口和足够内存。默认逐档测试 1/2/4/8/16 个克隆（`29700–29747`），显式 `--levels` 支持 1–32（32 槽为 `29700–29795`）。报告要求新文件，两组应先后运行。
+
+```sh
+.venv/bin/python scripts/bench_osworld.py --steps 5 --report var/ow-bench-default.jsonl
+.venv/bin/python scripts/bench_osworld.py --steps 5 --no-thp --report var/ow-bench-no-thp.jsonl
+# 固定 16 道免 Drive 题，含官方素材下载；先做一次预读，再启动各轮，不提交模型任务。
+.venv/bin/python scripts/bench_osworld.py --levels 16 --mixed --prefetch --no-thp --steps 5 --rounds 2 \
+  --report var/ow-bench-mixed.jsonl
+```
+
+报告的 `fixture_source`（`manifest` 或 `network`）和 `guest_proxy_enabled` 表示配置，不表示实际发生过取件或代理连通。固定 `--mixed` 前 4 题不调用 `_fetch`，其中 VS Code 题需要 Marketplace 才能真正完成；冒烟只验证启动、操作、判分和清理。前 8 题还用到 Calc、Thunderbird 和 Writer 的 5 份文件。在能访问官方素材的机器上，可用下例准备该子集，不启动桌面；将整个目录连同清单校验后复制到目标机，再设置 `ALVAREZ_OSWORLD_FIXTURE_DIR`。示例不覆盖其余题目。
+
+```sh
+.venv/bin/python - <<'PY'
+import os
+from pathlib import Path
+from scripts.bench_osworld import MIXED, Settings, ow, runtime_from_settings
+from scripts.check_osworld_trajectories import prepare_assets
+
+config = runtime_from_settings(Settings(_env_file=('.env', 'var/osworld.env'))).config
+os.environ['ALVAREZ_OSWORLD_TASKS_DIR'] = str(config.tasks_dir)
+tasks = []
+for prefix in MIXED[:8]:
+    entry, = [k for k in ow.no_drive_tasks() if k.startswith(prefix)]
+    tasks.append(ow.load_task(str(config.tasks_dir), *entry.split('/')))
+print(len(prepare_assets(config, tasks, Path('var/ow-mixed8-assets'))))
+PY
+```
+
+对照常驻 Agent 时，基准脚本不继承 worker 的 Agent 开关。仅加 `--desktop-agent` 的实验组启用新链路；任何实例启动或截图回退都拒绝整批数据。`desktop_agent` 标识分组，`phases[].agent_s` 记录 Agent 启动耗时，计入 `boot_s`，与 `guest_s` 分开。建议换新报告名反序再跑一次；合并吞吐用总步数除以各轮 `step.wall_s` 之和。
+
+```sh
+.venv/bin/python scripts/bench_osworld.py --levels 8 --mixed --prefetch --no-thp --steps 6 --rounds 2 \
+  --report var/ow-desktop-control.jsonl
+.venv/bin/python scripts/bench_osworld.py --levels 8 --mixed --prefetch --no-thp --steps 6 --rounds 2 \
+  --desktop-agent --report var/ow-desktop-agent.jsonl
+```
+
+复现单槽灰度时，额外指定 `--desktop-agent-slots 1`。按实际分配的端口槽位检查 Agent 启动和观测路径（并发建机顺序不保证等于题目顺序），命中错误或发生回退则拒绝该批。`agent_by_task` 与 `tasks` 对齐；不指定槽位上限时仍为全槽 Agent。示例使用相同进程连续升降并发，第一批包含宿主首次导入开销，后续批可能复用已热的基础盘。每档取 `MIXED` 前 N 题，因此不同档位的应用比例也有差异。
+
+```sh
+.venv/bin/python scripts/bench_osworld.py --levels 8 12 16 16 12 8 --mixed --steps 6 --prefetch \
+  --no-thp --desktop-agent --desktop-agent-slots 1 --keep-base-cache --report var/ow-capacity.jsonl
+```
+
+超过 16 并发须显式指定；下例不继承正式单槽限制。`--sample-agents` 必须搭配 `--desktop-agent`，采集临时来宾的 Agent PID、RSS（KiB）、文件描述符数和来宾系统的 `guest_available_kib`（MemAvailable，不等于 Agent 占用），不记录命令行。`agent_before`/`agent_after` 为交互前后采样，`agent_samples` 为中途采样，均按任务顺序对应。长序列在第 10 步和每 30 步后采样（末步除外），中途采样开销计入整批吞吐，但不计入单步延迟。首次抓图可能分配额外缓冲区，判断趋势应观察预热后多个采样点，而非只看首尾差值。来宾 RSS 已包含在虚拟机内存中，不要重复加到宿主 PSS。
+
+```sh
+.venv/bin/python scripts/bench_osworld.py --levels 24 32 32 24 --mixed --steps 6 --prefetch \
+  --no-thp --desktop-agent --keep-base-cache --sample-agents --report var/ow-large.jsonl
+.venv/bin/python scripts/bench_osworld.py --levels 16 --mixed --steps 180 --rounds 3 --prefetch \
+  --no-thp --desktop-agent --keep-base-cache --sample-agents --report var/ow-sustain.jsonl
+```
+
+每批完整通过才写入一行。收到 SIGTERM/SIGINT 时，脚本在阶段或交互步之间停止，等待已提交的操作完成并清理本批；需给清理留出时间。强制杀进程、宿主退出等仍可能留下容器。恢复前核对压测进程、临时目录中的批次名和端口，只回收确认无主的测试克隆，空文件不能作为成功或失败率样本。
+
+### Docker 与 QMP 暂停对照
+
+基准默认使用 Docker `pause/unpause`，加 `--qmp-pause` 才改用 QEMU `stop/cont`。只用于模板克隆的 Fast 实验；没有更改正式 Worker 配置或 Reference 推理期间持续运行的语义。每个克隆各自保留权限私有的临时 Unix socket 目录，直到销毁；不对网络暴露 QMP。每次切换只发送一次状态变更命令，检查 `query-status` 的 `status` 与 `running`，恢复后沿用 X 显示探测。超时、断连或状态不符即按错误处理：不在状态未知时补发动作或回退 Docker 暂停。冷启动回退、缺失控制目录均拒绝整批基准数据。
+
+```sh
+# 先确认主机空闲和报告文件名未使用。按正、反序串行运行，不同时压测两组。
+for run in docker-a qmp-a qmp-b docker-b; do
+  set --
+  case "$run" in qmp-*) set -- --qmp-pause ;; esac
+  .venv/bin/python scripts/bench_osworld.py --mixed --levels 4 --steps 6 --no-thp \
+    --desktop-agent --keep-base-cache --prefetch --sample-agents "$@" \
+    --report "var/ow-pause-$run.jsonl" || break
+done
+```
+
+按 `pause_backend` 分组，比较逐步 `step_phases_s` 的暂停、恢复及整步 `step_s`，合并吞吐按总步数除以总交互时间计算。另用 `--editor` 和 `--scroll` 检查保存、重绘和落点，不能仅看 Shift 的吞吐。QMP 停止的是来宾执行，并非冻结整个容器；QEMU 的宿主线程、网络和外部服务仍可能运行。不要用 Docker `State.Paused` 判断 QMP 是否暂停，也不能据此宣称外部计时行为一致。
+
+### 桌面交互与重绘
+
+`--mixed` 仅按 Shift，无法测量有重绘动作的等待收益。可改用下列 `--editor` 负载（宿主需要 Pillow、来宾为固定 1080p gedit）。两组都使用 Agent；基准脚本不继承 worker 的槽位限制和自适应开关。该负载固定六步：文本、全选、替换、右键、Esc、保存；事后检查前五步之后的首次观测中正文/菜单区域有预期幅度的像素变化、菜单消失，并校验保存文件的精确字节。像素变化不代替 OCR 或任务判分。报告 `editor_repaint_pixels` 记录区域变化像素数，`step_phases_s` 中 `settle` 标示 `stable`、`unchanged`、`limit`、`fixed` 或 `official`。
+
+```sh
+.venv/bin/python scripts/bench_osworld.py --editor --levels 8 --desktop-agent --no-thp --prefetch \
+  --report var/ow-editor-fixed.jsonl
+.venv/bin/python scripts/bench_osworld.py --editor --levels 8 --desktop-agent --no-thp --prefetch \
+  --adaptive-settle --report var/ow-editor-adaptive.jsonl
+```
+
+用 `--scroll` 替换 `--editor` 验证左键定位及滚轮：向 gedit 加载 160 行不同长度的文本，依次点击、输入、下滚、原位置点击、输入、上滚回顶、保存。`scroll_checks` 记录两次编辑所在行（从 0 开始）、下滚/上滚前后的正文变化像素数、下滚首帧与点击后正文差异、回顶后与初始正文的差异。检查区域避开编辑位置；还要求落盘内容仅有两处预期修改，且第二行号更大。它验证的是固定桌面布局下的相对移动和回顶，不保证滚轮偏移量与其他应用一致。
+
+`--mixed` 按 `MIXED` 固定顺序循环取 N 个实例。24 并发为前 16 题加前 8 题的独立副本，32 并发为同一套 16 题各两份，不是 32 道不同题。每个克隆仍有独立目录、磁盘写层和端口。按题执行初始化、交互与终止判分；仅已知不可完成题发 `infeasible`，其他发 `terminate`。`tasks`、`smoke_scores` 按实例顺序对应。检查的是冒烟动作的判分是否符合预期，不是答题正确率。`--prefetch` 等待预读线程退出后再计时，`prefetch_attempt_s` 单独记录这次尝试，不属于 `boot_s`；正式 worker 不等待。
+
+每档先并发创建，全部就绪后取一次资源样本。再启动官方 Impress `2cd43775` 题并确认窗口出现，循环截图、暂停、恢复、按 Shift，取第二次样本，核对沙箱内独立文件和桌面健康，最后销毁。不是模型得分，也不含模型等待时间。发生冷启动回退、健康检查失败或容器、卷残留时退出，不把失败档位混进成功样本。固定镜像声明了 `/storage` 匿名卷，即便有 `--rm`，主动强制回收仍须 `docker rm -f -v`。基准只对比本批容器实际挂载的 Docker 卷名与销毁后卷列表；`volumes_removed` 不包括 bind mount 或临时写层，不执行全局 prune。`--no-thp` 仅对本次测试容器进程树禁用透明大页，依赖固定镜像的 Perl 和 Linux x86_64 `prctl`，不改宿主机或 worker 设置。
+
+- `boot_s` 为每个 `create()` 的时长，`boot.wall_s` 是整批就绪时间。`phases` 分别统计到 Docker 启动命令返回、到 QMP running、到截图与校时完成的区间，第二段并非纯内存复制。`steps_per_s` 仅统计交互段吞吐。`step_phases_s` 逐实例逐步分解 `observe/pause/resume/execute`；`setup_s` 是逐实例任务初始化时间（基准 Impress 题另等窗口），`setup_phases_s` 中 `download_and_upload` 已含 `upload`，`open_file` 是来宾 `/setup/open_file` 请求耗时，不包含所有应用启动方式；没有执行的阶段记 0。
+- `ready` / `active` 是两次采样的每个 QEMU 进程 PSS、透明大页、`boot.qcow2` 实占空间及累计 CPU 秒和 I/O。`logical_read_mib` 是进程 `rchar`，`read_mib` / `write_mib` 是内核归给该进程的存储读写，不代表宿主机总量。`host_*` 是同一时段整机指标，包含其他进程；`host_compact_stall` 是同步内存整理次数增量。不要在共享机器清页缓存，比较时同时查看存储读取量。
+
+- `thp_source=proc_status` 表示直接读取 QEMU 的 `/proc/<pid>/status`。部分 4.14 内核不提供 `THP_enabled`，`--no-thp` 的启动器会先在自身进程设置并读回 `PR_GET_THP_DISABLE=1`，成功才在该容器私有 `/run` 写入标记并 `exec`。此时 `thp_source=launcher_prctl` 是继承前的读回证据，不等同于运行中读取 QEMU 标志；`huge_mib` 另记采样时的实际匿名大页。无证据标 `unavailable`、`thp_enabled=null`，要求 `--no-thp` 时拒绝该批，不能仅凭 `huge_mib=0` 判断开关。
+
+### LibreOffice 读取热点与启动对照
+
+固定镜像及模板、停用其他克隆负载，先执行一次热点采集，再分别用新报告运行下列三组，并反序重复。基准不继承正式 worker 的基础盘缓存开关。`--office` 按 Impress、Calc、Writer 循环分配官方免 Drive 任务，三个实例各一题；`--mixed --levels 8` 可复验实际混合负载。不要在共享机器上手动清除缓存。
+
+```sh
+.venv/bin/python scripts/osworld_hotset.py --output var/ow-office-hotset.json
+.venv/bin/python scripts/bench_osworld.py --office --levels 3 --steps 1 --no-thp --prefetch \
+  --report var/office-default.jsonl
+.venv/bin/python scripts/bench_osworld.py --office --levels 3 --steps 1 --no-thp --prefetch \
+  --keep-base-cache --report var/office-retain.jsonl
+.venv/bin/python scripts/bench_osworld.py --office --levels 3 --steps 1 --no-thp --prefetch \
+  --hotset var/ow-office-hotset.json --report var/office-preload.jsonl
+```
+
+- 采集器使用独立端口（默认 29820–29822），顺序启动三个临时克隆，仅在这些容器内打开 QEMU trace。提取从任务初始化到目标窗口首次截图期间 `/System.qcow2` 的 `file` 节点读取偏移，排除虚拟盘偏移及写层，按 4 KiB 合并、去重。包含同期后台读取；并非应用二进制清单。仅输出区间和模板输入指纹，不输出磁盘数据。
+- `--hotset` 仅供基准，校验基础盘与模板输入后在整批恢复完成时按顺序读一次指定区间（最多 512 MiB）。`hotset_s` 单独计时，`to_ready_s` 包含建机、采样、定向预读及任务初始化，不含此前 `--prefetch` 的模板预读。保留已有缓存的收益依赖此前已有访问，需明确区分复用与首次冷读。
+- `--office` 的 `setup_phases_s[].window` 包含官方初始化和目标窗口检查；`setup_s` 再含第一张正确尺寸的观测。窗口出现和能够截图不保证所有控件可用。`--mixed` 仍沿用各应用原始初始化口径。`setup_read_mib` 为各 QEMU 进程建机后至整批初始化完成的存储读取量差，不含宿主预读。首轮宿主导入上游依赖、素材下载、后台 I/O 也会影响耗时；冒烟判分不代表模型成绩。
+
+## 校验与冒烟
+
+```sh
+# 静态检查：清单、步骤签名、指标、getter、参考文件、Drive 分组；加 --write 才覆盖仓库清单。
+.venv/bin/python scripts/build_osworld_task_set.py /home/github/OSWorld/evaluation_examples/examples --official
+# 用每道免 Drive 题恰好一行的完整验收报告重建分组；不根据 score 判断通过。
+.venv/bin/python scripts/build_osworld_task_set.py /home/github/OSWorld/evaluation_examples/examples \
+  --official --report var/ow-360-strict.jsonl --write
+# 真实来宾：从仓库根目录运行，使用 .env 和 var/osworld.env；不提交平台任务。
+.venv/bin/python scripts/check_osworld.py --task chrome/480bcfea --report var/ow.jsonl
+.venv/bin/python scripts/check_osworld.py --all --jobs 4 --report var/ow.jsonl
+# 只重试原报告最后一次记录未通过的题；保留原报告用于对比。
+ALVAREZ_OSWORLD_GUEST_PROXY=http://proxy.example:8891 .venv/bin/python scripts/check_osworld.py \
+  --failed-from var/ow.jsonl --jobs 4 --report var/ow-retry.jsonl
+# 仅复验需要打开网页的题，另用一份报告。
+.venv/bin/python scripts/check_osworld.py --tabs-only --jobs 2 --port-base 28900 --report var/ow-tabs.jsonl
+```
+
+`check_osworld.py` 使用 Fast 路径，每题启动独立容器，初始化、截图、按 Shift、发送终止动作、执行 evaluator 并销毁；默认端口从 27200 开始，每道待测题占 3 个端口。允许访问外网和下载官方素材，禁止 Drive 题。每次运行按行追加结果，使用相同报告重跑会跳过已通过的题；环境或代码变更后用新报告。`ok` 仅表明链路执行完毕，不代表网页内容正确、判分具备区分度或模型做对了题。脚本按已知题型发送不可完成动作，不可用于计算模型成绩。
+
+### 清理与上线验收
+
+`OsworldRuntime` 对正常销毁和已确认归属的旧容器使用带卷删除的回收路径，避免容器删除后遗留匿名卷。只有正式 Worker 持有独占锁并清理上次的同身份容器，独立脚本不会接管其他任务。验收时同时查容器、匿名卷、端口和残余租约；不要用全局 Docker 清理命令替代归属检查。
+
+从快到慢分别验证：静态清单与 getter 签名、独立 Fast 题目、`check_osworld_scoring.py` 的正负对照、固定 GUI 三路轨迹、少量真实 Reference trial。报告中分开记录 `boot_mode`（冷启动或模板）、观测通道（上游或 Agent）与评分时序（Reference / Fast）。模板命中不表示启用了 Agent；Fast 环境冒烟通过不代表 Reference 队列验收通过。
+
+## 如何判断环境失败
+
+- **网页初始化**：Chrome 不能只看导航是否发出。检查目标页面 HTTP 状态、可见的 `body` 和常见的访问拒绝/验证页；错误页不算通过。`chrome_open_tabs` 覆盖 45 道免 Drive 题。上游还有仅在判分时访问外网的题（例如 Google Scholar 获取实时参考值），不在 `--tabs-only` 内。参考页限流或缺字段不能按模型答错处理。不要把首页、缓存数据或空白标签替换成官方指定页面来计分。
+- **系统准备**：模板的 `/home` 归 root，`os/5812b315` 仅预建所需目录，用户配置仍由模型完成。`os/a462a795` 明确要求账号不存在时报告不可完成，因此以 `getent` 的未找到状态确认初始环境，不创建用户。系统查询异常或已存在目标账号都中止初始化。
+- **VS Code**：来宾 `/setup/execute` 会在 120 秒终止命令。安装 Python 扩展改由 `/setup/launch` 在来宾执行，安装上限 400 秒，最多等待 420 秒；要求退出码为 0 且 `code --list-extensions` 包含准确 ID 才继续。
+- **统计**：对任务 ID 去重时，以最近一次相同或更严格的检查为准。分开记录直连和代理，先前通过但复测失败的网页任务标为不稳定。重试合并结果不是同一网络条件下的全量通过率。
+
+## Google Drive（默认关闭）
+
+**上游初始化可能永久删除同名文件、清空任务目录并上传素材。不要使用个人或共享账号。** 仅在获得明确授权、有可丢弃的独立测试账号时启用。控制面和 worker 均需显式设置 `ALVAREZ_OSWORLD_DRIVE_SETTINGS_DIR` 指向受保护、仓库外的专用目录，包含 `google/settings.json` 和 `googledrive/settings.yml`；按固定 checkout 的模板准备，PyDrive 的客户端配置及授权文件使用绝对路径，预先完成独立授权。不要在日志、仓库或命令行中传递账号密钥。同一测试账号不能并发运行。清单可见仅表示配置文件存在，不验证登录或 API 权限。没有授权时不要启动全量集。

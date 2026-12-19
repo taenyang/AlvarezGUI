@@ -198,6 +198,11 @@ OFFICIAL_STEP_BUDGET = {
 }
 
 
+def runtime_for_task(name: str) -> str:
+    """Canonical AndroidWorld route. Callers separately validate membership and seed."""
+    return 'docker_emulator' if name in DOCKER_TASKS else 'firecracker'
+
+
 def official_max_steps(task: str) -> int:
     return OFFICIAL_STEP_BUDGET[task]
 
@@ -326,7 +331,7 @@ def _tasks(names, seeds) -> list[dict[str, str]]:
 
 
 # Official no-op tasks: initialization already satisfies the goal. They measure whether the policy
-# avoids unnecessary actions, so keep them in an independent eval set and out of RL training.
+# avoids unnecessary actions. Include them in evaluation, never in the training pools.
 NOOP_EVAL_TASKS = frozenset({
     "ClockStopWatchPausedVerify",
     "SystemBluetoothTurnOffVerify", "SystemBluetoothTurnOnVerify",
@@ -334,21 +339,9 @@ NOOP_EVAL_TASKS = frozenset({
     "SystemWifiTurnOffVerify", "SystemWifiTurnOnVerify",
 })
 
-# Preflighted tasks keep their position in SUPPORTED_TASKS, so A/B membership is stable as
-# candidates are added. The operation-only train/eval split does not include no-op tasks.
-_GRADEABLE = [
-    name for name in SUPPORTED_TASKS
-    if name in EVAL_GOALS and name not in NOOP_EVAL_TASKS and name not in DOCKER_TASKS
-]
-_DOCKER_GRADEABLE = [name for name in SUPPORTED_TASKS if name in DOCKER_TASKS and name in EVAL_GOALS]
-
-EASY_TASKS = frozenset({
-    "AudioRecorderRecordAudio", "ExpenseAddSingle", "ExpenseDeleteDuplicates", "ExpenseDeleteSingle",
-    "MarkorAddNoteHeader", "MarkorChangeNoteContent", "MarkorCreateFolder", "MarkorDeleteNewestNote",
-    "MarkorDeleteNote", "MarkorEditNote", "RecipeDeleteDuplicateRecipes", "RecipeDeleteSingleRecipe",
-    "SimpleCalendarDeleteEventsOnRelativeDay", "SimpleCalendarDeleteOneEvent", "SystemBluetoothTurnOn",
-    "SystemBrightnessMax", "SystemBrightnessMin", "SystemWifiTurnOn",
-})
+_GRADEABLE = [name for name in SUPPORTED_TASKS if name in EVAL_GOALS]
+_TRAIN = [name for name in _GRADEABLE if name not in NOOP_EVAL_TASKS and name not in DOCKER_TASKS]
+_DOCKER_TRAIN = [name for name in _GRADEABLE if name in DOCKER_TASKS]
 
 
 def is_formal_eval_image(image: str) -> bool:
@@ -358,23 +351,11 @@ def is_formal_eval_image(image: str) -> bool:
 
 TASK_SETS: dict[str, dict] = {
     "android_world-train": {"label": "Android World 训练", "purpose": "train",
-                            "tasks": _tasks(_GRADEABLE, TRAIN_SEEDS[:1])},
+                            "tasks": _tasks(_TRAIN, TRAIN_SEEDS[:1])},
     "android_world-eval": {"label": "Android World 评测", "purpose": "eval",
                            "tasks": _tasks(_GRADEABLE, EVAL_SEEDS[:1])},
     "android_world-docker-emulator-train": {
         "label": "Android World Docker Emulator 训练", "purpose": "train",
-        "tasks": _tasks(_DOCKER_GRADEABLE, TRAIN_SEEDS[:1]),
+        "tasks": _tasks(_DOCKER_TRAIN, TRAIN_SEEDS[:1]),
     },
-    "android_world-docker-emulator-eval": {
-        "label": "Android World Docker Emulator 评测", "purpose": "eval",
-        "tasks": _tasks(_DOCKER_GRADEABLE, EVAL_SEEDS[:1]),
-    },
-    "android_world-eval-noop": {"label": "Android World 评测（无需操作）", "purpose": "eval",
-                                "tasks": _tasks([name for name in SUPPORTED_TASKS
-                                                 if name in NOOP_EVAL_TASKS and name in EVAL_GOALS],
-                                                EVAL_SEEDS[:1])},
-    # Fast signal while the full set scores 0: upstream complexity <= 1.2 and an action to take, not a
-    # question to answer (those need an exact typed answer). A subset of android_world-eval, same seed.
-    "android_world-eval-easy": {"label": "Android World 评测（简单题）", "purpose": "eval",
-                                "tasks": _tasks([name for name in _GRADEABLE if name in EASY_TASKS], EVAL_SEEDS[:1])},
 }

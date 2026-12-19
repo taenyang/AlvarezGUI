@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from alvarezgui.action import COORDINATE_SPACE
+from alvarezgui.sft_plan import make_plan
 from alvarezgui.model_service import _read_image, token_entropies
 from alvarezgui.model_families import ModelFamily, model_family, prepare_model
 from alvarezgui.policy_output import MAX_TOKENS as POLICY_MAX_TOKENS
@@ -26,6 +27,18 @@ POLICY_ALGORITHMS = {"grpo", "dapo", "dr_grpo", "gigpo"}
 
 class DatasetValidationError(ValueError):
     pass
+
+
+def _action_boundary(content: str) -> int:
+    # Only the canonical thought-first export is supported. Decode the JSON value
+    # rather than searching for a delimiter which may appear inside escaped text.
+    prefix = '{"thought":'
+    if not content.startswith(prefix):
+        raise DatasetValidationError('action_only requires compact thought-first JSON')
+    thought, end = json.JSONDecoder().raw_decode(content, len(prefix))
+    if not isinstance(thought, str) or not content.startswith(',"type":', end):
+        raise DatasetValidationError('action_only requires type immediately after thought')
+    return end
 
 
 def _validate_protocol(row: dict[str, Any], output_format: str, history_outcomes: bool = False) -> None:
@@ -51,10 +64,17 @@ def _validate_protocol(row: dict[str, Any], output_format: str, history_outcomes
             raise DatasetValidationError("final user prompt does not match instruction/history/output_format")
     elif "history" in row:
         raise DatasetValidationError("history requires instruction so the prompt can be checked")
+    supervision = row.get('sft_supervision', 'full')
+    if supervision not in ('full', 'action_only'):
+        raise DatasetValidationError('sft_supervision must be full or action_only; never export pending/history_only')
+    if supervision == 'action_only' and (output_format != 'thought-action-v1' or row.get('invalid_output')):
+        raise DatasetValidationError('action_only requires valid thought-action-v1')
     if row.get("invalid_output") is True and isinstance(turns[-1].get("content"), str):
         return  # A rejected rollout output, trained only with its (negative) policy advantage.
     try:
         parse_policy_output(turns[-1].get("content"), output_format)
+        if supervision == 'action_only':
+            _action_boundary(turns[-1]['content'])
     except (TypeError, ValueError) as exc:
         raise DatasetValidationError(f"assistant completion is not valid {output_format}: {exc}") from exc
 
@@ -123,6 +143,12 @@ def validate_rows(rows: list[dict[str, Any]], output_format: str,
                                              "the dataset does not declare history_outcomes")
     for row in rows:
         _validate_protocol(row, output_format, history_outcomes)
+        if algorithm not in (None, 'sft') and 'sft_supervision' in row:
+            raise DatasetValidationError('sft_supervision is only valid for SFT')
+        if algorithm == "sft" and "sft_weight" in row:
+            weight = row["sft_weight"]
+            if type(weight) not in (float, int) or not 0 < weight <= 10:
+                raise DatasetValidationError("sft_weight must be numeric and in (0, 10]")
         if algorithm is not None and row.get("invalid_output") is True and algorithm not in POLICY_ALGORITHMS:
             raise DatasetValidationError("invalid_output rows are only trainable by policy algorithms")
         # A step the teacher marked wrong is kept in a trajectory so the NEXT row can show the recovery;
@@ -322,6 +348,26 @@ def _prepare(
     return batch, input_length
 
 
+def _action_start(tokenizer: Any, content: str, completion_ids: list[int]) -> int:
+    """First action token; never supervise a token straddling the thought boundary."""
+    boundary = _action_boundary(content)
+    try:
+        encoded = tokenizer(content, add_special_tokens=False, return_offsets_mapping=True)
+        ids, spans = encoded['input_ids'], encoded['offset_mapping']
+    except (TypeError, ValueError, KeyError, NotImplementedError) as exc:
+        raise DatasetValidationError('action_only requires tokenizer character offsets') from exc
+    if not ids or len(ids) != len(spans) or completion_ids[:len(ids)] != list(ids):
+        raise DatasetValidationError('action_only completion tokens do not match the chat template')
+    # The tokenizer can combine the closing quote with punctuation of the next
+    # field. Skip the whole mixed token, but require the action key and values.
+    start = next((i for i, (left, _) in enumerate(spans) if left >= boundary), len(ids))
+    if (start == 0 or start == len(ids) or spans[start][0] > boundary + 2
+            or spans[start - 1][1] != spans[start][0] or spans[-1][1] != len(content)
+            or any(not boundary <= left < right <= len(content) for left, right in spans[start:])):
+        raise DatasetValidationError('cannot isolate action_only token boundary')
+    return start
+
+
 def _masked_batch(
     processor: Any,
     row: dict[str, Any],
@@ -335,6 +381,9 @@ def _masked_batch(
         # Loss masking assumes the chat template renders the prompt identically with and without the answer.
         raise ValueError(f"{family.name} chat template: the prompt is not a prefix of the full conversation")
     labels = batch.input_ids.clone()
+    if row.get('sft_supervision') == 'action_only':
+        prompt_length += _action_start(getattr(processor, 'tokenizer', None), row['conversations'][-1]['content'],
+                                       batch.input_ids[0, prompt_length:].tolist())
     labels[:, :prompt_length] = -100
     if getattr(processor, "tokenizer", None) is not None:
         labels[labels == processor.tokenizer.pad_token_id] = -100
@@ -537,6 +586,7 @@ def train(
     cache_preprocessed: bool = False,
     gradient_checkpointing: bool = True,
     shuffle: bool = False,
+    sft_plan: dict[str, Any] | None = None,
     save_every: int | None = None,
     resume_every_updates: int | None = None,
     sampling_temperature: float | None = None,
@@ -653,6 +703,13 @@ def train(
     # for an unchanged policy even when rollouts truncate sampling.
     # Whether history lines carry "-> app". Serving renders the same lines the checkpoint trained on.
     history_outcomes, window = validate_rows(rows, output_format, algorithm)
+    plan = None
+    if sft_plan is not None:
+        if algorithm != 'sft':
+            raise ValueError('sft_plan requires SFT')
+        plan = make_plan(rows, sft_plan, epochs=epochs, batch_size=batch_size,
+                         gradient_accumulation=gradient_accumulation, seed=seed, shuffle=shuffle,
+                         learning_rate=learning_rate)
     if algorithm in POLICY_ALGORITHMS:
         if group_size < 2:
             raise ValueError(f"{algorithm.upper()} requires group_size >= 2")
@@ -686,6 +743,7 @@ def train(
             "mixed_precision": "bf16", "dataset_sha256": _sft_dataset_digest(rows),
             "batch_size": batch_size, "cache_preprocessed": cache_preprocessed,
             "gradient_checkpointing": gradient_checkpointing, "shuffle": shuffle,
+            **({'sft_plan_sha256': plan.summary['sha256'], 'sft_plan_version': plan.summary['version']} if plan else {}),
             **top_layer_options,
         }
         checkpoints = _sft_checkpoints(checkpoint_dir)
@@ -713,9 +771,9 @@ def train(
 
     set_seed(seed)
     accelerator = Accelerator(gradient_accumulation_steps=gradient_accumulation, mixed_precision="bf16")
-    if checkpoint_dir is not None and accelerator.num_processes != 1:
-        # ponytail: rank-local progress needs per-rank metadata before enabling distributed resume.
-        raise ValueError("SFT checkpoint_dir currently requires a single Accelerate process")
+    if (checkpoint_dir is not None or plan is not None) and accelerator.num_processes != 1:
+        # The planner and resume state count one process's update windows.
+        raise ValueError('SFT checkpoint_dir or sft_plan requires a single Accelerate process')
     if batch_size > 1 and accelerator.num_processes != 1:
         # ponytail: distributed tail weighting needs rank-local sample counts before enabling microbatches.
         raise ValueError("batch_size > 1 currently requires a single Accelerate process")
@@ -797,6 +855,13 @@ def train(
     advantages: list[float] = []
     loss_weights: list[float] = []
     entropies: list[float] = []
+    if plan is not None:
+        print(json.dumps({'event': 'sft_plan', **plan.summary}), flush=True)
+    elif algorithm == "sft" and any("sft_weight" in row for row in rows):
+        # Normalize across the dataset, not the microbatch (RSI normally uses batch_size=1).
+        weights = [float(row.get("sft_weight", 1)) for row in rows]
+        mean_weight = math.fsum(weights) / len(weights)
+        loss_weights = [w / mean_weight for w in weights]
     if algorithm in POLICY_ALGORITHMS:
         # Multi-step rollouts carry a per-step advantage; single-step rows are grouped here.
         if all("advantage" in row for row in rows):
@@ -831,9 +896,12 @@ def train(
         old_logprob_seconds = time.monotonic() - before_old_logprob
     remainder = len(dataloader) % gradient_accumulation
     for epoch in range(completed_epochs, epochs):
-        order = list(range(len(rows)))
-        if shuffle:
-            random.Random(f"{seed}:{epoch}").shuffle(order)
+        if plan is not None:
+            order = plan.order[epoch * len(rows):(epoch + 1) * len(rows)]
+        else:
+            order = list(range(len(rows)))
+            if shuffle:
+                random.Random(f"{seed}:{epoch}").shuffle(order)
         skip, epoch_batches = epoch_batches, 0  # Only the first resumed epoch starts part-way.
         for batch_index, indices in enumerate(dataloader):
             # Skipped batches never enter accumulate(): Accelerate's counter restarts with the epoch, and the
@@ -841,6 +909,18 @@ def train(
             if batch_index < skip:
                 continue
             indices = [order[int(index)] for index in indices]
+            current_lr = learning_rate
+            current_top_lr = top_layer_learning_rate
+            batch_weights = [loss_weights[i] for i in indices] if loss_weights else None
+            if plan is not None:
+                # Advance LR only on successful optimizer updates. Sampling follows
+                # consumed windows even if an update was skipped by Accelerate.
+                window_index = epoch * plan.summary['updates_per_epoch'] + batch_index // gradient_accumulation
+                current_lr = plan.rates[updates]
+                current_top_lr = top_layer_learning_rate * (current_lr / learning_rate)
+                for group_index, group in enumerate(optimizer.param_groups):
+                    group['lr'] = current_top_lr if group_index == 1 and top_modules else current_lr
+                batch_weights = plan.weights[len(losses):len(losses) + len(indices)]
             samples = [sample_batch(index) for index in indices]
             batch, labels = samples[0] if len(samples) == 1 else _collate_sft(samples, processor, torch, family=family)
             before_training = time.monotonic()
@@ -851,7 +931,7 @@ def train(
                     outputs = model(**batch, use_cache=False)
                     labels = labels.to(outputs.logits.device)  # The last layers' card when the model is split.
                     if algorithm == "sft":
-                        sample_losses = _sft_sample_losses(torch, outputs.logits, labels)
+                        sample_losses = _sft_sample_losses(torch, outputs.logits, labels, batch_weights)
                         loss = sample_losses.mean()
                     else:
                         completion = labels[..., 1:] != -100
@@ -919,11 +999,18 @@ def train(
             for sample_index, sample_loss in enumerate(batch_losses):
                 losses.append(sample_loss)
                 if on_step is not None:
-                    step_metrics = {"train/loss": sample_loss, "train/learning_rate": learning_rate}
+                    step_metrics = {"train/loss": sample_loss, "train/learning_rate": current_lr}
                     if train_top_layers:
-                        step_metrics["train/top_layer_learning_rate"] = top_layer_learning_rate
+                        step_metrics["train/top_layer_learning_rate"] = current_top_lr
+                    if plan is not None:
+                        step_metrics['train/curriculum_stage'] = plan.stages[window_index]
+                        step_metrics['train/optimizer_step'] = updates
+                        step_metrics['train/progress'] = len(losses) / plan.summary['samples']
+                        step_metrics['train/loss_weight'] = batch_weights[sample_index]
                     if sample_index == len(batch_losses) - 1 and grad_norm is not None and math.isfinite(grad_norm):
                         step_metrics["train/grad_norm"] = grad_norm
+                    if loss_weights:
+                        step_metrics["train/loss_weight"] = loss_weights[indices[sample_index]]
                     if algorithm in POLICY_ALGORITHMS:
                         sample = indices[sample_index]
                         ratio_value = float(ratio[sample_index].detach().cpu())
@@ -931,7 +1018,6 @@ def train(
                         step_metrics["train/ratio"] = ratio_value
                         step_metrics["train/advantage"] = advantages[sample]
                         step_metrics["train/clipped"] = float(clipped[sample_index].detach().cpu())
-                        step_metrics["train/loss_weight"] = loss_weights[sample]
                         if math.isfinite(entropy):
                             step_metrics["train/entropy"] = entropy
                             entropies.append(entropy)
@@ -975,6 +1061,7 @@ def train(
         "cache_preprocessed": cache_preprocessed,
         "gradient_checkpointing": gradient_checkpointing,
         "shuffle": shuffle,
+        **({'sft_plan': plan.summary} if plan else {}),
         "base_model": base_model,
         "finetuning_method": finetuning_method,
         "train_merger_mlp": train_merger_mlp,
@@ -998,7 +1085,7 @@ def train(
     return metrics
 
 
-def _sft_sample_losses(torch: Any, logits: Any, labels: Any) -> Any:
+def _sft_sample_losses(torch: Any, logits: Any, labels: Any, weights: list[float] | None = None) -> Any:
     """Average assistant-token loss independently for each sample, ignoring padding."""
     shifted_labels = labels[..., 1:].contiguous()
     mask = shifted_labels != -100
@@ -1011,7 +1098,8 @@ def _sft_sample_losses(torch: Any, logits: Any, labels: Any) -> Any:
         logits[..., :-1, :][mask], shifted_labels[mask], reduction="none",
     )
     per_sample = torch.zeros(len(counts), device=logits.device, dtype=token_losses.dtype)
-    return per_sample.index_add(0, mask.nonzero()[:, 0], token_losses) / counts
+    losses = per_sample.index_add(0, mask.nonzero()[:, 0], token_losses) / counts
+    return losses if weights is None else losses * losses.new_tensor(weights)
 
 
 def _sample_token_logprobs(torch: Any, logits: Any, labels: Any, temperature: float = 1.0) -> Any:
@@ -1037,6 +1125,8 @@ def main() -> None:
     parser.add_argument("--checkpoint-dir", help="SFT only: save/resume training state; keep only the newest")
     parser.add_argument("--resume-every-updates", type=int,
                         help="SFT with --checkpoint-dir: also save resume state every N optimizer updates")
+    parser.add_argument('--sft-plan', type=Path, help='JSON file with SFT schedule, sampling and weights')
+    parser.add_argument('--preview-plan', action='store_true', help='validate SFT plan and print summary without training')
     parser.add_argument("--learning-rate", type=float, default=1e-5)
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--gradient-accumulation", type=int, default=1)
@@ -1062,7 +1152,19 @@ def main() -> None:
         parser.error("--train-top-layers must be non-negative")
     if args.train_top_layers and (args.algorithm != "sft" or args.finetuning_method != "lora"):
         parser.error("--train-top-layers requires SFT with --finetuning-method lora")
+    if args.algorithm != 'sft' and (args.sft_plan or args.preview_plan):
+        parser.error('--sft-plan and --preview-plan require SFT')
+    plan_config = json.loads(args.sft_plan.read_bytes()) if args.sft_plan else None
+    if args.sft_plan and not isinstance(plan_config, dict):
+        parser.error('--sft-plan requires a JSON object')
     rows = load_dataset(args.dataset)
+    if args.preview_plan:
+        validate_rows(rows, args.output_format, 'sft')
+        preview = make_plan(rows, plan_config or {}, epochs=args.epochs, batch_size=args.batch_size,
+                            gradient_accumulation=args.gradient_accumulation, learning_rate=args.learning_rate,
+                            shuffle=args.shuffle, seed=args.seed)
+        print(json.dumps(preview.summary, sort_keys=True))
+        return
     metrics = train(
         args.algorithm,
         args.base_model,
@@ -1084,6 +1186,7 @@ def main() -> None:
         cache_preprocessed=args.cache_preprocessed,
         gradient_checkpointing=args.gradient_checkpointing,
         shuffle=args.shuffle,
+        **({'sft_plan': plan_config} if plan_config is not None else {}),
     )
     print(json.dumps(metrics, sort_keys=True))
 

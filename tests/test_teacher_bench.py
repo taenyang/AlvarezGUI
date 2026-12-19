@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("TEACHER_API_KEY", "test")
 os.environ.setdefault("TEACHER_GATEWAY", "http://gateway.test")
 
-from scripts.teacher_bench import MAX_MISTAKES, no_effect, palette_selection  # noqa: E402
+from scripts.teacher_bench import no_effect, palette_selection  # noqa: E402
 
 
 class NoEffectTest(unittest.TestCase):
@@ -39,11 +39,337 @@ class NoEffectTest(unittest.TestCase):
         self.assertFalse(palette_selection("BrowserDraw", out.getvalue(), {**action, "x": 200}))
         self.assertFalse(palette_selection("BrowserDraw", out.getvalue(), {"type": "swipe"}))
 
-    def test_mistake_budget_matches_the_audit(self):
-        self.assertEqual(MAX_MISTAKES, 1)
+
+class InterventionTest(unittest.TestCase):
+    def test_review_requires_explicit_disagreement_and_evidence(self):
+        from alvarezgui.rsi_correction import review
+        proposed = {"thought": "Read", "type": "tap", "x": 1, "y": 2}
+        self.assertEqual(review('{"decision":"accept","steps_needed":2}', proposed, "goal", remaining=2)[0], "student")
+        self.assertEqual(review('{"decision":"uncertain"}', proposed, "goal", remaining=2)[0], "uncertain")
+        fix = dict(decision="correct", steps_needed=2, thought="Return", evidence="This is the wrong page", action={"type": "back"})
+        self.assertEqual(review(json.dumps(fix), proposed, "goal", remaining=3)[0], "correction")
+        self.assertEqual(review(json.dumps(fix), proposed, "goal", remaining=3)[1]["error_type"], "other")
+        labeled = dict(fix, error_type="wrong_navigation")
+        self.assertEqual(review(json.dumps(labeled), proposed, "goal", remaining=3)[1]["error_type"], "wrong_navigation")
+        with self.assertRaisesRegex(ValueError, "error_type"):
+            review(json.dumps(dict(fix, error_type="invented")), proposed, "goal", remaining=3)
+        for bad in (dict(fix, evidence=""), dict(fix, action={"type": "tap", "x": 1, "y": 2}),
+                    dict(fix, decision="unknown"), dict(fix, mistake=True), dict(fix, action={"type": "unknown"})):
+            with self.assertRaises(ValueError):
+                review(json.dumps(bad), proposed, "goal", remaining=3)
+
+    def test_review_checks_whole_route_including_terminate(self):
+        from alvarezgui.rsi_correction import review
+        proposal = {"thought": "Open", "type": "home"}
+        def decide(remaining, **fields):
+            return review(json.dumps({"decision": "accept", **fields}), proposal, "goal", remaining=remaining)
+        for n in (None, True, 1, 2.5):
+            with self.assertRaises(ValueError):
+                decide(2, steps_needed=n)
+        self.assertEqual(decide(2, steps_needed=3)[0], "uncertain")
+        fix = dict(decision="correct", thought="Return", evidence="Need back and save first",
+                   action={"type": "back"}, error_type="budget_planning")
+        self.assertEqual(decide(2, steps_needed=3, **fix)[0], "uncertain")
+        self.assertEqual(decide(3, steps_needed=3, **fix)[1]["steps_needed"], 3)
+        fix["action"] = {"type": "terminate", "reason": "done"}
+        self.assertEqual(decide(1, steps_needed=1, **fix)[0], "correction")
+        with self.assertRaises(ValueError):
+            decide(2, steps_needed=2, **fix)
+
+    def test_vlc_spinner_requires_known_toolbar_two_rings_and_unchanged_body(self):
+        import hashlib
+        from PIL import Image, ImageDraw
+        from scripts import teach_android_world as teach
+        def png(angle, spot=None):
+            im = Image.new('RGBA', (1080, 2400), 'white')
+            if angle is not None:
+                ImageDraw.Draw(im).arc((515, 301, 564, 349), angle, angle + 90, (255, 97, 10), width=4)
+            if spot:
+                im.putpixel(spot, (255, 97, 10, 255))
+            data = io.BytesIO()
+            im.save(data, 'PNG')
+            return data.getvalue()
+        a, b = png(0), png(180, (72, 24))
+        task = 'VlcCreateTwoPlaylists'
+        self.assertFalse(teach.matches_review(task, a, b))
+        toolbar = hashlib.sha256(b'\xff' * (1080 * 208 * 3)).hexdigest()
+        with patch('alvarezgui.teacher_capture._VLC_TOOLBAR', toolbar):
+            self.assertTrue(teach.matches_review(task, a, b))
+            self.assertFalse(teach.matches_review('SystemCopyToClipboard', a, b))
+            for changed in (png(None), png(90, (540, 325)), png(90, (540, 1200))):
+                self.assertFalse(teach.matches_review(task, a, changed))
+
+    def test_reserved_seed_and_wrong_model_blocked(self):
+        from alvarezgui.model import ModelError
+        from alvarezgui.rsi_correction import propose
+        svc = Mock()
+        for seed in (200, 1000000, 1501, -1):
+            with self.assertRaises(ValueError):
+                propose(svc, "base", seed, "goal", b"png", [])
+        svc.infer.assert_not_called()
+        with self.assertRaises(ModelError):
+            propose(svc, "base", 7, "goal", b"png", [])
+
+    def test_only_status_clock_may_change_for_time_independent_intervention(self):
+        from scripts.teach_android_world import matches_review
+        from PIL import Image
+        def png(x, y, size=(1080, 2400)):
+            im = Image.new('RGBA', size, 'white')
+            im.putpixel((x, y), (0, 0, 0, 255))
+            data = io.BytesIO()
+            im.save(data, 'PNG')
+            return data.getvalue()
+        original, tick = png(96, 17), png(100, 30)
+        self.assertTrue(matches_review('MarkorChangeNoteContent', original, tick))
+        self.assertFalse(matches_review('SimpleCalendarAddOneEvent', original, tick))
+        self.assertFalse(matches_review('MarkorChangeNoteContent', original, png(100, 50)))
+        self.assertFalse(matches_review('SystemCopyToClipboard', original, png(42, 304)))
+        self.assertFalse(matches_review('VlcCreateTwoPlaylists', original, png(96, 17, (540, 1200))))
+
+    def test_same_vm_takeover_through_recorder_build_and_replay(self):
+        import base64
+        import sys
+        from PIL import Image
+        from scripts import teacher_bench as bench, teach_android_world as teach
+        from alvarezgui.model import InferenceResponse
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "scripts"), *sys.path]):
+            import rsi_round as r
+            from rsi_replay import ReplayPool
+        task, goal, version = "VlcCreatePlaylist", "Create playlist", "base"
+        eid = f"{task}:7"
+        tap = {"type": "tap", "x": 100, "y": 50}
+        fix = {"type": "tap", "x": 300, "y": 200}
+        stop = {"type": "terminate", "reason": "done"}
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            screens = [out / f"frame{i}.png" for i in range(3)]
+            for i, screen in enumerate(screens):
+                Image.new("RGB", (10, 10), (i, 0, 0)).save(screen)
+            # The first reviewed frame goes stale. It must be re-proposed without history.
+            events = [{"event": "ready", "instruction": goal}]
+            for i, action in [(0, None), (0, tap), (1, fix), (2, stop)]:
+                events.append({"event": "look", "frame": str(screens[i]), "step": i})
+                events.append({"event": "stale_frame"} if not action else
+                              {"event": "step", "action": action, "invalid": False, "done": action == stop})
+            events.append({"event": "finished", "solved": True})
+            proc = Mock()
+            commands = []
+            def write(b):
+                commands.append(b.decode())
+                return len(b)
+            proc.stdin.write.side_effect = write
+            service = Mock()
+            def infer(request):
+                act = dict(tap, thought="Open  list") if not request.history else dict(stop, thought="premature finish")
+                return InferenceResponse(request_id=request.request_id, model_version=version, action=act,
+                                         output_format="thought-action-v1", raw_output=json.dumps(act), latency_ms=1)
+            service.infer.side_effect = infer
+            replies = [{"decision": "accept", "steps_needed": 3}, {"decision": "accept", "steps_needed": 3},
+                       {"decision": "correct", "steps_needed": 2, "action": fix, "thought": "Save playlist", "evidence": "Save is pending"},
+                       {"thought": "Playlist saved", "action": stop}]
+            with patch.object(bench.subprocess, "Popen", return_value=proc), patch.object(bench.os, "set_blocking"), \
+                 patch.object(bench, "recorder_events", return_value=iter(events)), patch.object(bench.time, "sleep"), \
+                 patch.object(bench, "ask", side_effect=[(json.dumps(a), {}) for a in replies]) as ask:
+                result = bench.episode("gpt-test", task, 7, out, 28, out / "log", student=(version, service))
+            self.assertEqual((result["solved"], result["correction_step"], result["steps"]), (True, 1, 3))
+            self.assertEqual(service.infer.call_count, 3)
+            for i, call in enumerate(service.infer.call_args_list):
+                request = call.args[0]
+                self.assertEqual(base64.b64decode(request.image_uri.split(",")[1]), ask.call_args_list[i].args[2])
+                self.assertEqual(request.history, [] if i < 2 else [dict(tap, thought="Open  list")])
+            self.assertNotIn("premature finish", ask.call_args_list[-1].args[1])
+            runtime = Mock(spec=teach.FirecrackerAndroidRuntime)
+            runtime.config = Namespace(state_dir=out)
+            runtime.initialize_task.return_value = {"instruction": goal}
+            runtime.observe.side_effect = [{"image_uri": screens[i].as_uri()} for i in (0, 1, 0, 0, 1, 1, 2, 2, 2)]
+            runtime.execute.side_effect = [{"done": done, "reward": {"total": int(done), "success": done}}
+                                           for done in (False, False, True)]
+            with patch.object(teach, "runtime_from_settings", return_value=runtime), patch.object(teach, "Settings"), \
+                 patch.object(teach, "default_instruction", return_value=goal), patch.object(teach.signal, "signal"), \
+                 patch.object(teach.sys, "stdin", io.StringIO(''.join(commands))), patch.object(teach, "emit") as emit:
+                args = Namespace(env_file=out, rootfs=None, task=task, seed=7, out=out, commands=Path("-"), resume=False)
+                self.assertEqual(teach.main(args), 0)
+            self.assertIn("stale_frame", [c.kwargs["event"] for c in emit.call_args_list])
+            self.assertEqual([c.args[1] for c in runtime.execute.call_args_list], [tap, fix, stop])
+            runtime.create.assert_called_once()
+            raw = r.load(out)
+            rows, drops = r.raw_examples(raw, {}, {task}, interventions={eid: (version, "gpt-test")})
+            self.assertFalse(drops)
+            train = rows[eid]
+            self.assertEqual([a["step_id"] for a in train], [1, 2])
+            self.assertEqual([a.get("sft_weight", 1) for a in train], [2, 1])
+            self.assertEqual(train[0]["history"], [dict(tap, thought="Open  list")])
+            self.assertNotIn("premature finish", json.dumps(train))
+            self.assertNotIn("Save is pending", json.dumps(train))
+            replay = ReplayPool()
+            replay.add("raw", [dict(t, source="gpt-teacher") for t in train], {
+                "selection": "raw-v1", "corrections": {eid: {"step_id": 1}},
+                "added": [{"episode_id": eid, "mistakes": [], "student_prefix_steps": 1}]})
+            sampled, _ = replay.sample("next")
+            self.assertEqual(len(sampled), 2)
+            self.assertTrue(all("sft_weight" not in row for row in sampled))
 
 
 class RecorderProtocolTest(unittest.TestCase):
+    def test_normal_teacher_reasks_for_conflicting_wait_and_stale_frame(self):
+        import hashlib
+        from scripts import teacher_bench as bench
+        from alvarezgui.teacher_capture import note_flags
+        wait = {'type': 'wait', 'duration_ms': 1500}
+        self.assertEqual(note_flags('Page loading. Wait before tapping.', wait), [])
+        self.assertEqual(note_flags('The page is open.', wait), ['wait_intent_unclear'])
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            picture = out / 'look.png'
+            picture.write_bytes(b'original')
+            look = dict(event='look', step=0, frame=str(picture))
+            events = [dict(event='ready', instruction='goal'), look, look, dict(event='stale_frame'), look,
+                      dict(event='step', done=True, invalid=False), dict(event='finished', solved=True)]
+            replies = [dict(thought='Form ready; tap Save.', action=wait),
+                       dict(thought='Go back.', action={'type': 'back'}),
+                       dict(thought='Finished.', action={'type': 'terminate', 'reason': 'done'})]
+            proc = Mock()
+            proc.stdin.write.side_effect = len
+            with patch.object(bench.subprocess, 'Popen', return_value=proc) as spawn, patch.object(bench.os, 'set_blocking'), \
+                 patch.object(bench, 'recorder_events', return_value=iter(events)), \
+                 patch.object(bench, 'ask', side_effect=[(json.dumps(item), {}) for item in replies]):
+                result = bench.episode('test', 'VlcCreatePlaylist', 7, out, 1, out / 'log')
+            self.assertIn('--require-capture', spawn.call_args.args[0])
+            self.assertTrue(result['solved'])
+            self.assertEqual((result['steps'], result['note_conflicts'], result['stale_frames']), (1, 1, 1))
+            commands = [json.loads(c.args[0]) for c in proc.stdin.write.call_args_list if c.args[0].startswith(b'{')]
+            self.assertEqual([c['action']['type'] for c in commands], ['back', 'terminate'])
+            for cmd in commands:
+                self.assertEqual(cmd['input_step'], 0)
+                self.assertEqual(cmd['input_sha256'], hashlib.sha256(b'original').hexdigest())
+
+    def test_unchanged_markor_newline_is_not_automatically_a_mistake(self):
+        from scripts import teacher_bench as bench
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            picture = out / 'look.png'
+            picture.write_bytes(b'unchanged')
+            look = dict(event='look', step=0, frame=str(picture))
+            events = [dict(event='ready', instruction='goal'), look, dict(event='step', invalid=False, done=False),
+                      dict(look, step=1), dict(event='step', invalid=False, done=True), dict(event='finished', solved=True)]
+            replies = [dict(thought='Add a blank line.', action={'type': 'enter'}),
+                       dict(thought='Saved.', action={'type': 'terminate', 'reason': 'done'})]
+            proc = Mock()
+            proc.stdin.write.side_effect = len
+            with patch.object(bench.subprocess, 'Popen', return_value=proc), patch.object(bench.os, 'set_blocking'), \
+                 patch.object(bench, 'recorder_events', return_value=iter(events)), patch.object(bench.time, 'sleep'), \
+                 patch.object(bench, 'ask', side_effect=[(json.dumps(item), {}) for item in replies]):
+                result = bench.episode('test', 'MarkorMergeNotes', 7, out, 2, out / 'log')
+            self.assertTrue(result['solved'])
+            self.assertEqual(result['mistakes'], 0)
+
+    def test_ordinary_capture_binds_original_and_rechecks_execution_before_export(self):
+        import hashlib
+        import sys
+        from PIL import Image
+        from scripts import teach_android_world as teach
+        with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1] / 'scripts'), *sys.path]):
+            from build_teacher_dataset import build, load
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            task = 'VlcCreateTwoPlaylists'
+            screens = []
+            for i, point in enumerate(((90, 24), (90, 1200), (95, 24))):
+                im = Image.new('RGBA', (1080, 2400), 'white')
+                im.putpixel(point, (0, 0, 0, 255))
+                path = out / f'screen{i}.png'
+                im.save(path)
+                screens.append(path)
+            digest = hashlib.sha256(screens[0].read_bytes()).hexdigest()
+            command = dict(thought='Both playlists saved.', action={'type': 'terminate', 'reason': 'done'},
+                           input_step=0, input_sha256=digest)
+            lines = []
+            for cmd in [dict(command, input_step=1), dict(command, input_sha256='bad'), command, command, command]:
+                lines.extend(['look', json.dumps(cmd)])
+            runtime = Mock(spec=teach.FirecrackerAndroidRuntime)
+            runtime.config = Namespace(state_dir=out)
+            runtime.initialize_task.return_value = {'instruction': 'Create playlists'}
+            runtime.observe.side_effect = [dict(image_uri=screens[i].as_uri(), foreground_package='changed' if j == 7 else 'app')
+                                           for j, i in enumerate((0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 2))]
+            runtime.execute.return_value = dict(done=True, reward={'total': 1, 'success': True})
+            args = Namespace(env_file=out, rootfs=None, task=task, seed=7, out=out, commands=Path('-'),
+                             resume=False, require_capture=True)
+            with patch.object(teach, 'runtime_from_settings', return_value=runtime), patch.object(teach, 'Settings'), \
+                 patch.object(teach, 'default_instruction', return_value='goal'), patch.object(teach.signal, 'signal'), \
+                 patch.object(teach.sys, 'stdin', io.StringIO('\n'.join(lines))), patch.object(teach, 'emit') as emit:
+                self.assertEqual(teach.main(args), 0)
+            self.assertEqual(sum(c.kwargs['event'] == 'stale_frame' for c in emit.call_args_list), 4)
+            runtime.execute.assert_called_once()
+            raw = load(out)
+            row = raw[task + ':7'][0]
+            original = Path(row['image'])
+            execution = original.with_suffix('.execution.png')
+            self.assertEqual(original.read_bytes(), screens[0].read_bytes())
+            self.assertEqual(execution.read_bytes(), screens[2].read_bytes())
+            self.assertEqual(row['capture']['match'], 'review_match')
+            plain, rich, _ = build(raw, 8, False)
+            self.assertNotIn('capture', plain[0])
+            self.assertNotIn('capture', rich[0])
+            execution.write_bytes(screens[1].read_bytes())
+            with self.assertRaisesRegex(ValueError, 'execution frame mismatch'):
+                build(raw, 8, False)
+            row['capture']['execution_sha256'] = hashlib.sha256(execution.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(ValueError, 'unverified execution'):
+                build(raw, 8, False)
+            original.write_bytes(screens[1].read_bytes())
+            with self.assertRaisesRegex(ValueError, 'teacher input frame mismatch'):
+                build(raw, 8, False)
+
+    def test_sms_retry_restores_observed_image_when_second_capture_matches_exactly(self):
+        import hashlib
+        from PIL import Image
+        from scripts import teach_android_world as teach
+        from alvarezgui.teacher_capture import verify_captures
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original, blink = root/'original.png', root/'blink.png'
+            Image.new('RGB', (12, 20), 'white').save(original)
+            Image.new('RGB', (12, 20), 'black').save(blink)
+            digest = hashlib.sha256(original.read_bytes()).hexdigest()
+            command = dict(input_sha256=digest, input_step=0, thought='Message sent.',
+                           action={'type': 'terminate', 'reason': 'done'})
+            lease = Mock(sandbox='teacher', init={'instruction':'Send the message'})
+            observation = dict(image_uri=original.as_uri(), foreground_package='sms')
+            lease.look.return_value = observation
+            lease.observe.side_effect = [dict(observation, image_uri=blink.as_uri()), observation, observation]
+            lease.execute.return_value = dict(done=True, reward=dict(total=1, success=True))
+            args = Namespace(task='SimpleSmsSend', seed=7, out=root, rootfs=None, env_file=root,
+                             resume=False, commands=Path('-'), require_capture=True)
+            with patch.object(teach, 'TeacherLease', return_value=lease), patch.object(teach, 'Settings'), \
+                    patch.object(teach.time, 'sleep'), patch.object(teach.signal, 'signal'), patch.object(teach, 'emit'), \
+                    patch.object(teach.sys, 'stdin', io.StringIO('look\n' + json.dumps(command) + '\n')):
+                self.assertEqual(teach.main(args), 0)
+            lease.execute.assert_called_once()
+            row = json.loads((root/'SimpleSmsSend-7/trajectory.jsonl').read_text())
+            self.assertEqual(row['capture']['match'], 'exact')
+            self.assertEqual(Path(row['image']).read_bytes(), original.read_bytes())
+            verify_captures([row])
+
+    def test_audio_stop_exception_never_relaxes_intervention_or_other_controls(self):
+        import hashlib
+        from PIL import Image
+        from alvarezgui import teacher_capture as capture
+        def png(point):
+            image = Image.new('RGB', (1080, 2400), 'white')
+            image.putpixel(point, (1, 2, 3))
+            buf = io.BytesIO()
+            image.save(buf, 'PNG')
+            return buf.getvalue()
+        a, b = png((500, 700)), png((500, 1660))
+        task, tap = 'AudioRecorderRecordAudio', dict(type='tap', x=687, y=884)
+        self.assertIsNone(capture.match_capture(task, a, b, tap, intervention=False))
+        controls = hashlib.sha256(b'\xff' * (1080 * 330 * 3)).hexdigest()
+        with patch.object(capture, '_AUDIO_CONTROLS', controls):
+            self.assertEqual(capture.match_capture(task, a, b, tap, intervention=False), 'audio_stop')
+            self.assertIsNone(capture.match_capture(task, a, b, tap, intervention=True))
+            self.assertIsNone(capture.match_capture(task, a, b, dict(tap, x=500), intervention=False))
+            self.assertIsNone(capture.match_capture(task, a, png((100, 300)), tap, intervention=False))
+
     def test_partial_line_times_out_and_buffered_lines_are_not_lost(self):
         from scripts import teacher_bench as bench
         reader, writer = os.pipe()
@@ -82,6 +408,35 @@ class RecorderProtocolTest(unittest.TestCase):
             self.assertIsNone(teach.observe(runtime, "vm", attempts=2))
             self.assertIsNone(teach.observe(runtime, "vm", attempts=1, optional=True))
             emit.assert_called_once_with(event="observe_failed", attempt=2, error="screen down")
+
+    def test_boundary_probe_requires_termination_or_marks_slip(self):
+        from scripts import teacher_bench as bench
+        swipe = {"type": "swipe", "x1": 500, "x2": 500, "y1": 900, "y2": 100}
+        answer = {"type": "terminate", "reason": "done", "answer": "3"}
+        for repeat in (False, True):
+            with self.subTest(repeat=repeat), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                (out / "first").write_bytes(b"first")
+                (out / "last").write_bytes(b"last")
+                look = {"event": "look", "frame": str(out / "last")}
+                step = {"event": "step", "done": False, "invalid": False}
+                events = [{"event": "ready", "instruction": "Count"}, dict(look, frame=str(out / "first")),
+                          step, look, step, look]
+                actions = [swipe, swipe]
+                if repeat:
+                    events.extend([{"event": "mistake"}, look])
+                    actions.append(swipe)
+                events.extend([dict(step, done=True), {"event": "finished", "solved": True}])
+                actions.append(answer)
+                proc = Mock()
+                proc.stdin.write.side_effect = len
+                with patch.object(bench.subprocess, "Popen", return_value=proc), patch.object(bench.os, "set_blocking"), \
+                     patch.object(bench, "recorder_events", return_value=iter(events)), patch.object(bench.time, "sleep"), \
+                     patch.object(bench, "ask", side_effect=[(json.dumps({"action": a}), {}) for a in actions]):
+                    result = bench.episode("test", "NotesTodoItemCount", 17, out, 4, out / "log")
+                self.assertTrue(result["solved"])
+                self.assertEqual(result["mistakes"], int(repeat))
+                self.assertEqual(result["steps"], 3)
 
     def test_bench_recovers_from_silent_and_failed_recorders(self):
         import subprocess

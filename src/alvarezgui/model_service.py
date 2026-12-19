@@ -331,7 +331,8 @@ class PolicyModelService:
             history = recent(request.history, policy["history_steps"])
             content.append({"type": "text",
                             "text": policy_instruction(request.instruction, output_format, history, request.hint,
-                                                      history_outcomes=policy["history_outcomes"])})
+                                                      history_outcomes=policy["history_outcomes"],
+                                                      base_model=not policy["trained"])})
             messages = [{"role": "user", "content": content}]
             if request.max_tokens is None:
                 request = request.model_copy(

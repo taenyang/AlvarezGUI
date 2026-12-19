@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from alvarezgui.action import COORDINATE_SCALE, validate_action
@@ -68,7 +69,8 @@ POLICY_SUFFIXES = {
         '{"type":"swipe","x1":integer,"y1":integer,"x2":integer,"y2":integer,"duration_ms":integer}, '
         '{"type":"scroll","x":integer,"y":integer,"dy":integer}, {"type":"text","text":"..."}, '
         '{"type":"hotkey","keys":["ctrl","s"]}, {"type":"enter"}, '
-        '{"type":"wait","duration_ms":integer}, or {"type":"terminate","reason":"..."}. '
+        '{"type":"wait","duration_ms":integer}, {"type":"infeasible"}, or {"type":"terminate","reason":"..."}. '
+        "Use infeasible only if the task is impossible, not when finished or unsure. "
         "tap is a left click, swipe drags with the left button, and scroll dy counts wheel notches (positive scrolls down). "
         "Never output a key named action, an action list, parentheses, Markdown, or explanation."
     ),
@@ -81,7 +83,9 @@ POLICY_SUFFIXES = {
         '{"thought":"...","type":"swipe","x1":integer,"y1":integer,"x2":integer,"y2":integer,"duration_ms":integer}, '
         '{"thought":"...","type":"scroll","x":integer,"y":integer,"dy":integer}, {"thought":"...","type":"text","text":"..."}, '
         '{"thought":"...","type":"hotkey","keys":["ctrl","s"]}, {"thought":"...","type":"enter"}, '
-        '{"thought":"...","type":"wait","duration_ms":integer}, or {"thought":"...","type":"terminate","reason":"..."}. '
+        '{"thought":"...","type":"wait","duration_ms":integer}, {"thought":"...","type":"infeasible"}, '
+        'or {"thought":"...","type":"terminate","reason":"..."}. '
+        "Use infeasible only if the task is impossible, not when finished or unsure. "
         "tap is a left click, swipe drags with the left button, and scroll dy counts wheel notches (positive scrolls down). "
         "Never output a key named action, an action list, parentheses, Markdown, or text outside the JSON."
     ),
@@ -122,6 +126,16 @@ def format_history_action(action: dict[str, Any], history_outcomes: bool = False
     return rendered
 
 
+def _desktop_example(output_format: str, kind: str = 'tap') -> str:
+    example: dict[str, Any] = {'thought': 'Select the target.'} if output_format in THOUGHT_FORMATS else {}
+    example['type'] = kind
+    if kind == 'swipe':
+        example.update(x1=320, y1=640, x2=520, y2=400, duration_ms=500)
+    else:
+        example.update(x=320, y=640)
+    return json.dumps(example, separators=(',', ':'))
+
+
 def retry_hint(raw_output: str, output_format: str = "action-v1") -> str:
     """Tell the model what was wrong with its rejected output, so a retry is not the same greedy output.
 
@@ -138,6 +152,16 @@ def retry_hint(raw_output: str, output_format: str = "action-v1") -> str:
         parse_policy_output(raw_output or "", output_format)
     except (ValueError, TypeError) as exc:
         fault = str(exc)[:120]
+    if FORMAT_ACTION_SPACES.get(output_format) == 'desktop' and fault:
+        # Identify the action for a syntax hint only. Never infer missing values
+        # or turn a rejected prediction into an executable action.
+        match = re.search(r'"type"\s*:\s*"(tap|double_click|right_click|swipe)"', raw_output or '')
+        if match:
+            kind = match[1]
+            keys = '"x1", "y1", "x2", "y2"' if kind == 'swipe' else '"x", "y"'
+            return (f'\nYour previous reply was rejected ({fault}). Write each of {keys} exactly once '
+                    f'with unquoted integer values. Example syntax only: {_desktop_example(output_format, kind)}. '
+                    'Use actual target coordinates. Return one JSON object.')[:400]
     preview = (raw_output or "")[-160:]
     return ("\nYour previous reply was rejected" + (f" ({fault})" if fault else "") +
             f". It ended with: {preview!r}. Reply with one corrected JSON object and nothing else.")[:400]
@@ -145,7 +169,7 @@ def retry_hint(raw_output: str, output_format: str = "action-v1") -> str:
 
 def policy_instruction(instruction: str, output_format: str = "action-v1",
                        history: list[dict[str, Any]] | None = None, hint: str | None = None,
-                       history_outcomes: bool = False) -> str:
+                       history_outcomes: bool = False, *, base_model: bool = False) -> str:
     """The exact user prompt: the task, then (if any) this episode's previous actions, then the schema.
 
     Without history and hint the prompt is unchanged, so checkpoints trained before them keep their prompts.
@@ -158,7 +182,13 @@ def policy_instruction(instruction: str, output_format: str = "action-v1",
         past = "Previous actions in this task, oldest first:\n" + "".join(
             f"{format_history_action(action, history_outcomes, FORMAT_ACTION_SPACES[output_format])}\n"
             for action in history)
-    return f"{instruction}\n{past}{POLICY_SUFFIXES[output_format]}{hint or ''}"
+    suffix = POLICY_SUFFIXES[output_format]
+    if base_model and FORMAT_ACTION_SPACES[output_format] == 'desktop':
+        # Preserve the byte-exact protocol of training rows and existing checkpoints.
+        suffix += ('\nIf the requested app is still opening, wait rather than reporting infeasible. '
+                   'For clicks, include both "x" and "y" as separate keys with unquoted integers. '
+                   f'Example syntax only: {_desktop_example(output_format)}. Use the actual target coordinates.')
+    return f"{instruction}\n{past}{suffix}{hint or ''}"
 
 
 def policy_history_outcomes(policy: dict[str, Any]) -> bool:

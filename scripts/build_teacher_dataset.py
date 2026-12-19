@@ -30,6 +30,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from alvarezgui.node_agent.android_world_tasks import validate_teacher_action
+from alvarezgui.teacher_capture import verify_captures
 from alvarezgui.policy_output import MAX_HISTORY, THOUGHT_MAX_WORDS, parse_policy_output, policy_instruction
 
 
@@ -60,7 +61,7 @@ def load(teacher_dir: Path) -> dict[str, list[dict]]:
 
 
 def build(episodes: dict[str, list[dict]], steps: int, allow_unfinished: bool,
-          max_episode_steps: int | None = None, max_task_rows: int | None = None
+          max_episode_steps: int | None = None, max_task_rows: int | None = None, *, preserve_thought: bool = False
           ) -> tuple[list[dict], list[dict], dict]:
     if not 1 <= steps <= MAX_HISTORY:
         raise ValueError(f"--steps must be in 1..{MAX_HISTORY}")
@@ -68,6 +69,7 @@ def build(episodes: dict[str, list[dict]], steps: int, allow_unfinished: bool,
         raise ValueError("--max-episode-steps must be positive")
     if max_task_rows is not None and max_task_rows < 1:
         raise ValueError("--max-task-rows must be positive")
+    normalize = str if preserve_thought else fold
     action_rows: list[dict] = []
     thought_rows: list[dict] = []
     task_rows: defaultdict[str, int] = defaultdict(int)
@@ -76,8 +78,12 @@ def build(episodes: dict[str, list[dict]], steps: int, allow_unfinished: bool,
               "correction_rows": 0, "history_steps": steps,
               "max_episode_steps": max_episode_steps, "max_task_rows": max_task_rows}
 
+    def supervised(row):
+        return not row.get("mistake") and (row.get("intervention") or {}).get("actor") != "student"
+
     for members in episodes.values():
-        targets = [row for row in members if not row.get("mistake")]
+        verify_captures(members)
+        targets = [row for row in members if supervised(row)]
         if not targets:
             continue
         last = json.loads(targets[-1]["conversations"][-1]["content"])
@@ -94,13 +100,15 @@ def build(episodes: dict[str, list[dict]], steps: int, allow_unfinished: bool,
             continue
         task_rows[task] += len(targets)
         report["episodes"] += 1
-        report["mistake_rows"] += sum(1 for row in members if row.get("mistake"))
+        report["mistake_rows"] += sum(bool(row.get("mistake")) for row in members)
+        report["student_rows"] = report.get("student_rows", 0) + sum(
+            (row.get("intervention") or {}).get("actor") == "student" for row in members)
 
         # History spans every step that really happened, mistakes included: that is the screen state a
         # policy lands in after a wrong tap, and the reason the correction row is worth training on.
         actions = [json.loads(row["conversations"][-1]["content"]) for row in members]
         for index, row in enumerate(members):
-            if row.get("mistake"):
+            if not supervised(row):
                 continue
             if row.get("corrects_step") is not None:
                 report["correction_rows"] += 1
@@ -111,9 +119,9 @@ def build(episodes: dict[str, list[dict]], steps: int, allow_unfinished: bool,
                 raise ValueError(f"{row['id']}: {exc}") from exc
             window = range(max(0, index - steps), index)
             plain = [actions[i] for i in window]
-            rich = [{**actions[i], **({"thought": fold(members[i]["thought"].strip())}
+            rich = [{**actions[i], **({"thought": normalize(members[i]["thought"].strip())}
                                       if (members[i].get("thought") or "").strip() else {})} for i in window]
-            thought = fold((row.get("thought") or "").strip())
+            thought = normalize((row.get("thought") or "").strip())
             if len(thought.split()) > THOUGHT_MAX_WORDS:  # The prompt promises a short thought; so must the targets.
                 raise ValueError(f"{row['id']}: thought exceeds {THOUGHT_MAX_WORDS} words")
             for out, fmt, history, content in (
@@ -124,8 +132,9 @@ def build(episodes: dict[str, list[dict]], steps: int, allow_unfinished: bool,
                     continue
                 text = json.dumps(content, separators=(",", ":"), ensure_ascii=False)
                 parse_policy_output(text, fmt)  # Never write a row serving would reject.
-                out.append({key: value for key, value in row.items() if key not in ("mistake", "corrects_step")}
+                out.append({key: value for key, value in row.items() if key not in ("mistake", "corrects_step", "intervention", "capture", "sft_weight", "foreground_package", "episode_uid")}
                            | {"output_format": fmt, "instruction": instruction, "history": history,
+                              **({"thought": thought} if fmt == "thought-action-v1" else {}),
                               "history_steps": steps,
                               "conversations": [
                                   {"role": "user", "content": policy_instruction(instruction, fmt, history)},
