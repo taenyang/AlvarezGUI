@@ -288,6 +288,104 @@ class PolicyModelServiceTest(unittest.TestCase):
                                   {"image_uri": "memory://s"}, "s", "l")
         self.assertEqual(consumer.model_service.infer.call_count, 1)
 
+    def test_osworld_budget_scores_last_real_action_once_without_an_extra_step(self):
+        from alvarezgui.consumer import Consumer
+        from alvarezgui.node_agent.osworld import OsworldRuntime
+
+        consumer = Consumer.__new__(Consumer)
+        consumer.runtime = Mock(spec=OsworldRuntime)
+        consumer.lease_ttl = None
+        context = dict(status='RUNNING_ENV', task_type='osworld', current_step=14, max_steps=15, policy_version='v')
+        action = {'type': 'hotkey', 'keys': ['ctrl', 's']}
+        consumer._next_action = Mock(return_value=(action, {'latency_ms': 23}))
+        consumer.runtime.execute.return_value = {'done': False, 'reward': {'total': 0}}
+        grade = {'done': True, 'reward': {'total': 0.75, 'success': False, 'termination_reason': 'max_steps'}}
+        consumer.runtime.finish_at_step_limit.return_value = grade
+        consumer._final_observation = Mock(return_value={'screen_hash': 'last'})
+        consumer._upload_observation = lambda obs, sid: obs
+        consumer._destroy = Mock()
+        recorded = []
+        def store(method, *args):
+            if method == 'get_execution_context':
+                return context
+            if method == 'record_step':
+                recorded.append(args)
+            return True
+        consumer._store_call = store
+        consumer._run_episode('t', 'e', 's', 'l')
+        consumer.runtime.execute.assert_called_once_with('s', action)
+        consumer.runtime.finish_at_step_limit.assert_called_once_with('s')
+        consumer._destroy.assert_called_once_with('s')
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0][2], 14)
+        self.assertEqual(recorded[0][4:7], (action, grade['reward'], True))
+        self.assertEqual(recorded[0][8:], ({'latency_ms': 23}, {'screen_hash': 'last'}))
+        # A real terminal action on the last step has already run postconfig.
+        consumer._next_action.return_value = ({'type': 'terminate'}, None)
+        consumer.runtime.execute.return_value = {'done': True, 'reward': {'total': 1}}
+        consumer._run_episode('t', 'e', 's', 'l')
+        consumer.runtime.finish_at_step_limit.assert_called_once()
+        # An invalid reply is not a final action and must not trigger scoring.
+        consumer._next_action.side_effect = InvalidActionOutputError('invalid desktop-action-v1 output')
+        with self.assertRaises(InvalidActionOutputError):
+            consumer._run_episode('t', 'e', 's', 'l')
+        consumer.runtime.finish_at_step_limit.assert_called_once()
+        self.assertFalse(recorded[-1][6])
+
+    def test_osworld_dispatch_selects_controller_before_allocating_ports(self):
+        from alvarezgui.consumer import Consumer
+        from alvarezgui.node_agent.osworld import OsworldRuntime
+        from alvarezgui.node_agent.runtime import SandboxNotFoundError, SandboxState
+
+        for timing, evaluation, stopped in [('reference', 'eval_a', False), ('reference', 'eval_a', True),
+                                             ('fast', 'eval_a', False), ('reference', None, False)]:
+            with self.subTest(timing=timing, evaluation=evaluation, stopped=stopped):
+                consumer = Consumer.__new__(Consumer)
+                consumer.runtime_backend = 'osworld'
+                consumer.settings = SimpleNamespace(osworld_eval_timing=timing)
+                consumer.runtime = Mock(spec=OsworldRuntime)
+                if stopped:
+                    consumer.runtime.health.return_value.state = SandboxState.STOPPED
+                else:
+                    consumer.runtime.health.side_effect = SandboxNotFoundError('missing')
+                consumer.runtime.initialize_task.return_value = {'instruction': 'edit'}
+                consumer._destroy = Mock()
+                context = dict(task_type='osworld', eval_id=evaluation, runtime_backend='osworld',
+                               status='ALLOCATING', episode_status='ALLOCATING', sandbox_id=None,
+                               app_image='osworld:domain/task', instruction='edit')
+                # Stop after initialization (as if canceled before acquiring a lease).
+                consumer._store_call = lambda method, *args: context if method in (
+                    'get_dispatch', 'get_execution_context') else False
+                consumer._process({'task_id': 't', 'episode_id': 'e'})
+                kwargs = {'reference_timing': True} if timing == 'reference' and evaluation else {}
+                consumer.runtime.create.assert_called_once_with('sandbox_t', **kwargs)
+                consumer.runtime.initialize_task.assert_called_once_with(
+                    'sandbox_t', 'osworld', 'osworld:domain/task', 'edit', **kwargs)
+
+    def test_osworld_reference_keeps_guest_running_only_during_evaluation(self):
+        from alvarezgui.consumer import Consumer
+        from alvarezgui.model import InferenceResponse
+
+        consumer = Consumer.__new__(Consumer)
+        consumer.lease_ttl = None
+        consumer.wait_mode = 'pause'
+        consumer.settings = SimpleNamespace(model_request_timeout_seconds=1, osworld_eval_timing='reference')
+        consumer.runtime = Mock()
+        consumer._store_call = lambda method, *args: [] if method == 'recent_actions' else True
+        consumer.model_service = Mock()
+        consumer.model_service.infer.return_value = InferenceResponse(
+            request_id='r', action={'type': 'enter'}, raw_output='{"type":"enter"}',
+            model_version='v', latency_ms=1, output_format='desktop-action-v1')
+        context = dict(task_type='osworld', task_id='t', episode_id='e', current_step=0,
+                       instruction='Do it', policy_version='v', eval_id='eval_a')
+        for timing, evaluation, paused in [('reference', 'eval_a', False), ('fast', 'eval_a', True),
+                                           ('reference', None, True)]:
+            consumer.settings.osworld_eval_timing = timing
+            consumer.runtime.reset_mock()
+            consumer._next_action({**context, 'eval_id': evaluation}, {'image_uri': 'memory://s'}, 's', 'l')
+            self.assertEqual(consumer.runtime.pause.call_count, int(paused))
+            self.assertEqual(consumer.runtime.resume.call_count, int(paused))
+
     def test_repeated_dead_actions_carry_no_prompt_hint(self) -> None:
         # A loop-break hint was tried and removed: it fired 359 times in one evaluation and changed the
         # next action twice, and any hinted completion is off-policy for training.
@@ -349,6 +447,24 @@ class PolicyModelServiceTest(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(InvalidActionOutputError) as caught:
                 _parse_action(raw)
             self.assertIn(repr(raw), str(caught.exception))
+
+    def test_desktop_base_example_does_not_change_trained_checkpoint_prompt(self):
+        from alvarezgui.model import InferenceRequest
+        from alvarezgui.policy_output import policy_instruction
+
+        request = InferenceRequest(request_id='r', model_version='v', instruction='solve',
+                                   action_space='desktop', image_uri='data:,')
+        for trained in (True, False):
+            with tempfile.TemporaryDirectory() as directory:
+                if trained:
+                    Path(directory, 'policy_config.json').write_text(json.dumps({
+                        'output_format': 'desktop-action-v1', 'coordinate_space': 'normalized-1000'}))
+                service = PolicyModelService(lambda _: directory, loader=lambda _: (object(), object(), None))
+                with patch('alvarezgui.model_service._read_image', return_value=object()), patch.object(
+                        service, '_generate', return_value=('{"type":"enter"}', 0.25)) as generate:
+                    service.infer(request)
+                    prompt = generate.call_args.args[2][0]['content'][-1]['text']
+                    self.assertEqual(prompt, policy_instruction('solve', 'desktop-action-v1', base_model=not trained))
 
     def test_checkpoint_protocol_controls_prompt_budget_and_strict_parsing(self) -> None:
         from alvarezgui.model import InferenceRequest

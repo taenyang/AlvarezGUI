@@ -75,6 +75,13 @@ class DiagnoseTest(unittest.TestCase):
         self.assertEqual([p["task"] for p in picks], ["Never", "Slow"])  # flaky tasks already pass: not targeted
         self.assertEqual([p["seeds"] for p in picks], [2, 2])
 
+    def test_device_and_firecracker_are_recorded_but_noop_is_only_scored(self):
+        tasks = ["ExpenseDeleteSingle", "SimpleSmsSend", "SystemWifiTurnOnVerify"]
+        buckets, picks = diagnose([mk("v", task, i, "fail") for task in tasks for i in range(4)], "v")
+        self.assertEqual({row["task"] for row in buckets["never"]}, set(tasks))
+        self.assertEqual({r['task']: r['runtime_backend'] for r in picks},
+                         {'ExpenseDeleteSingle': 'firecracker', 'SimpleSmsSend': 'docker_emulator'})
+
     def test_legacy_partial_target_is_blocked_before_recording(self):
         from alvarezgui.rsi import complete_diagnosis, validate_recording
         rows = [mk("v", "A", i, "fail") for i in range(4)] + [mk("v", "B", i, "timeout") for i in range(3)]
@@ -115,7 +122,7 @@ def paired(scores_base, scores_new, trials=4, timeouts_new=None):
 
 
 class CompareTest(unittest.TestCase):
-    """Gate 3 of the teacher data policy: tasks are the unit, thresholds come from the policy file."""
+    """RSI gate 3: tasks are the unit, thresholds come from the policy file."""
 
     def test_reads_thresholds_from_the_policy_file(self):
         from alvarezgui.rsi import GATE3
@@ -174,6 +181,41 @@ class CompareTest(unittest.TestCase):
         verdict = compare(base, new, targets=["A", "B"])
         self.assertEqual([(t["task"], t["improved"]) for t in verdict["targets"]], [("A", True), ("B", False)])
 
+    def test_positive_target_net_and_old_score_boundary(self):
+        b = {**{f"t{i}": 0 for i in range(9)}, **{f"o{i}": 4 for i in range(25)}}
+        n = {**b, **{f"t{i}": 1 for i in range(9)}, "o0": 2}
+        targets = [k for k in b if k.startswith("t")]
+        self.assertFalse(compare(*paired(b, n), [])["promote"])
+        self.assertTrue(compare(*paired(b, n), targets)["promote"])  # exactly 2pp
+        n["o0"] = 1
+        d = compare(*paired(b, n), targets)
+        self.assertEqual(d["target_net"], 9)
+        self.assertTrue(d["old_recheck"])
+        self.assertFalse(d["promote"] or d["invalid"])
+        self.assertTrue(compare(*paired(b, n), targets, gate_version=9)["promote"])
+        d = compare(*paired(b, n), ["o1"])
+        self.assertFalse(d["promote"] or d["old_recheck"])
+        self.assertIn("靶题净涨", d["reasons"][0])
+
+    def test_collapse_rechecks_only_otherwise_passing_pair_once(self):
+        from alvarezgui.rsi import apply_old_recheck
+        b = {**{f"t{i}": 0 for i in range(10)}, "old": 4}
+        n = {**{f"t{i}": 1 for i in range(10)}, "old": 0}
+        d = compare(*paired(b, n), ["t0"])
+        self.assertEqual(d["non_targets"]["collapses"], ["old"])
+        self.assertTrue(d["old_recheck"])
+        previous = {"old_losses": ["old"]}
+        apply_old_recheck(d, previous)
+        self.assertFalse(d["promote"] or d["old_recheck"])
+        d = compare(*paired(b, dict(n, old=4)), ["t0"])
+        apply_old_recheck(d, previous)
+        self.assertTrue(d["promote"])
+        b.pop("old")
+        d = compare(*paired(b, n), ["t0"])
+        apply_old_recheck(d, previous)
+        self.assertFalse(d["promote"])
+        self.assertIn("复验缺少", d["reasons"][-1])
+
     def test_missing_duplicate_or_misaligned_slots_never_promote(self):
         a, b = {f"T{i}": 0 for i in range(5)}, {f"T{i}": 1 for i in range(5)}
         self.assertTrue(compare(*paired(a, b, trials=1))["invalid"])
@@ -207,6 +249,40 @@ class CompareTest(unittest.TestCase):
         self.assertEqual((daily["mode"], daily["tasks"]["up"]), ("daily", 10))
         self.assertFalse(daily["promote"])
         self.assertTrue(compare(*pair)["invalid"])
+
+    def test_legacy_operation_only_comparison_is_read_only(self):
+        from unittest.mock import Mock
+        from alvarezgui.rsi import EVAL_TASKS, LEGACY_EVAL_IMAGES, RsiStore
+        db = Mock()
+        tasks = [t for t in EVAL_TASKS if t["app_image"] in LEGACY_EVAL_IMAGES]
+        self.assertEqual(len(tasks), 95)
+        db.execute.return_value.fetchone.return_value = dict(model_versions=["b", "n"], trials_per_task=4,
+            step_budget="official", temperature=0, seeds=list(range(4)), task_set=tasks)
+        trials = [mk(v, t["app_image"].split(":")[1], i, state) for t in tasks for i in range(4)
+                  for v, state in (("b", "fail"), ("n", "ok"))]
+        with patch("alvarezgui.rsi.fetch_trials", return_value=trials):
+            self.assertTrue(RsiStore(db).verdict("e", "b", "n")["invalid"])
+            previous = RsiStore(db).verdict("e", "b", "n", history=False)
+            self.assertFalse(previous["invalid"] or previous["promote"])
+            self.assertEqual(previous["tasks"]["compared"], 95)
+
+    def test_three_way_requires_explicit_reference_and_never_promotes(self):
+        from unittest.mock import Mock
+        from alvarezgui.rsi import EVAL_NAMES, EVAL_TASKS, RsiStore
+        db = Mock()
+        db.execute.return_value.fetchone.return_value = dict(model_versions=["b", "n", "ref"], trials_per_task=4,
+            step_budget="official", temperature=0, seeds=list(range(4)), task_set=EVAL_TASKS)
+        trials = [mk(v, t, i, "ok" if i < ok else "fail") for t in EVAL_NAMES for i in range(4)
+                  for v, ok in (("b", 0), ("n", 4), ("ref", 2))]
+        with patch("alvarezgui.rsi.fetch_trials", return_value=trials):
+            self.assertTrue(RsiStore(db).verdict("e", "b", "n")["invalid"])
+            verdict = RsiStore(db).verdict("e", "b", "n", reference="ref")
+            self.assertFalse(verdict["invalid"])
+            self.assertFalse(verdict["promote"])
+            self.assertEqual(verdict["delta"], 1)
+            self.assertEqual(verdict["reference_comparison"]["delta"], 0.5)
+            trials[:] = [t for t in trials if t["version"] != "ref"]
+            self.assertTrue(RsiStore(db).verdict("e", "b", "n", reference="ref")["invalid"])
 
     def test_unscored_sides_never_promote(self):
         verdict = compare([mk("base", "T", 0, "infra")], [mk("new", "T", 0, "ok")])
@@ -245,7 +321,7 @@ class TeacherFallbackTest(unittest.TestCase):
         self.assertEqual(result["fallback_from"], "opus")
 
     def test_a_real_failure_is_not_a_block(self):
-        # The teacher policy retries a failed seed with the same teacher; only refusals switch teacher.
+        # RSI retries a failed seed with the same teacher; only refusals switch teacher.
         self.fake({"opus": {"steps": 7, "format_errors": 0, "solved": False}})
         self.tb.with_fallback("opus", "gpt", "T", 1, None, 40, None)
         self.assertEqual(self.calls, ["opus"])
@@ -276,9 +352,7 @@ class OfficialStepBudgetTest(unittest.TestCase):
         self.assertEqual(task_max_steps(fixed, long_task), 50)
 
 
-class Gate2ReviewTest(unittest.TestCase):
-    """rsi_round's assembly: gate-2 mistake marks and the official-budget cap."""
-
+class DiagnosisTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import os, sys
@@ -289,91 +363,6 @@ class Gate2ReviewTest(unittest.TestCase):
         os.environ.setdefault("TEACHER_API_KEY", "test")
         import rsi_round
         cls.r = rsi_round
-
-    def rows(self, n):
-        return [{"step_id": i, "thought": f"t{i}"} for i in range(n)]
-
-    def test_mark_mistake_links_correction(self):
-        out = self.r.apply_review("X:1", self.rows(4), {"mistakes": [1]})
-        self.assertTrue(out[1]["mistake"])
-        self.assertEqual(out[2]["corrects_step"], 1)
-        self.assertNotIn("mistake", out[0])
-
-    def test_mark_must_hit_correctable_step(self):
-        with self.assertRaises(SystemExit):
-            self.r.apply_review("X:1", self.rows(4), {"mistakes": [3]})  # last step: nothing corrects it
-        with self.assertRaises(SystemExit):
-            self.r.apply_review("X:1", self.rows(4), {"mistakes": [1], "rewrites": [{"step_id": 1, "thought": "x"}]})
-
-    def test_budget_counts_non_mistake_steps(self):
-        budget = self.r.official_max_steps("VlcCreatePlaylist")  # 28
-        rows = self.rows(budget + 1)
-        self.assertIsNotNone(self.r.over_budget("VlcCreatePlaylist:3", rows))
-        rows[0]["mistake"] = True
-        self.assertIsNone(self.r.over_budget("VlcCreatePlaylist:3", rows))
-
-    def test_rewrite_over_the_thought_cap_is_refused(self):
-        rows = self.rows(4)
-        cap = self.r.THOUGHT_MAX_WORDS
-        self.assertRaises(SystemExit, self.r.apply_review, "X:1", rows,
-                          {"rewrites": [{"step_id": 1, "thought": " ".join(["w"] * (cap + 1))}]})
-        with self.assertRaises(ValueError):
-            self.r.parse_review("X:1", rows, json.dumps(
-                {"verdict": "fix", "rewrites": [{"step_id": 1, "thought": " ".join(["w"] * (cap + 1))}]}))
-        ok = self.r.apply_review("X:1", rows, {"rewrites": [{"step_id": 1, "thought": " ".join(["w"] * cap)}]})
-        self.assertEqual(ok[1]["thought"], " ".join(["w"] * cap))
-
-    def test_review_chain_starts_with_the_other_vendor(self):
-        for teacher, chain in self.r.REVIEW_CHAIN.items():
-            self.assertEqual(chain[0].startswith("claude"), teacher.startswith("gpt"))
-            self.assertEqual(chain[-1].startswith("claude"), teacher.startswith("opus"))  # own vendor is last resort
-        self.assertEqual(len(set(self.r.REVIEW_CHAIN["gpt-teacher"])), 3)
-
-    def test_empty_reply_hands_the_review_to_the_next_model(self):
-        import teacher_bench
-        calls = []
-
-        def post(path, body, headers=None):
-            model = calls.append(body["model"]) or body["model"]
-            if model.startswith("claude"):
-                return {"content": [{"type": "text", "text": "   "}]}  # 200, nothing usable
-            return {"choices": [{"message": {"content": '{"verdict":"keep","notes":"ok"}'}}]}
-
-        with patch.object(teacher_bench, "_post", post):
-            model, item, errors = self.r.ask_models(
-                self.r.REVIEW_CHAIN["gpt-teacher"], lambda m: [{"type": "text", "text": "x"}],
-                lambda text: self.r.parse_review("X:1", self.rows(3), text), blocked_only=True)
-        self.assertEqual(model, "gpt-6-astra")
-        self.assertEqual(item["verdict"], "keep")
-        self.assertIn("empty reply", " | ".join(errors))
-        self.assertEqual(calls, ["claude-opus-5-5", "gpt-6-astra"])
-
-    def test_review_reply_is_checked_like_assembly(self):
-        rows = self.rows(4)
-        ok = self.r.parse_review("X:1", rows, 'note {"verdict":"fix","notes":"s2 进错页","mistakes":[2]} end')
-        self.assertEqual((ok["verdict"], ok["mistakes"]), ("fix", [2]))
-        self.assertEqual(self.r.parse_review("X:1", rows, '{"verdict":"keep","mistakes":[1]}')["verdict"], "fix")
-        for bad in ('{"verdict":"maybe"}', '{"verdict":"fix"}', '{"verdict":"fix","mistakes":[3]}', "no json"):
-            with self.assertRaises((ValueError, Exception)):
-                self.r.parse_review("X:1", rows, bad)
-
-    def test_review_request_interleaves_frames(self):
-        import tempfile
-        from PIL import Image
-        with tempfile.TemporaryDirectory() as tmp:
-            rows = []
-            for i in range(2):
-                path = f"{tmp}/{i:03d}.png"
-                Image.new("RGB", (1080, 2400)).save(path)
-                rows.append({"step_id": i, "thought": f"t{i}", "image": path, "instruction": "Do it",
-                             "conversations": [{"role": "user", "content": "Do it"},
-                                               {"role": "assistant", "content": '{"type":"tap"}'}]})
-            claude = self.r.review_request("claude-opus-5-5", "X:1", rows, {"issues": ["review: x"]})
-            gpt = self.r.review_request("gpt-6-astra", "X:1", rows, {})
-        self.assertEqual([c["type"] for c in claude].count("image"), 2)
-        self.assertEqual([c["type"] for c in gpt].count("image_url"), 2)
-        self.assertIn("automatic check", claude[0]["text"])
-        self.assertIn("Do it", gpt[0]["text"])
 
     def test_diagnosis_sends_every_note_and_every_frame(self):
         import io as _io
@@ -449,8 +438,6 @@ class RoundQualityTest(unittest.TestCase):
         from rsi_replay import ReplayPool
         pool = ReplayPool()
         rnd.replay_pool = lambda: pool
-        rnd.joint = {}
-        rnd.joint_review = self.mock_joint
 
     def test_custom_merge_uses_source_run_only_for_replay(self):
         from unittest.mock import Mock
@@ -469,18 +456,21 @@ class RoundQualityTest(unittest.TestCase):
 
     def test_train_submits_full_version_for_internal_lora_resolution_and_baseline(self):
         rnd = self.rnd
-        rnd.connection = object()
+        rnd.connection = unittest.mock.MagicMock()
         rnd.store = unittest.mock.MagicMock()
         rnd.store.champion.return_value = {"version": "v16-final-merged"}
-        qc = rnd.work / "data/qc.json"
-        qc.parent.mkdir()
-        qc.write_text(json.dumps({"round_id": rnd.round_id, "base": {"model": "v16-final-merged"},
-                                  "stage_versions": self.r.STAGE_VERSIONS}))
-        cfs = patch.object(self.r, "CFS", rnd.work)
+        rnd.cfg = {"POSTGRES_HOST": "test", "CONSOLE_PASSWORD": "test"}
+        rnd.row.update(base_version="v16-final-merged")
+        rnd.row["recording"][self.task] = {"seed_teacher": {"1": self.r.PRIMARY}}
+        rnd.solved_episodes = lambda: {self.task + ":1": self.trajectory(1)}
+        cfs = patch.object(self.r, "CFS", rnd.work / "cfs")
         cfs.start()
         self.addCleanup(cfs.stop)
-        rnd.cfg = {"POSTGRES_HOST": "test", "CONSOLE_PASSWORD": "test"}
-        rnd.row.update(base_version="v16-final-merged", dataset_version="data")
+        import shutil
+        with patch.object(self.r, "DATA", rnd.work / "data"), patch.object(self.r.subprocess, "run"):
+            rnd.build()
+            folder = rnd.row["dataset_version"]
+            shutil.copytree(self.r.DATA / folder / "images", self.r.CFS / folder / "images")
         with patch.object(self.r, "RegistryStore") as registry, patch.object(self.r, "ControlPlane") as cp:
             model = registry.return_value.get_model_version
             model.return_value = {"status": "REGISTERED", "adapter": False}
@@ -491,17 +481,37 @@ class RoundQualityTest(unittest.TestCase):
             self.assertEqual(body["base_model"], "v16-final-merged")
             self.assertEqual(body["config"]["eval_baseline"], body["base_model"])
             self.assertEqual(body["config"]["finetuning_method"], "lora")
+            self.assertNotIn("recipe", body["config"])
+            self.assertNotIn("eval_seed", body["config"])
+            cp.return_value.call.reset_mock()
+            config = dict(finetuning_method="lora", train_merger_mlp=True, output_format="thought-action-v1",
+                          seed=42, epochs=3, learning_rate=5e-5, sft_plan=dict(schedule="cosine", warmup_ratio=.05,
+                          sampling="curriculum", stages=[dict(percent=100, mix={"standard": 100})]))
+            rnd.row["diagnosis"] = {"recipe": {"name": "增量", "version": 2, "config": config}}
+            rnd.train()
+            submitted = cp.return_value.call.call_args.args[2]["config"]
+            self.assertEqual(submitted["recipe"], {"name": "增量", "version": 2})
+            self.assertEqual((submitted["seed"], submitted["eval_seed"], submitted["eval_trials"]), (42, 0, 4))
+            self.assertEqual(submitted["eval_baseline"], body["base_model"])
+            self.assertEqual(submitted["eval_step_budget"], "official")
+            self.assertEqual(submitted["sft_plan"]["sampling"], "curriculum")
+            self.assertEqual(submitted["sft_plan"]["warmup_ratio"], .05)
+            self.assertEqual(submitted["learning_rate"], 5e-5)
+            self.assertEqual(submitted["eval_trials"], self.r.GATE3["eval_trials"])
+            rnd.row["diagnosis"]["reference_version"] = "comparison"
+            rnd.train()
+            self.assertEqual(cp.return_value.call.call_args.args[2]["config"]["eval_trials"], 0)
+            cp.return_value.call.reset_mock()
+            from io import BytesIO
+            cp.return_value.call.side_effect = self.r.HTTPError("test", 422, "invalid plan", {},
+                BytesIO(b'{"detail":"not enough recovery rows"}'))
+            with self.assertRaisesRegex(SystemExit, "not enough recovery rows"):
+                rnd.train()
+            self.assertEqual(rnd.row["status"], "FAILED")
             model.return_value = {"status": "READY", "adapter": True}
             with self.assertRaisesRegex(SystemExit, "full-weight"):
                 rnd.train()
             cp.return_value.call.assert_called_once()
-
-    @staticmethod
-    def mock_joint(target, old, new):
-        from rsi_joint import _route
-        return {"verdict": "reviewed", "episodes": {
-            eid: {"entry": "list", "skill": "playlist", "entry_variant": str(_route(rows)), "skill_template": "playlist", "relevant": True,
-                  "recovery": None, "evidence": "#0"} for eid, rows in {**old, **new}.items()}}
 
     def trajectory(self, seed, x=100, *, frame=None):
         from PIL import Image
@@ -510,127 +520,366 @@ class RoundQualityTest(unittest.TestCase):
         for i, act in enumerate(({"type": "tap", "x": x, "y": 200}, {"type": "terminate", "reason": "done"})):
             image = self.rnd.work / f"{seed}-{i}.png"
             Image.new("RGB", (10, 10), (frame if frame is not None else seed, i, 0)).save(image)
-            rows.append({"episode_id": eid, "id": f"{eid}:{i}", "step_id": i, "thought": "playlist visible",
+            rows.append({"episode_id": eid, "group_id": self.task, "id": f"{eid}:{i}", "step_id": i, "thought": "playlist visible",
                          "reward": {"success": bool(i)}, "done": bool(i), "image": str(image),
                          "app_image": f"android_world:{eid}", "conversations": [{"content": "Create playlist"},
                                                                                 {"content": json.dumps(act)}]})
         return rows
 
-    def test_reject_stays_reject_and_unrelated_rewrite_does_not_pass(self):
+    def test_matching_seeds_are_training_only_and_prefer_unseen_types(self):
+        from rsi_guidance import seed_plan
+        from types import SimpleNamespace
+        def setup(task, s):
+            self.assertIn(s, [1, 2, 3, 4])
+            return SimpleNamespace(params={"location": "47.2, 9.4" if s == 1 else "Town",
+                                           "file_name": "a.md" if s < 3 else "b.txt"})
+        with patch("alvarezgui.node_agent.android_world_tasks.instantiate", side_effect=setup):
+            picks, info = seed_plan({"task": "OsmAndMarker", "gap": "区分同名道路与聚落"}, [1, 200, 2, 1000000])
+            self.assertEqual(picks, [2])
+            self.assertEqual(info["required"], "name")
+            picks, _ = seed_plan({"task": "MarkorCreateNoteFromClipboard"}, [2, 3, 4], [1])
+            self.assertEqual(picks, [3, 2, 4])
+            self.assertFalse(seed_plan({"task": "OsmAndFavorite", "gap": "地名"}, [1])[0])
+
+    def test_subtype_rechecked_before_packing_earlier_recordings(self):
+        from types import SimpleNamespace
+        task = "OsmAndMarker"
+        with patch("alvarezgui.node_agent.android_world_tasks.instantiate", return_value=SimpleNamespace(
+                params={"location": "47.2, 9.4"})) as instantiate:
+            good, bad = self.r.raw_examples({task + ":1": []}, {}, {task}, plans=[{"task": task, "gap": "聚落"}])
+        instantiate.assert_called_once_with(task, 1)
+        self.assertFalse(good)
+        self.assertIn("require name", bad[task + ":1"])
+
+    def test_same_state_record_uses_one_slot_and_preserves_recovery(self):
+        rnd = self.rnd
+        rnd.row.update(base_version="student", diagnosis={"same_state": True})
+        rnd.row["targets"][0].update(seeds=3, recovery=True, recovery_count=1, recovery_skill="wrong tab then back")
+        rnd.seeds_for = lambda *args: [1, 2, 3]
+        with patch.object(rnd, "bench", return_value={"solved": True}) as bench:
+            rnd.record()
+        self.assertEqual([call.kwargs for call in bench.call_args_list], [{}, {"student": True}, {}])
+        self.assertEqual(rnd.row["recording"][self.task]["seed_lane"],
+                         {"1": "clean", "2": "intervention", "3": "recovery"})
+
+    def test_student_success_falls_back_to_normal_teacher_without_student_targets(self):
+        rnd = self.rnd
+        rnd.row.update(base_version="student", diagnosis={"same_state": True})
+        rnd.seeds_for = lambda *args: [1, 2]
+        with patch.object(rnd, "bench", side_effect=[{"solved": True}, {"end": "student_solved"},
+                                                     {"solved": True}]) as bench:
+            rnd.record()
+        self.assertEqual([(call.args[1], call.kwargs) for call in bench.call_args_list],
+                         [(1, {}), (2, {"student": True}), (2, {})])
+        state = rnd.row["recording"][self.task]
+        self.assertEqual(state["seed_lane"], {"1": "clean", "2": "clean"})
+        self.assertFalse(state["failed_seeds"])
+
+    def test_student_offline_preserves_attempt(self):
+        rnd = self.rnd
+        rnd.row.update(base_version="student", diagnosis={"same_state": True})
+        rnd.seeds_for = lambda *args: [1, 2]
+        with patch.object(rnd, "bench", side_effect=[{"solved": True}, {"end": "student_unavailable"}]):
+            with self.assertRaisesRegex(SystemExit, "student_unavailable"):
+                rnd.record()
+        state = rnd.row["recording"][self.task]
+        self.assertEqual(state["pending"], {"seed": 2, "lane": "intervention", "failures": 0})
+        self.assertFalse(state["failed_seeds"])
+
+    def test_same_state_rejects_forged_or_unverified_steps(self):
+        import hashlib
+        from copy import deepcopy
+        from alvarezgui.rsi_correction import state_digest
         rows = self.trajectory(1)
         eid = rows[0]["episode_id"]
-        rows[0]["thought"] = "known position"
-        bad = {"verdict": "reject", "rewrites": [{"step_id": 1, "thought": "done"}]}
-        self.assertEqual(self.r.parse_review(eid, rows, json.dumps(bad))["verdict"], "reject")
-        raw = {eid: rows}
-        for step, thought in ((1, "done"), (0, "adb output"), (0, "x " * 31), (0, "   ")):
-            fix = {"verdict": "fix", "rewrites": [{"step_id": step, "thought": thought}]}
-            kept, dropped, _ = self.rnd.select(raw, self.r.audit(raw), {eid: fix}, enforce=False)
-            self.assertFalse(kept)
-            self.assertIn(eid, dropped)
-        fix = {"verdict": "fix", "rewrites": [{"step_id": 0, "thought": "list visible"}]}
-        self.assertIn(eid, self.rnd.select(raw, self.r.audit(raw), {eid: fix}, enforce=False)[0])
+        goal = rows[0]["conversations"][0]["content"]
+        history = []
+        for i, row in enumerate(rows):
+            data = Path(row["image"]).read_bytes()
+            act = dict(json.loads(row["conversations"][-1]["content"]), thought=row["thought"])
+            proposal = {"type": "back", "thought": "Go back"} if i else act
+            row["intervention"] = dict(actor="correction" if i else "student", version="base", teacher="gpt",
+                                       proposal=proposal, evidence="Success is already visible" if i else None,
+                                       frame_sha256=hashlib.sha256(data).hexdigest(),
+                                       state_sha256=state_digest(eid, i, goal, history, data))
+            history.append(act)
+        def assemble(trace):
+            return self.r.raw_examples({eid: trace}, {}, {self.task}, interventions={eid: ("base", "gpt")})
+        kept, _ = assemble(rows)
+        self.assertEqual(len(kept[eid]), 1)
+        self.assertEqual(kept[eid][0]["sft_weight"], 2)
+        self.assertEqual(kept[eid][0]["history"], history[:1])
+        self.assertNotIn("intervention", kept[eid][0])
+        self.assertFalse(self.r.raw_examples({eid: rows}, {}, {self.task})[0])
+        for mutate in (lambda r: r[1]["intervention"].update(state_sha256="wrong"),
+                       lambda r: r[1]["intervention"].update(proposal=history[1]),
+                       lambda r: r[1]["intervention"].update(evidence=""),
+                       lambda r: r[0]["intervention"].update(version="other"),
+                       lambda r: r[0]["intervention"].update(proposal=history[1]),
+                       lambda r: r[1].update(image=r[0]["image"]),
+                       lambda r: r[1].update(mistake=True),
+                       lambda r: r[1]["reward"].update(success=False),
+                       lambda r: r[1].pop("intervention")):
+            trace = deepcopy(rows)
+            mutate(trace)
+            self.assertFalse(assemble(trace)[0])
 
-    def test_review_never_self_grades_parse_failure(self):
-        import teacher_bench
-        with patch.object(teacher_bench, "_post", side_effect=ValueError("bad JSON")) as post:
-            model, _, _ = self.r.ask_models(("claude", "gpt"), lambda _: [], json.loads, blocked_only=True)
-            self.assertIsNone(model)
-            self.assertEqual(post.call_count, 3)
-        replies = [{"stop_reason": "refusal"}, {"choices": [{"message": {"content": "{}"}}]}]
-        with patch.object(teacher_bench, "_post", side_effect=replies):
-            model, _, _ = self.r.ask_models(("claude", "gpt"), lambda _: [], json.loads, blocked_only=True)
-            self.assertEqual(model, "gpt")
+    def test_corrected_first_step_and_teacher_suffix_are_published_without_proposal(self):
+        import hashlib
+        from unittest.mock import MagicMock
+        from alvarezgui.rsi_correction import state_digest
+        rnd = self.rnd
+        rnd.connection = MagicMock()
+        rnd.row.update(base_version="base", diagnosis={"same_state": True})
+        rnd.row["recording"][self.task] = {"solved": [1, 2], "seed_lane": {"1": "clean", "2": "intervention"},
+                                           "seed_teacher": {"1": self.r.PRIMARY, "2": self.r.PRIMARY}}
+        raw = {f"{self.task}:{s}": self.trajectory(s) for s in (1, 2)}
+        eid = self.task + ":2"
+        first = raw[eid][0]
+        data = Path(first["image"]).read_bytes()
+        first["intervention"] = {"actor": "correction", "version": "base", "teacher": self.r.PRIMARY,
+                                 "proposal": {"type": "back", "thought": "unexecuted proposal"},
+                                 "evidence": "wrong page", "frame_sha256": hashlib.sha256(data).hexdigest(),
+                                 "state_sha256": state_digest(eid, 0, "Create playlist", [], data)}
+        raw[self.task + ":1"][0]["sft_weight"] = 10  # untrusted old metadata
+        rnd.solved_episodes = lambda: raw
+        with patch.object(self.r, "DATA", rnd.work / "data"), patch.object(self.r, "CFS", rnd.work / "cfs"), \
+                patch.object(self.r.subprocess, "run"):
+            rnd.build()
+            folder = self.r.CFS / rnd.row["dataset_version"]
+            qc = json.loads((folder / "qc.json").read_text())
+            text = (folder / "train.jsonl").read_text()
+        self.assertEqual(qc["corrections"][eid]["step_id"], 0)
+        self.assertEqual(qc["new_rows"], 4)
+        from alvarezgui.trajectory import TrajectoryDataset, assemble
+        from rsi_replay import ReplayPool
+        source = TrajectoryDataset.load(folder)
+        self.assertEqual(qc["trajectory"]["roles"], {"new_demo": 3, "new_correction": 1})
+        self.assertEqual(source.corrections[0]["student_proposal"]["thought"], "unexecuted proposal")
+        self.assertEqual(source.corrections[0]["evidence"], "wrong page")
+        self.assertNotIn("unexecuted proposal", (folder / "steps.jsonl").read_text())
+        root = rnd.work / "data"
+        pool = ReplayPool()
+        pool.add(folder.name, source.export(root), qc)
+        replay, report = pool.sample("child")
+        self.assertEqual(len(replay), 2)
+        # Select the correction specifically, regardless of which seed the normal draw picked.
+        report["selected"] = {eid: folder.name}
+        report["protection"]["extra"] = [eid]
+        replay, report = pool.sample("child", reference=report)
+        child = assemble({}, {}, replay, {"added": [], "replay_pool": report}, pool.origins, root,
+                         replay_root=folder.parent)
+        self.assertEqual(child.corrections, source.corrections)
+        self.assertEqual(child.episodes[0]["provenance"]["origin_dataset"], folder.name)
+        self.assertEqual({s["role"] for s in child.sampling}, {"protected_replay"})
+        self.assertTrue(all("sft_weight" not in r for r in child.export(root)))
+        self.assertNotIn("unexecuted proposal", text)
+        self.assertNotIn("wrong page", text)
+        self.assertNotIn("focus_steps", qc)
+        rows = [json.loads(line) for line in text.splitlines()]
+        self.assertEqual([(r["id"], r["sft_weight"]) for r in rows if "sft_weight" in r], [(eid + ":0", 2)])
 
-    def test_route_frames_base_and_minimum_coverage(self):
-        from rsi_quality import eligible, select_variants
-        target = self.rnd.row["targets"]
-        raw = {r[0]["episode_id"]: r for r in [self.trajectory(1), self.trajectory(2, 110),
-                                                self.trajectory(3, 400, frame=1), self.trajectory(4, 700)]}
-        kept, dropped, cov = select_variants(raw, [], target, enforce=True, joint={}, reviewer=self.mock_joint)
-        self.assertEqual(set(kept), {f"{self.task}:1", f"{self.task}:4"})
-        self.assertEqual(len(dropped), 2)
-        self.assertEqual(cov[self.task]["need"], 0)
-        base = self.trajectory(5, 700)
-        # A greedy pass would pick 1, block 2 by template and 3 by frame. The valid subset is 2 + 3.
-        best = select_variants(raw, base, target, enforce=True, joint={}, reviewer=self.mock_joint)[0]
-        self.assertEqual(set(best), {f"{self.task}:2", f"{self.task}:3"})
-        target[0]["recovery"] = True
-        self.assertFalse(select_variants(raw, [], target, enforce=True, joint={}, reviewer=self.mock_joint)[0])
-        self.assertFalse(eligible("CameraTakePhoto:1", []))
-        self.assertFalse(eligible(f"{self.task}:1000000", []))
+    def test_trajectory_roundtrip_dedup_and_corruption(self):
+        from alvarezgui.trajectory import TrajectoryDataset
+        from alvarezgui.node_agent.android_world_tasks import format_instruction
+        from unittest.mock import MagicMock
+        from copy import deepcopy
+        rnd = self.rnd
+        rnd.connection = MagicMock()
+        rnd.row["base_version"] = "base"
+        rnd.row["recording"][self.task] = {"seed_teacher": {"1": self.r.PRIMARY}}
+        eid = self.task + ":1"
+        a, b = self.trajectory(1)
+        a["mistake"] = True
+        goal = "Create\na playlist."
+        raw = [a, dict(a, id=eid + ":1", step_id=1, mistake=False, corrects_step=0),
+               dict(b, id=eid + ":2", step_id=2)]
+        for row in raw:
+            row["episode_uid"] = "ep_test"
+            row["conversations"][0]["content"] = format_instruction(goal)
+        raw[0]["foreground_package"] = "app.one"
+        raw[1]["foreground_package"] = "app.two"
+        rnd.solved_episodes = lambda: {eid: raw}
+        root = rnd.work / "data"
+        with patch.object(self.r, "DATA", root), patch.object(self.r, "CFS", rnd.work / "cfs"), \
+                patch.object(self.r.subprocess, "run"):
+            rnd.build()
+        directory = root / rnd.row["dataset_version"]
+        ds = TrajectoryDataset.load(directory)
+        ds.verify_images(root)
+        self.assertEqual(len(list((directory / "images").glob("*.png"))), 2)
+        self.assertEqual(ds.episodes[0]["goal"], goal)
+        self.assertEqual(ds.episodes[0]["episode_uid"], "ep_test")
+        self.assertEqual([s["supervision"]["kind"] for s in ds.steps], ["mistake", "recovery", "demonstration"])
+        self.assertEqual([s["outcome"]["screen_changed"] for s in ds.steps], [False, True, None])
+        rows = [json.loads(line) for line in (directory / "train.jsonl").read_text().splitlines()]
+        self.assertEqual(ds.export(root), rows)
+        masked = deepcopy(ds)
+        masked.sampling[0]['sft_supervision'] = 'action_only'
+        self.assertEqual(masked.export(root), [dict(rows[0], sft_supervision='action_only'), *rows[1:]])
+        masked.sampling[0]['sft_supervision'] = 'pending'
+        with self.assertRaisesRegex(ValueError, 'sampling supervision'):
+            masked.export(root)
+        self.assertEqual([s["outcome"]["foreground_changed"] for s in ds.steps], [True, None, None])
+        self.assertNotIn("app.one", json.dumps(rows))
+        (directory / "train.jsonl").write_text("broken")
+        with self.assertRaisesRegex(ValueError, "checksum mismatch: train.jsonl"):
+            TrajectoryDataset.load(directory)
+        self.assertEqual(TrajectoryDataset.load(directory, check_export=False).export(root), rows)
+        self.assertEqual(len(next(r for r in rows if r["step_id"] == 1)["history"]), 1)
+        for change in (lambda d: d.steps[0]["supervision"].update(eligible=True),
+                       lambda d: d.steps[1].update(actor="student"),
+                       lambda d: d.sampling[0].update(weight=2),
+                       lambda d: d.sampling.append(d.sampling[0]),
+                       lambda d: d.episodes[0].update(task_seed=1000000)):
+            invalid = deepcopy(ds)
+            change(invalid)
+            with self.assertRaises(ValueError):
+                invalid.export(root)
+        (root / ds.steps[0]["observation"]["path"]).write_bytes(b"broken image")
+        with self.assertRaisesRegex(ValueError, "image mismatch"):
+            ds.verify_images(root)
+        with (directory / "steps.jsonl").open("a") as f:
+            f.write("{}\n")
+        with self.assertRaisesRegex(ValueError, "checksum mismatch: steps.jsonl"):
+            TrajectoryDataset.load(directory)
 
-    def test_semantics_can_distinguish_identical_routes_but_not_identical_frames(self):
-        from rsi_quality import select_variants
-        from rsi_joint import joint_parts, parse_joint
-        raw = {rows[0]["episode_id"]: rows for rows in (self.trajectory(1), self.trajectory(2), self.trajectory(3, 700, frame=1))}
-        target = self.rnd.row["targets"][0]
-        base = {f"{self.task}:4": self.trajectory(4, 800)}
-        parts = joint_parts(target, base, raw, lambda p: p)
-        self.assertEqual(sum(k == "image" for k, _ in parts), 8)
-        self.assertTrue(any("BASE id=" in text for kind, text in parts if kind == "text"))
-        evidence = [{"id": eid, "entry_variant": "entry-" + eid, "skill_template": "playlist", "entry": "grid", "skill": "playlist", "relevant": True,
-                     "evidence": "step 0: different layout"} for eid in [*base, *raw]]
+    def test_legacy_replay_uses_assistant_thought_and_keeps_missing_frame_unknown(self):
+        from alvarezgui.trajectory import assemble
+        a, b = self.trajectory(1)
+        eid = a["episode_id"]
+        a["mistake"] = True
+        rows = self.r.raw_examples({eid: [a, b]}, {}, {self.task})[0][eid]
+        rows[0].update(thought="stale duplicate", source="legacy-teacher", sft_supervision='action_only')
+        qc = {"dataset_version": "test", "replay_pool": {"selected": {eid: "base"}}, "added": [], "corrections": {}}
+        ds = assemble({}, {}, rows, qc, {}, self.rnd.work)
+        self.assertEqual(ds.steps[0]["supervision"], {"eligible": False, "kind": "history_only"})
+        self.assertIsNone(ds.steps[0]["observation"])
+        self.assertIsNone(ds.steps[0]["outcome"]["screen_changed"])
+        exported = ds.export(self.rnd.work)[0]
+        self.assertEqual(exported["thought"], json.loads(rows[0]["conversations"][-1]["content"])["thought"])
+        self.assertEqual(exported["conversations"], rows[0]["conversations"])
+        self.assertEqual(exported['sft_supervision'], 'action_only')
+        self.assertEqual(ds.sampling[0]["role"], "replay")
+
+    def test_protection_replay_is_extra_bounded_unique_and_reproducible(self):
+        from rsi_replay import ReplayPool
+        pool = ReplayPool()
+        for task in ("old", "weak", "target", "noisy"):
+            for i in range(5):
+                eid = f"{task}:{i}"
+                pool.sources[eid] = "base"
+                pool.episodes[eid] = [{"id": f"{eid}:{j}", "step_id": j, "sft_weight": 2} for j in range(2)]
+        history = {"a": {"old": -4, "weak": -1, "target": -3, "noisy": -1}, "b": {"weak": -1, "absent": -2}}
+        _, base = pool.sample("r")
+        rows, report = pool.sample("r", history=history, targets={"target"}, new_rows=10)
+        p = report["protection"]
+        self.assertEqual(p["missing"], ["absent"])
+        self.assertEqual((p["budget"], p["rows"]), (5, 4))
+        self.assertEqual([i.split(":")[0] for i in p["extra"]], ["old", "weak"])
+        self.assertTrue(set(base["selected"]) < set(report["selected"]))
+        self.assertEqual(len({r["id"] for r in rows}), 12)
+        self.assertTrue(all("sft_weight" not in r for r in rows))
+        self.assertEqual(pool.sample("other", reference=report), (rows, report))
+        with patch.dict(self.r.ASSEMBLE, max_extra_rows_per_task=2):
+            _, capped = pool.sample("r", history=history, targets={"target"}, new_rows=100)
+        self.assertEqual(capped["protection"]["by_task"], {"old": 2, "weak": 2})
         with self.assertRaises(ValueError):
-            parse_joint(json.dumps({"episodes": evidence[1:]}), target, base, raw)
-        items = parse_joint(json.dumps({"episodes": evidence}), target, base, raw)
-        cache = {}
-        kept, dropped, _ = select_variants(raw, list(base.values())[0], [target], enforce=True, joint=cache,
-                                           reviewer=lambda *args: {"episodes": items})
-        self.assertEqual(len(kept), 2)
-        self.assertIn("template duplicate", dropped[f"{self.task}:3"])
-        raw[f"{self.task}:2"][0]["thought"] = "changed"
-        kept, _, cov = select_variants(raw, list(base.values())[0], [target], enforce=True, joint=cache)
-        self.assertFalse(kept)
-        self.assertTrue(cov[self.task]["pending_joint"])
+            pool.sample("other", reference={"selected": {"old:1": "unrelated"}})
 
-    def test_recovery_requires_specific_evidence_and_adjacent_pair(self):
-        from rsi_joint import parse_joint
-        from rsi_quality import select_variants
-        target = dict(self.rnd.row["targets"][0], recovery=True, recovery_count=1, recovery_skill="wrong tab then back")
-        clean, slip = self.trajectory(1), self.trajectory(2)
-        eid = slip[0]["episode_id"]
-        raw = {clean[0]["episode_id"]: clean, eid: self.r.apply_review(eid, slip, {"mistakes": [0]})}
-        kept, dropped, cov = select_variants(raw, [], [target], enforce=True, joint={}, reviewer=self.mock_joint)
-        self.assertFalse(kept)
-        self.assertIn("does not address", dropped[eid])
-        self.assertEqual(cov[self.task]["missing"], {"recovery": 1, "clean": 0})
-        items = [{"id": k, **v} for k, v in self.mock_joint(target, {}, raw)["episodes"].items()]
-        items[1]["recovery"] = {"mistake": 0, "correction": 2, "symptom": "wrong tab", "repair": "back", "recovery_template": "wrong-tab"}
-        with self.assertRaises(ValueError):
-            parse_joint(json.dumps({"episodes": items}), target, {}, raw)
-        items[1]["recovery"]["correction"] = 1
-        parsed = parse_joint(json.dumps({"episodes": items}), target, {}, raw)
-        self.assertEqual(parsed[eid]["recovery"]["symptom"], "wrong tab")
+    def test_raw_checks_success_identity_budget_images_and_duplicates(self):
+        raw = {f"{self.task}:{i}": self.trajectory(i) for i in range(1, 10)}
+        raw[f"{self.task}:2"] = self.trajectory(2, frame=1)
+        raw[f"{self.task}:3"][-1]["reward"]["success"] = False
+        raw[f"{self.task}:4"][-1]["done"] = False
+        raw[f"{self.task}:5"][0]["app_image"] = "android_world:VlcCreatePlaylist:1000000"
+        raw[f"{self.task}:6"][0]["step_id"] = 1
+        Path(raw[f"{self.task}:7"][0]["image"]).write_bytes(b"bad PNG")
+        raw[f"{self.task}:8"] *= 16
+        raw[f"{self.task}:9"][0]["conversations"][-1]["content"] = '{}'
+        good, bad = self.r.raw_examples(raw, {}, {self.task})
+        self.assertEqual(list(good), [self.task + ":1"])
+        self.assertEqual(len(bad), 8)
+        self.assertIn("exact duplicate", bad[self.task + ":2"])
+        self.assertIn("over budget", bad[self.task + ":8"])
+        self.assertFalse(self.r.raw_examples(raw, raw, {self.task})[0])
 
-    def test_recovery_can_share_the_skill_but_does_not_fake_a_new_entry(self):
-        from rsi_quality import select_variants
-        target = dict(self.rnd.row["targets"][0], recovery=True, recovery_count=1, recovery_skill="wrong tab then back")
-        raw = {f"{self.task}:1": self.trajectory(1), f"{self.task}:2": self.trajectory(2)}
-        slip = f"{self.task}:2"
-        raw[slip] = self.r.apply_review(slip, raw[slip], {"mistakes": [0]})
-        def reviewer(t, old, new):
-            report = self.mock_joint(t, old, new)
-            for eid, entry in report["episodes"].items():
-                entry["entry_variant"] = "grid" if eid.endswith(":3") else "list"
-            report["episodes"][slip]["recovery"] = {"recovery_template": "wrong-tab"}
-            return report
-        def choose(enforce):
-            return select_variants(raw, [], [target], enforce=enforce, joint={}, reviewer=reviewer)
-        kept, _, coverage = choose(False)
-        self.assertEqual(len(kept), 2)
-        self.assertEqual(coverage[self.task]["variants"], 1)
-        self.assertEqual(coverage[self.task]["missing"], {"clean": 1, "recovery": 0})
-        self.assertFalse(choose(True)[0])
-        raw[f"{self.task}:3"] = self.trajectory(3, 650)
-        self.assertEqual(set(choose(True)[0]), {slip, f"{self.task}:3"})
+    def test_raw_whole_episode_cap_and_history_only_mistakes(self):
+        rows = self.trajectory(1)
+        a, b = rows
+        a["mistake"] = True
+        a["thought"] = "I’ve already deleted two; one remains."
+        eid = a["episode_id"]
+        rows = [a, dict(a, step_id=1, id=eid + ":1"), dict(b, step_id=2, id=eid + ":2")]
+        other = self.trajectory(2)
+        with patch.dict(self.r.ASSEMBLE, max_new_rows_per_task=2):
+            good, dropped = self.r.raw_examples({eid: rows, self.task + ":2": other}, {}, {self.task})
+            self.assertEqual(list(good), [self.task + ":2"])
+            self.assertEqual(dropped[eid], "per-task row cap")
+        good, _ = self.r.raw_examples({eid: rows}, {}, {self.task})
+        self.assertEqual([r["step_id"] for r in good[eid]], [2])
+        self.assertEqual(good[eid][0]["history"][0]["thought"], a["thought"])
+        from rsi_replay import ReplayPool
+        pool = ReplayPool()
+        pool.add("raw", [dict(x, source="gpt-teacher") for x in good[eid]],
+                 {"selection": "raw-v1", "added": [{"episode_id": eid, "mistakes": [0, 1]}]})
+        self.assertIn(eid, pool.episodes)
+
+    def test_record_to_follow_does_not_wait_for_approval(self):
+        from unittest.mock import Mock, call
+        rnd = Mock(dry_run=False)
+        with patch.object(self.r, "validate_recording"):
+            self.r.run_steps(rnd, Mock(start="record"))
+        self.assertEqual(rnd.method_calls, [call.record(), call.build(), call.train(), call.follow()])
+
+    def test_consecutive_over_budget_stop(self):
+        rnd = self.rnd
+        rnd.row["targets"][0]["seeds"] = 3
+        rnd.seeds_for = lambda *args: [1, 2, 3]
+        calls = []
+        def bench(task, seed, out, rules):
+            calls.append(rules)
+            folder = out / self.r.PRIMARY / f"{task}-{seed}"
+            folder.mkdir(parents=True)
+            a, b = self.trajectory(seed)
+            (folder / "trajectory.jsonl").write_text("\n".join(map(json.dumps, [a]*30 + [b])))
+            return {"end": "done", "solved": True}
+        with patch.object(rnd, "bench", side_effect=bench):
+            rnd.record()
+        self.assertEqual(len(calls), 2)
+        self.assertIn("31 effective steps", calls[1])
+        self.assertIn("超出官方预算", rnd.row["recording"][self.task]["skipped"])
+        self.assertFalse(rnd.row["recording"][self.task]["failed_seeds"])
+
+    def test_replay_keeps_whole_in_budget_routes_regardless_of_shortest(self):
+        from build_teacher_dataset import build
+        from rsi_replay import load_pool, CONFIG
+        raw = {}
+        for seed, n in enumerate((2, 28, 29), 1):
+            start, end = self.trajectory(seed)
+            eid = start["episode_id"]
+            raw[eid] = [dict(start if i < n - 1 else end, step_id=i, id=f"{eid}:{i}") for i in range(n)]
+        _, rows, _ = build(raw, 8, False)
+        with patch.dict(CONFIG, trusted_replay_roots=["root"]):
+            pool = load_pool(self.rnd.work, "root", [dict(row, source="gpt-teacher") for row in rows])
+        self.assertEqual(sorted(map(len, pool.episodes.values())), [2, 28])
+        self.assertEqual(pool.rejected, {f"{self.task}:3": "over budget"})
+
+    def test_replay_budget_counts_skipped_actions_and_terminate_not_copies(self):
+        from rsi_replay import budget_error
+        eid = 'RecipeDeleteDuplicateRecipes3:2'
+        rows = [{'step_id': i} for i in range(35) if i != 9]
+        self.assertIn('35 steps > budget 34', budget_error(eid, rows))
+        self.assertIsNone(budget_error(eid, rows[:-1] + rows[:5]))
+        self.assertIsNotNone(budget_error(eid, rows[-2:]))
 
     def test_replay_ancestry_not_recursive_sample_and_budget_whole_episodes(self):
+        from build_teacher_dataset import build
         from rsi_replay import load_pool, CONFIG
         root = self.rnd.work
         def episode(seed):
             raw = self.trajectory(seed)
-            _, rows, _ = self.r.build({raw[0]["episode_id"]: raw}, 8, False)
+            _, rows, _ = build({raw[0]["episode_id"]: raw}, 8, False)
             return [{**r, "source": "gpt-teacher"} for r in rows]
         def dataset(name, rows, parent=None, added=()):
             d = root / name
@@ -666,30 +915,16 @@ class RoundQualityTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cyclic"):
             load_pool(root, "cycle", [])
 
-    def test_stage_versions_and_spot_checks_are_bound_to_current_candidates(self):
-        from alvarezgui.rsi import STAGE_VERSIONS, compatible_stage, spot_check_error
-        self.assertTrue(compatible_stage({"policy": "teacher-data-policy-v7"}, "gate2"))
-        self.assertFalse(compatible_stage({"policy": "teacher-data-policy-v7"}, "joint"))
-        report = {"stage_versions": dict(STAGE_VERSIONS, assemble=-1),
-                  "joint": {"T": {"fingerprint": "abc"}}, "proposed": {"T:1": {}, "T:2": {"recovery": True, "fallback": True}}}
-        self.assertTrue(compatible_stage(report, "joint"))
-        self.assertFalse(compatible_stage(report, "assemble"))
-        self.assertIsNotNone(spot_check_error(report))
-        report["spot_checks"] = {"T:1": "abc", "T:2": "stale"}
-        self.assertIn("恢复", spot_check_error(report))
-        report["spot_checks"]["T:2"] = "abc"
-        self.assertIsNone(spot_check_error(report))
-
-    def test_second_mistake_changes_seed_and_lane_is_explicit(self):
+    def test_retry_on_same_seed_and_lane_is_explicit(self):
         self.rnd.row["targets"][0].update(recovery=True, recovery_count=1, recovery_skill="wrong tab then back")
         self.rnd.seeds_for = lambda *args: [1, 2, 3]
-        with patch.object(self.rnd, "bench", side_effect=[{"end": "too_many_mistakes"}, {"solved": True},
+        with patch.object(self.rnd, "bench", side_effect=[{"end": "done"}, {"solved": True},
                                                          {"solved": True}]) as bench:
             self.rnd.record()
-        self.assertEqual([c.args[1] for c in bench.call_args_list], [1, 2, 3])
+        self.assertEqual([c.args[1] for c in bench.call_args_list], [1, 1, 2])
         self.assertIn("clean", bench.call_args_list[1].args[-1])
         self.assertIn("wrong tab then back", bench.call_args_list[2].args[-1])
-        self.assertEqual(self.rnd.row["recording"][self.task]["seed_lane"], {"2": "clean", "3": "recovery"})
+        self.assertEqual(self.rnd.row["recording"][self.task]["seed_lane"], {"1": "clean", "2": "recovery"})
 
     def test_independent_attempts_and_only_success_is_loaded(self):
         paths = []
@@ -710,6 +945,28 @@ class RoundQualityTest(unittest.TestCase):
         self.assertEqual(len(set(paths)), 3)
         self.assertEqual(self.rnd.row["recording"][self.task]["solved"], [1, 2])
         self.assertEqual(len(self.rnd.solved_episodes()), 2)
+
+    def test_mixed_runtime_recording_uses_independent_limits_and_preserves_device_attempt(self):
+        import threading
+        rnd = self.rnd
+        device = 'SimpleSmsSend'
+        rnd.row['targets'].append(dict(rnd.row['targets'][0], task=device))
+        rnd.seeds_for = lambda *args: [11, 12, 13]
+        barrier = threading.Barrier(2, timeout=4)
+        def bench(task, seed, out, rules):
+            if seed == 11:
+                barrier.wait()
+            return {'end': 'start_failed: pool offline'} if task == device else {'end': 'done', 'solved': True}
+        with patch.dict('os.environ', RSI_RECORD_WORKERS='1', RSI_EMULATOR_WORKERS='1'), \
+             patch.object(rnd, 'bench', side_effect=bench), self.assertRaisesRegex(SystemExit, 'pool offline'):
+            rnd.record()
+        fc, em = (rnd.row['recording'][name] for name in (self.task, device))
+        self.assertEqual((fc['runtime_backend'], fc['solved']), ('firecracker', [11, 12]))
+        self.assertEqual((em['runtime_backend'], em['failed_seeds'], em['pending']['failures']), ('docker_emulator', [], 0))
+        self.assertEqual(rnd.row['targets'][1]['gap_type'], 'coverage_gap')
+        with patch.object(rnd, 'bench', return_value={'solved': True}) as again:
+            rnd.record()
+        self.assertEqual([(c.args[0], c.args[1]) for c in again.call_args_list], [(device, 11), (device, 12)])
 
     def test_parallel_tasks_isolate_infra_and_publish_both_snapshots(self):
         import threading
@@ -765,9 +1022,10 @@ class RoundQualityTest(unittest.TestCase):
         rnd = self.rnd
         rnd.seeds_for = lambda *args: [11, 12, 13]
         def step(seed, thought):
-            return {"episode_id": f"{self.task}:{seed}", "conversations": [{"content": json.dumps({
+            return {"episode_id": f"{self.task}:{seed}", "step_id": 0, "conversations": [{"content": json.dumps({
                 "type": "text", "text": "privateTitle", "thought": thought})}]}
-        rnd.replay_pool().episodes.update({f"{self.task}:8": [step(8, "success method")],
+        rnd.replay_pool().episodes.update({f"{self.task}:7": [dict(step(7, "longer path"), step_id=2)],
+                                          f"{self.task}:8": [step(8, "success method")],
                                           "Other:1": [step(1, "other task")]})
         prompts, rules = [], []
         def ask(models, build, parse, **kwargs):
@@ -806,6 +1064,42 @@ class RoundQualityTest(unittest.TestCase):
         self.assertEqual(self.rnd.row["recording"][self.task]["failed_seeds"], [])
         log = (self.rnd.work / "recording/results.jsonl").read_text().splitlines()
         self.assertEqual([json.loads(line)["sandbox_retry"] for line in log], [0, 0, 1, 2, 0])
+
+    def test_resume_replaces_repeated_screen_503_once_without_charging_teacher(self):
+        rnd = self.rnd
+        rnd.row["targets"][0].update(recovery_count=1, recovery_skill="correct the slip")
+        error = {"end": "observe_failed", "error": "screen bridge GET /screen returned 503"}
+        # The first seed succeeded. The second had one real failure before the bridge wedged.
+        rnd.seeds_for = lambda *args: [188, 974]
+        with patch.object(rnd, "bench", side_effect=[{"solved": True}, {"end": "done"}] + [error] * 3):
+            with self.assertRaisesRegex(SystemExit, "974: infrastructure"):
+                rnd.record()
+        rnd.seeds_for = lambda *args: [189, 976]
+        for expected in (974, 189, 189, 189):
+            with patch.object(rnd, "bench", return_value=error) as bench:
+                with self.assertRaisesRegex(SystemExit, f"{expected}: infrastructure"):
+                    rnd.record()
+            self.assertEqual([c.args[1] for c in bench.call_args_list], [expected] * 3)
+        state = rnd.row["recording"][self.task]
+        self.assertEqual(state["replaced_screen_seed"], {"seed": 974, "lane": "recovery", "failures": 1})
+        self.assertEqual(state["pending"], {"seed": 189, "lane": "recovery", "failures": 0})
+        self.assertEqual(state["failed_seeds"], [])
+        self.assertIn("503", state["voided_seeds"]["974"])
+        with patch.object(rnd, "bench", return_value={"solved": True}):
+            rnd.record()
+        self.assertEqual(rnd.row["recording"][self.task]["solved"], [188, 189])
+
+    def test_mixed_observation_errors_do_not_replace_seed(self):
+        rnd = self.rnd
+        rnd.seeds_for = lambda *args: [974, 189]
+        error = {"end": "observe_failed", "error": "screen bridge GET /screen returned 503"}
+        with patch.object(rnd, "bench", side_effect=[{"end": "observe_failed"}] + [error] * 5):
+            for _ in range(2):
+                with self.assertRaisesRegex(SystemExit, "974: infrastructure"):
+                    rnd.record()
+        with patch.object(rnd, "bench", return_value={"solved": True}) as bench:
+            rnd.record()
+        self.assertEqual([c.args[1] for c in bench.call_args_list], [974, 189])
 
     def test_sandbox_exhaustion_keeps_checkpoint_and_pause_is_honored(self):
         self.rnd.seeds_for = lambda *args: [974, 975]
@@ -875,25 +1169,7 @@ class RoundQualityTest(unittest.TestCase):
             rnd.record()
         self.assertEqual([c.args[1] for c in bench.call_args_list], [4, 5])
 
-    def test_automatic_replacement_stops_at_cap_or_new_route(self):
-        state = {"solved": [1, 2], "failed_seeds": []}
-        self.rnd.row["recording"][self.task] = state
-        def solved():
-            return {f"{self.task}:{i}": self.trajectory(i) for i in state["solved"]}
-        def refill(counts):
-            self.assertEqual(counts[self.task], 1)
-            state["solved"].append(len(state["solved"]) + 1)
-        self.rnd.solved_episodes, self.rnd.record = solved, refill
-        with patch.object(self.rnd, "review_one", return_value={"verdict": "keep"}) as review:
-            self.rnd.review(refill=True)
-            self.assertEqual(review.call_count, 5)
-            self.assertEqual(len(state["solved"]), 5)
-            self.assertEqual(state["coverage"]["need"], 1)
-            self.assertFalse(self.rnd.episodes()[0])
-            self.rnd.review(refill=True)
-            self.assertEqual(review.call_count, 5)
-
-    def test_build_after_spot_check_recomputes_coverage_and_writes_qc(self):
+    def test_raw_build_ignores_legacy_review_and_writes_qc(self):
         from unittest.mock import MagicMock
         rnd = self.rnd
         rnd.connection = MagicMock()
@@ -902,46 +1178,42 @@ class RoundQualityTest(unittest.TestCase):
                                            "seed_teacher": {"1": self.r.PRIMARY, "2": self.r.PRIMARY, "3": self.r.FALLBACK}}
         raw = {rows[0]["episode_id"]: rows for rows in (self.trajectory(1), self.trajectory(2), self.trajectory(3, 700))}
         rnd.solved_episodes = lambda: raw
-        with patch.object(rnd, "review_one", return_value={"verdict": "keep"}):
-            rnd.review()
-        path = rnd.work / "gate2.json"
-        report = json.loads(path.read_text())
-        report["episodes"][f"{self.task}:1"]["human"] = "reject"
-        path.write_text(json.dumps(report))
-        with self.assertRaisesRegex(SystemExit, "stale joint"):
-            rnd.episodes()
-        rnd.review()
-        with self.assertRaisesRegex(SystemExit, "抽查"):
-            rnd.build()
-        report = json.loads(path.read_text())
-        report["spot_checks"] = {f"{self.task}:2": report["joint"][self.task]["fingerprint"]}
-        path.write_text(json.dumps(report))
+        (rnd.work / "gate2.json").write_text("obsolete, not read")
+        raw[self.task + ":2"][0]["thought"] = "I’ve already checked the prior page."
         with patch.object(self.r, "DATA", rnd.work / "data"), patch.object(self.r, "CFS", rnd.work / "cfs"), \
                 patch.object(self.r.subprocess, "run"):
             rnd.build()
             folder = self.r.CFS / rnd.row["dataset_version"]
             qc = json.loads((folder / "qc.json").read_text())
             rows = [json.loads(line) for line in (folder / "train.jsonl").read_text().splitlines()]
-        self.assertEqual(qc["dropped"][0]["human"], "reject")
-        self.assertEqual({e["seed"] for e in qc["added"]}, {2, 3})
+        self.assertEqual((qc["schema_version"], qc["output_format"]), ("android-sft-v1", "thought-action-v1"))
+        sql, params = rnd.connection.execute.call_args.args
+        self.assertIn("schema_version, output_format", sql)
+        self.assertEqual(params[2:], ("android-sft-v1", "thought-action-v1", len(rows)))
+        self.assertEqual({row["output_format"] for row in rows}, {"thought-action-v1"})
+        self.assertEqual(qc["dropped"], [])
+        self.assertEqual({e["seed"] for e in qc["added"]}, {1, 2, 3})
         self.assertEqual({r["source"] for r in rows}, {"gpt-teacher", "opus-teacher"})
-        self.assertEqual(len(rows), 4 * self.r.REPEAT)
+        self.assertEqual(len(rows), 6)
+        self.assertTrue(all(not a["thought_rewrites"] for a in qc["added"]))
+        row = next(x for x in rows if x["id"] == self.task + ":2:0")
+        self.assertEqual(json.loads(row["conversations"][-1]["content"])["thought"], raw[self.task + ":2"][0]["thought"])
 
-    def test_cross_review_runs_through_parser_and_preserves_reject(self):
-        import teacher_bench
-        rows = self.trajectory(1)
-        self.rnd.row["recording"][self.task] = {"seed_teacher": {"1": self.r.PRIMARY}}
-        reply = {"content": [{"type": "text", "text": '{"verdict":"reject","mistakes":[0]}'}]}
-        with patch.object(teacher_bench, "_post", return_value=reply) as post:
-            review = self.rnd.review_one(rows[0]["episode_id"], rows, {})
-        self.assertEqual(review["verdict"], "reject")
-        self.assertEqual(post.call_count, 1)
-        self.assertEqual(review["reviewer"], self.r.FALLBACK)
-
-    def test_recovery_is_history_only(self):
-        rows = self.trajectory(1)
-        eid = rows[0]["episode_id"]
-        edited = self.r.apply_review(eid, rows, {"mistakes": [0]})
-        _, out, _ = self.r.build({eid: edited}, 8, False)
-        self.assertEqual([r["step_id"] for r in out], [1])
-        self.assertEqual(out[0]["history"][0]["type"], "tap")
+    def test_reference_queues_one_three_way_eval_and_follows_it(self):
+        from unittest.mock import MagicMock
+        rnd = self.rnd
+        rnd.row.update(diagnosis={"reference_version": "reviewed"}, run_id="run", base_version="base")
+        rnd.cfg = {"POSTGRES_HOST": "test", "CONSOLE_PASSWORD": "test"}
+        rnd.connection = MagicMock()
+        run = {"status": "SUCCEEDED", "metrics": {"model_version": "raw-final"}}
+        versions = ["base", "raw-final-merged", "reviewed"]
+        rnd.connection.execute.return_value.fetchone.side_effect = [run, None, run, {"eval_id": "e", "model_versions": versions}]
+        with patch.object(self.r, "RegistryStore"), patch.object(self.r, "CFS_ROOT", rnd.work), patch.object(self.r, "ControlPlane") as cp:
+            rnd.follow()
+            cp.return_value.call.assert_called_once()
+            body, key = cp.return_value.call.call_args.args[2:]
+            self.assertEqual(body["model_versions"], versions)
+            self.assertEqual((body["trials_per_task"], body["step_budget"]), (4, "official"))
+            self.assertEqual(key["Idempotency-Key"], "run:auto-eval")
+            self.assertEqual(rnd.row["model_version"], versions[1])
+            self.assertEqual(rnd.row["status"], "EVALUATING")

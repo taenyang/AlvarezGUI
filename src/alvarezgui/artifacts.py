@@ -16,7 +16,7 @@ from alvarezgui.node_agent.runtime import RuntimeOperationError
 MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
 
 
-def client(settings: Settings):
+def client(settings: Settings, *, timeout: float | None = None):
     return boto3.client(
         "s3",
         endpoint_url=settings.minio_endpoint,
@@ -24,8 +24,8 @@ def client(settings: Settings):
         aws_secret_access_key=settings.minio_root_password.get_secret_value(),
         region_name="us-east-1",
         config=Config(
-            connect_timeout=3,
-            read_timeout=settings.model_request_timeout_seconds,
+            connect_timeout=3 if timeout is None else timeout,
+            read_timeout=settings.model_request_timeout_seconds if timeout is None else timeout,
             retries={"total_max_attempts": 1},
         ),
     )

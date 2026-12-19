@@ -29,6 +29,7 @@ class SchedulerTest(unittest.TestCase):
         self.redis = redis.Redis(
             host=self.settings.redis_host,
             port=self.settings.redis_port,
+            db=15,  # Backend-routing tests use the real stream names, never the platform Redis DB.
             decode_responses=True,
         )
         self.stream = f"alvarez:test:{uuid.uuid4().hex}"
@@ -227,10 +228,7 @@ class SchedulerTest(unittest.TestCase):
                 policy_version="policy-v1", max_steps=2, runtime_backend="docker_emulator",
             ), uuid.uuid4().hex)[0]
         stream = stream_for_backend("docker_emulator")
-        # Isolate the Redis database so test cleanup never touches platform streams.
-        redis_client = self.redis.__class__(
-            host=settings.redis_host, port=settings.redis_port, db=15, decode_responses=True,
-        )
+        redis_client = self.redis
         redis_client.delete(stream)
         self.addCleanup(redis_client.delete, stream)
         scheduler = Scheduler(settings, redis_client, group=self.group, max_active=1)

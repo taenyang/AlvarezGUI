@@ -114,6 +114,7 @@ class SglangAdapterTest(unittest.TestCase):
                 self.assertEqual(response.output_format, "desktop-action-v1")
                 self.assertEqual(response.action["type"], "double_click")
                 self.assertIn('"type":"hotkey"', prompt)
+                self.assertIn('"x":320,"y":640', prompt)
                 self.assertNotIn('"type":"back"', prompt)
                 # The same base model on a phone task keeps the phone protocol and rejects desktop actions.
                 with self.assertRaises(InvalidActionOutputError):

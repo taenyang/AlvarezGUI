@@ -23,6 +23,7 @@ from alvarezgui.model import InferenceRequest, InvalidActionOutputError, ModelSe
 from alvarezgui.model_http import HttpModelService
 from alvarezgui.policy_output import MAX_HISTORY, action_space_for, retry_hint
 from alvarezgui.node_agent.factory import runtime_from_settings
+from alvarezgui.node_agent.osworld import OsworldRuntime
 from alvarezgui.node_agent.runtime import (
     InvalidStateError,
     Runtime,
@@ -350,6 +351,10 @@ class Consumer:
         self._process(fields)
         self.redis.xack(self.stream, self.group, message_id)
 
+    def _reference_timing(self, context: dict[str, Any]) -> bool:
+        return (context.get('task_type') == 'osworld' and bool(context.get('eval_id'))
+                and self.settings.osworld_eval_timing == 'reference')
+
     def _process(self, fields: dict[str, Any]) -> None:
         task_id = _field(fields, TASK_ID_FIELD)
         episode_id = _field(fields, EPISODE_ID_FIELD)
@@ -378,12 +383,15 @@ class Consumer:
             try:
                 health = self.runtime.health(sandbox_id)
             except SandboxNotFoundError:
-                self.runtime.create(sandbox_id)
-            else:
-                if health.state is SandboxState.STOPPED:  # destroyed by an earlier attempt of this task
+                health = None
+            if health is None or health.state is SandboxState.STOPPED:
+                # The QEMU port map is fixed at creation, before task setup.
+                if self._reference_timing(dispatch) and isinstance(self.runtime, OsworldRuntime):
+                    self.runtime.create(sandbox_id, reference_timing=True)
+                else:
                     self.runtime.create(sandbox_id)
-                elif not health.healthy:
-                    raise RuntimeOperationError(f"sandbox is unhealthy: {sandbox_id}")
+            elif not health.healthy:
+                raise RuntimeOperationError(f"sandbox is unhealthy: {sandbox_id}")
         except Exception as exc:
             self._destroy(sandbox_id)
             self._store_call("mark_failed_allocation", task_id, episode_id, str(exc))
@@ -393,12 +401,13 @@ class Consumer:
             context = self._store_call("get_execution_context", task_id, episode_id)
             if context is None:
                 raise RuntimeOperationError("task execution context is missing")
-            initialized = self.runtime.initialize_task(
-                sandbox_id,
-                context["task_type"],
-                context["app_image"],
-                context["instruction"],
-            )
+            args = (sandbox_id, context['task_type'], context['app_image'], context['instruction'])
+            if self._reference_timing(context):
+                if not isinstance(self.runtime, OsworldRuntime):
+                    raise RuntimeOperationError('OSWorld evaluation requires the desktop runtime')
+                initialized = self.runtime.initialize_task(*args, reference_timing=True)
+            else:
+                initialized = self.runtime.initialize_task(*args)
         except Exception as exc:
             log.warning("task %s failed to initialize in %s", task_id, sandbox_id, exc_info=True)
             self._destroy(sandbox_id)
@@ -483,6 +492,13 @@ class Consumer:
                 if result["reward"].get("invalid_action"):
                     # Treat actions refused by the runtime like unparseable output.
                     invalid = f"invalid action-v1 output: {action} is outside the task controls"
+                elif (not result['done'] and context.get('task_type') == 'osworld'
+                      and context['current_step'] + 1 >= context['max_steps']):
+                    # postconfig may mutate the guest. Grade once, before teardown,
+                    # and persist the original action and reward in one transaction.
+                    if not isinstance(self.runtime, OsworldRuntime):
+                        raise RuntimeOperationError('OSWorld grading requires the desktop runtime')
+                    result = self.runtime.finish_at_step_limit(sandbox_id)
             else:
                 result = {"done": False, "reward": {"total": 0.0, "success": False}}
             if invalid is not None:
@@ -542,9 +558,11 @@ class Consumer:
             )
             raise RuntimeOperationError("sandbox lease expired")
         snapshot_id = None
+        pause_guest = not self._reference_timing(context)
         try:
-            self.runtime.pause(sandbox_id)
-            if self.wait_mode == "snapshot_stop":
+            if pause_guest:
+                self.runtime.pause(sandbox_id)
+            if pause_guest and self.wait_mode == "snapshot_stop":
                 snapshot_id = self.runtime.snapshot(sandbox_id).snapshot_id
             request = InferenceRequest(
                 request_id=f"{context['episode_id']}-{context['current_step']}",
@@ -602,7 +620,7 @@ class Consumer:
                 raise RuntimeOperationError("sandbox lease expired")
             if snapshot_id is not None:
                 self.runtime.restore(sandbox_id, snapshot_id)
-            else:
+            elif pause_guest:
                 self.runtime.resume(sandbox_id)
             if not self._store_call(
                 "mark_running_after_model", context["task_id"], context["episode_id"], lease_id
@@ -632,6 +650,7 @@ class Consumer:
             return self.runtime.observe(sandbox_id)
         except Exception:
             # The final screenshot is only for display; never fail a finished episode over it.
+            log.warning("final observation unavailable for %s", sandbox_id, exc_info=True)
             return None
 
     def _destroy(self, sandbox_id: str) -> None:

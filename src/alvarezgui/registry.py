@@ -6,7 +6,7 @@ import shutil
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Annotated, Any, Callable, Literal
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
@@ -15,6 +15,7 @@ from psycopg.types.json import Json
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from alvarezgui.node_agent.android_tasks import TASK_SETS, resolve_android_task
+from alvarezgui.sft_plan import SFTPlanConfig
 
 
 class RegistryConflictError(Exception):
@@ -76,10 +77,15 @@ class ModelVersionRequest(BaseModel):
     run_id: str | None = Field(default=None, min_length=1)
 
 
+ANDROID_SFT_SCHEMA = "android-sft-v1"
+OutputFormat = Literal["action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1"]
+
+
 class DatasetRequest(BaseModel):
     dataset_version: str = Field(min_length=1)
     source: str = Field(min_length=1)
     schema_version: str = Field(min_length=1)
+    output_format: OutputFormat | None = None
     sample_count: int = Field(ge=0)
 
 
@@ -96,35 +102,74 @@ class TaskSpec(BaseModel):
         return self
 
 
-class TrainingConfig(BaseModel):
-    """Whitelisted training knobs; paths and commands are resolved server-side, never accepted."""
+class SFTRecipeConfig(BaseModel):
+    """Portable training settings only. No run identity, data sources or evaluation settings."""
 
     model_config = ConfigDict(extra="forbid")
 
-    model_name: str | None = Field(
-        default=None,
-        min_length=1,
-        max_length=100,
-        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
-    )
     finetuning_method: Literal["full", "lora"] = "full"
-    output_format: Literal["action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1"] = "action-v1"
+    output_format: OutputFormat = "action-v1"
     train_merger_mlp: bool = False
     batch_size: int = Field(default=1, ge=1, le=16)
     cache_preprocessed: bool = False
     gradient_checkpointing: bool = True
     # SFT reshuffles rows every epoch by default; policy algorithms keep rollout order (forced off below).
     shuffle: bool = True
-    # Every run trains on H800 (on-demand Kubernetes pods, concurrent); older runs may record "4090".
-    accelerator: Literal["h800"] = "h800"
+    sft_plan: SFTPlanConfig | None = None
     learning_rate: float = Field(default=1e-6, gt=0, le=1e-3)
     epochs: int = Field(default=1, ge=1, le=10)
     gradient_accumulation: int = Field(default=1, ge=1, le=64)
+    # Gradient L2-norm clip per optimizer update; None leaves gradients unclipped.
+    max_grad_norm: float | None = Field(default=None, gt=0, le=1000)
+    seed: int = Field(default=0, ge=0, lt=2**32)
+    # Keep every N-th round (online RL) or epoch (offline) as a checkpoint; None keeps only the final model.
+    checkpoint_every: int | None = Field(default=None, ge=1, le=100)
+    # Keep only the newest trainable-only state for preempted SFT pods.
+    resume_every_updates: int | None = Field(default=None, ge=1, le=100_000)
+
+    @model_validator(mode="after")
+    def _compatible(self) -> "SFTRecipeConfig":
+        if self.train_merger_mlp and self.finetuning_method != "lora":
+            raise ValueError("train_merger_mlp requires LoRA")
+        if self.sft_plan is not None:
+            self.sft_plan.validate_budget(self.epochs, self.shuffle)
+        return self
+
+    @property
+    def rsi_compatible(self) -> bool:
+        return self.finetuning_method == "lora" and self.train_merger_mlp and self.output_format == "thought-action-v1"
+
+
+RecipeName = Annotated[str, Field(min_length=1, max_length=80, pattern=r"^[\p{L}\p{N}][\p{L}\p{N} ._-]*$")]
+
+
+class RecipeRef(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: RecipeName
+    version: int = Field(ge=1, le=2**31 - 1, strict=True)
+
+
+class SaveRecipeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: RecipeName
+    config: SFTRecipeConfig
+
+
+class TrainingConfig(SFTRecipeConfig):
+    """Whitelisted training knobs; paths and commands are resolved server-side, never accepted."""
+
+    recipe: RecipeRef | None = None
+    model_name: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
+    )
+    # Every run trains on H800 (on-demand Kubernetes pods, concurrent); older runs may record "4090".
+    accelerator: Literal["h800"] = "h800"
     # Clip range [1 - clip_epsilon, 1 + clip_epsilon_high]; clip_epsilon_high None means symmetric.
     clip_epsilon: float = Field(default=0.2, gt=0, le=1)
     clip_epsilon_high: float | None = Field(default=None, gt=0, le=1)
-    # Gradient L2-norm clip per optimizer update; None leaves gradients unclipped.
-    max_grad_norm: float | None = Field(default=None, gt=0, le=1000)
     # Policy-algorithm components (training_agent.step_advantages). None takes the algorithm's preset
     # (ALGORITHM_PRESETS), so a run that sets none of them trains exactly as that algorithm did before.
     advantage_std: bool | None = None  # divide (r - mean) by the group std
@@ -155,12 +200,8 @@ class TrainingConfig(BaseModel):
     temperature: float = Field(default=1.0, ge=0, le=2)
     max_steps: int = Field(default=3, ge=1, le=50)
     eval_trials: int = Field(default=4, ge=0, le=50)
-    seed: int = 0
-    # Keep every N-th round (online RL) or epoch (offline) as a checkpoint; None keeps only the final model.
-    checkpoint_every: int | None = Field(default=None, ge=1, le=100)
-    # SFT: also save the (trainable-only) resume state every N optimizer updates, so a preempted pod loses
-    # at most N updates instead of the epoch in progress. Only the newest state is kept.
-    resume_every_updates: int | None = Field(default=None, ge=1, le=100_000)
+    # RSI must evaluate with trials 0..N-1 even when the recipe uses a different training seed.
+    eval_seed: int | None = Field(default=None, ge=0, lt=2**31)
     # Registered model the automatic evaluation runs in the same request as the trained one, so the two are
     # compared on the same day (AndroidWorld scores drift across days). None evaluates the trained model alone.
     eval_baseline: str | None = Field(default=None, min_length=1, max_length=200)
@@ -181,6 +222,10 @@ class TrainingConfig(BaseModel):
             if getattr(self, key) and getattr(self, key) != expanded:
                 raise ValueError(f"{key} conflicts with task set {name!r}")
             setattr(self, key, expanded)
+        # Trial seeds are consecutive and stored in PostgreSQL integer columns.
+        first_seed = self.seed if self.eval_seed is None else self.eval_seed
+        if self.eval_tasks and self.eval_trials and first_seed + self.eval_trials > 2**31:
+            raise ValueError("自动评测 seed 超出范围，最后一次须小于 2^31")
         # One rollout request carries at most 16 groups.
         if self.tasks_per_round is None and len(self.tasks) > 16:
             raise ValueError("tasks_per_round is required for more than 16 tasks")
@@ -203,10 +248,12 @@ class TrainingRunRequest(BaseModel):
         explicit_shuffle = "shuffle" in self.config.model_fields_set and self.config.shuffle
         if self.algorithm != "sft" and (self.config.train_merger_mlp or explicit_shuffle):
             raise ValueError("merger and shuffling currently require SFT")
+        if self.algorithm != 'sft' and self.config.sft_plan is not None:
+            raise ValueError('sft_plan requires SFT')
         if self.algorithm != "sft":
+            if self.config.recipe is not None:
+                raise ValueError("recipe requires SFT")
             self.config.shuffle = False
-        if self.config.train_merger_mlp and self.config.finetuning_method != "lora":
-            raise ValueError("train_merger_mlp requires LoRA")
         components = ("advantage_std", "drop_zero_variance_groups", "overlong", "loss_normalization",
                       "loss_normalization_constant", "step_advantage_omega", "step_advantage_gamma",
                       "credit_assignment")
@@ -312,19 +359,51 @@ class RegistryStore:
                 return self.connection.execute(
                     """
                     INSERT INTO datasets
-                        (dataset_version, source, schema_version, sample_count)
-                    VALUES (%s, %s, %s, %s)
-                    RETURNING dataset_version, source, schema_version, sample_count, created_at
+                        (dataset_version, source, schema_version, output_format, sample_count)
+                    VALUES (%s, %s, %s, %s, %s)
+                    RETURNING dataset_version, source, schema_version, output_format, sample_count, created_at
                     """,
                     (
                         request.dataset_version,
                         request.source,
                         request.schema_version,
+                        request.output_format,
                         request.sample_count,
                     ),
                 ).fetchone()
             except psycopg.errors.UniqueViolation as exc:
                 raise RegistryConflictError("dataset version already exists") from exc
+
+    def save_recipe(self, request: SaveRecipeRequest) -> dict:
+        with self.connection.transaction():
+            # Serialize writers for one name, including the first version (no row to lock yet).
+            self.connection.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("sft:" + request.name,))
+            return self.connection.execute(
+                """INSERT INTO training_recipes (name, version, config)
+                   SELECT %s, COALESCE(max(version), 0) + 1, %s
+                   FROM training_recipes WHERE name = %s
+                   RETURNING name, version, config, created_at""",
+                (request.name, Json(request.config.model_dump(mode="json")), request.name),
+            ).fetchone()
+
+    def list_recipes(self) -> list[dict]:
+        return self.connection.execute(
+            "SELECT name, version, config, created_at FROM training_recipes ORDER BY name, version DESC"
+        ).fetchall()
+
+    def recipe_config(self, ref: RecipeRef) -> SFTRecipeConfig:
+        row = self.connection.execute(
+            "SELECT config FROM training_recipes WHERE name = %s AND version = %s", (ref.name, ref.version),
+        ).fetchone()
+        if row is None:
+            raise VersionNotFoundError(f"训练配方不存在：{ref.name} v{ref.version}")
+        return SFTRecipeConfig.model_validate(row["config"])
+
+    def check_recipe(self, config: TrainingConfig) -> None:
+        if config.recipe is not None:
+            saved = self.recipe_config(config.recipe)
+            if config.model_dump(include=set(SFTRecipeConfig.model_fields)) != saved.model_dump():
+                raise RegistryConflictError("训练参数与配方版本不一致，请另存新版本或取消关联")
 
     def _new_run_id(self, request: TrainingRunRequest, start: datetime | None = None) -> str:
         """run_<algorithm>_<data>_<YYYYmmdd-HHMMSS> in UTC+8; data is the online train_set or
@@ -351,6 +430,10 @@ class RegistryStore:
         idempotency_key: str,
     ) -> tuple[dict[str, Any], bool]:
         values = request.model_dump(mode="json")
+        # Omit absent extensions so legacy idempotency fingerprints remain valid.
+        for key in ("sft_plan", "recipe", "eval_seed"):
+            if values["config"][key] is None:
+                values["config"].pop(key)
         fingerprint = _fingerprint(values)
         legacy_values = {key: value for key, value in values.items() if key != "runtime_backend"}
         accepted_fingerprints = {fingerprint}
@@ -371,6 +454,7 @@ class RegistryStore:
                 if existing["request_fingerprint"] not in accepted_fingerprints:
                     raise RegistryConflictError("idempotency key conflict")
                 return existing, False
+            self.check_recipe(request.config)
             versions = [request.base_model]
             if request.config.eval_baseline:
                 versions.append(request.config.eval_baseline)
@@ -388,8 +472,8 @@ class RegistryStore:
                 INSERT INTO training_runs (
                     run_id, algorithm, base_model, dataset_version,
                     environment_version, reward_version, runtime_backend, config, status,
-                    idempotency_key, request_fingerprint
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'QUEUED', %s, %s)
+                    idempotency_key, request_fingerprint, baseline_pending
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'QUEUED', %s, %s, %s)
                 ON CONFLICT (idempotency_key) DO NOTHING
                 RETURNING run_id, algorithm, base_model, dataset_version,
                           environment_version, reward_version, runtime_backend, config, status,
@@ -406,6 +490,7 @@ class RegistryStore:
                     Json(values["config"]),
                     idempotency_key,
                     fingerprint,
+                    bool(request.config.eval_baseline and request.config.eval_trials and request.config.eval_tasks),
                 ),
             ).fetchone()
             if inserted is not None:
@@ -812,6 +897,12 @@ class RegistryStore:
                 "OR checkpoint_uri = %s",
                 (version, version, checkpoint_uri),
             ),
+            # An unrelated comparison model must not be cascaded into deletion of the run.
+            "pending_eval_baselines": (
+                "SELECT count(*) AS count FROM training_runs WHERE config->>'eval_baseline' = %s "
+                "AND baseline_pending AND status IN ('QUEUED', 'RUNNING', 'SUCCEEDED')",
+                (version,),
+            ),
             "evaluations": (
                 "SELECT count(*) AS count FROM evaluations WHERE model_versions @> %s::jsonb",
                 (Json([version]),),
@@ -974,7 +1065,7 @@ class RegistryStore:
         with self.connection.transaction():
             return self.connection.execute(
                 """
-                SELECT dataset_version, source, schema_version, sample_count, created_at
+                SELECT dataset_version, source, schema_version, output_format, sample_count, created_at
                 FROM datasets ORDER BY created_at
                 """
             ).fetchall()

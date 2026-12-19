@@ -171,6 +171,34 @@ class ActionSpaceProtocolTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_policy_output('{"thought":"Save.","type":"hotkey","keys":["ctrl","s"]}', "desktop-action-v1")
 
+    def test_desktop_examples_are_for_base_models_only_and_never_repair_predictions(self):
+        for fmt in ('desktop-action-v1', 'desktop-thought-action-v1'):
+            prompt = policy_instruction('Edit', fmt, base_model=True)
+            self.assertNotIn('Example syntax', policy_instruction('Edit', fmt))
+            example = prompt.split('Example syntax only: ')[1].split('}.')[0] + '}'
+            self.assertEqual(parse_policy_output(example, fmt)['y'], 640)
+            for raw in ('{"type":"tap","x":499,217}', '{"type":"tap","x":":45","y":":70"}'):
+                with self.assertRaises(ValueError):
+                    parse_policy_output(raw, fmt)
+                hint = retry_hint(raw, fmt)
+                self.assertIn(example, hint)
+                self.assertNotIn(raw, hint)
+                self.assertLessEqual(len(hint), 400)
+        for fmt in ('action-v1', 'thought-action-v1'):
+            self.assertEqual(policy_instruction('Edit', fmt), policy_instruction('Edit', fmt, base_model=True))
+
+    def test_desktop_retries_keep_the_original_action_kind(self):
+        for kind, raw in [('double_click', '{"type":"double_click","x":963,837}'),
+                          ('right_click', '{"type":"right_click","x":2}'),
+                          ('swipe', '{"type":"swipe","x1":1,"y1":2,"x2":3,"y1":4,"duration_ms":500}')]:
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                parse_policy_output(raw, 'desktop-action-v1')
+            hint = retry_hint(raw, 'desktop-action-v1')
+            example = hint.split('Example syntax only: ')[1].split('}.')[0] + '}'
+            self.assertEqual(parse_policy_output(example, 'desktop-action-v1')['type'], kind)
+            self.assertNotIn(raw, hint)
+        self.assertNotIn('Example syntax only', retry_hint('{"type":"text"}', 'desktop-action-v1'))
+
     def test_desktop_prompt_lists_every_desktop_action_and_no_phone_one(self):
         from alvarezgui.action import DESKTOP_ACTIONS
 

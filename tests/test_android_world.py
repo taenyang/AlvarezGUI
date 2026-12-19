@@ -32,24 +32,18 @@ class AndroidWorldTest(unittest.TestCase):
         train = [t["app_image"] for t in TASK_SETS["android_world-train"]["tasks"]]
         evaluation = [t["app_image"] for t in TASK_SETS["android_world-eval"]["tasks"]]
         names = lambda images: sorted(image.split(":")[1] for image in images)
-        from alvarezgui.node_agent.android_world_tasks import (EASY_TASKS, EVAL_GOALS, NOOP_EVAL_TASKS, DOCKER_TASKS)
-        # Operation splits exclude no-op and device-backed tasks; each has an independent set.
+        from alvarezgui.node_agent.android_world_tasks import DOCKER_TASKS, EVAL_GOALS, NOOP_EVAL_TASKS
+        # Only evaluation combines operations, no-ops and device-backed tasks.
         operation_tasks = sorted(set(EVAL_GOALS) - NOOP_EVAL_TASKS - DOCKER_TASKS)
         self.assertEqual(names(train), operation_tasks)
-        self.assertEqual(names(evaluation), operation_tasks)
-        self.assertEqual(len(evaluation), 95)
+        self.assertEqual(names(evaluation), sorted(EVAL_GOALS))
+        self.assertEqual(len(evaluation), 116)
+        self.assertNotIn("android_world-eval-noop", TASK_SETS)
+        self.assertNotIn("android_world-docker-emulator-eval", TASK_SETS)
         docker_train = [t["app_image"] for t in TASK_SETS["android_world-docker-emulator-train"]["tasks"]]
-        docker_eval = [t["app_image"] for t in TASK_SETS["android_world-docker-emulator-eval"]["tasks"]]
         self.assertEqual(names(docker_train), sorted(DOCKER_TASKS))
-        self.assertEqual(names(docker_eval), sorted(DOCKER_TASKS))
-        self.assertEqual(len(docker_eval), 14)
-        self.assertFalse(set(docker_train) & set(docker_eval))
-        noop = [t["app_image"] for t in TASK_SETS["android_world-eval-noop"]["tasks"]]
-        self.assertEqual(names(noop), sorted(NOOP_EVAL_TASKS))
-        self.assertFalse(set(noop) & set(train))
-        easy = [t["app_image"] for t in TASK_SETS["android_world-eval-easy"]["tasks"]]
-        self.assertEqual(names(easy), sorted(EASY_TASKS))  # every easy task is preflighted
-        self.assertTrue(set(easy) < set(evaluation))  # same seed: scores compare with the full set
+        self.assertEqual(len(docker_train), 14)
+        self.assertFalse(set(docker_train) & set(evaluation))
         self.assertEqual(set(EVAL_GOALS), set(SUPPORTED_TASKS))
         self.assertEqual({n for n in EVAL_GOALS if n.endswith("Verify")}, NOOP_EVAL_TASKS)
         self.assertFalse(set(train) & set(evaluation))

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+import psycopg
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
@@ -264,8 +265,112 @@ class MaintenanceTest(unittest.TestCase):
         self.assertEqual(maintenance.gc(self.settings, apply=True)["active"], 1)
         self.assertEqual(self.storage.deleted, [])
 
+    def test_gc_one_scan_and_no_table_lock_even_during_delete(self):
+        for i in range(12):
+            self.storage.add(f"screenshots/orphan-{i}")
+        delete = self.storage.delete_object
+        with self.connection() as writer:
+            writer.autocommit = True
+            writer.execute("SET lock_timeout = '200ms'")
+            writer.execute("INSERT INTO nodes (node_id, role) VALUES ('worker', 'microvm')")
+
+            def during_delete(**kwargs):
+                writer.execute("UPDATE nodes SET last_heartbeat_at = clock_timestamp()")
+                # A reference-bearing update, unlike an ordinary heartbeat, must wait.
+                if not self.storage.deleted:
+                    with self.assertRaises(psycopg.errors.LockNotAvailable):
+                        writer.execute("UPDATE nodes SET resources = %s", (Jsonb({
+                            "image": f"s3://{self.storage.bucket}/{kwargs['Key']}",
+                        }),))
+                delete(**kwargs)
+
+            with patch.object(self.storage, "delete_object", side_effect=during_delete), \
+                    patch.object(maintenance, "_references", wraps=maintenance._references) as scan:
+                result = maintenance.gc(self.settings, apply=True)
+        self.assertEqual((result["deleted"], result["errors"], scan.call_count), (12, 0, 1))
+
+    def test_gc_uncommitted_writer_prevents_snapshot_and_deletion(self):
+        uri = self.storage.add("screenshots/uncommitted")
+        with self.connection() as writer:
+            writer.execute("UPDATE tasks SET instruction = %s", (uri,))
+            self.assertEqual(maintenance.gc(self.settings, apply=True)["busy"], 1)
+        self.assertEqual(maintenance.gc(self.settings, apply=True)["referenced"], 1)
+        self.assertEqual(self.storage.deleted, [])
+
+    def test_gc_write_during_snapshot_does_not_block_or_escape_recheck(self):
+        uri = self.storage.add("screenshots/during-scan")
+        scan = maintenance._references
+        calls = 0
+
+        def during_scan(connection, bucket):
+            nonlocal calls
+            calls += 1
+            result = scan(connection, bucket)
+            if calls == 1:
+                with self.connection() as writer:
+                    writer.execute("SET LOCAL lock_timeout = '200ms'")
+                    writer.execute("UPDATE episodes SET result = %s", (Jsonb({"image_uri": uri}),))
+            return result
+
+        with patch.object(maintenance, "_references", side_effect=during_scan):
+            result = maintenance.gc(self.settings, apply=True)
+        self.assertEqual((calls, result["referenced"], result["errors"]), (2, 1, 0))
+        self.assertEqual(self.storage.deleted, [])
+
+    def test_gc_late_node_reference_during_head_and_bounded_rescan(self):
+        uri = self.storage.add("screenshots/late")
+        self.storage.add("screenshots/orphan")
+        head = self.storage.head_object
+        def update(**kwargs):
+            with self.connection() as writer:
+                writer.execute("SET LOCAL lock_timeout = '200ms'")
+                writer.execute("""
+                    INSERT INTO nodes (node_id, role, resources) VALUES (%s, 'microvm', %s)
+                """, (kwargs["Key"], Jsonb({"nested": [{f"see {uri}": 1}]})))
+            return head(**kwargs)
+        with patch.object(self.storage, "head_object", side_effect=update):
+            result = maintenance.gc(self.settings, apply=True)
+        self.assertEqual((result["referenced"], result["busy"], result["errors"]), (1, 1, 0))
+        self.assertEqual(self.storage.deleted, [])
+
+    def test_gc_busy_writer_after_head_cannot_be_missed(self):
+        uri = self.storage.add("screenshots/racing")
+        with self.connection() as writer:
+            self.storage.after_list = lambda: writer.execute("UPDATE tasks SET instruction = %s", (uri,))
+            result = maintenance.gc(self.settings, apply=True)
+        self.assertEqual(result["busy"], 1)
+        self.assertEqual(self.storage.deleted, [])
+
+    def test_gc_preserves_embedded_and_prefix_references_in_rsi(self):
+        first = self.storage.add("screenshots/first")
+        second = self.storage.add("screenshots/second")
+        self.storage.add("screenshots/folder/image")
+        self.storage.add("screenshots/folder-other/image")
+        with self.connection() as writer:
+            writer.execute("""
+                INSERT INTO rsi_rounds (round_id, base_version, status, note, diagnosis)
+                VALUES ('r', 'v', 'DIAGNOSED', %s, %s)
+            """, (f"{first} then {second}!", Jsonb({"path": f"s3://{self.storage.bucket}/screenshots/folder//"})))
+        self.assertEqual(maintenance.gc(self.settings, apply=True)["referenced"], 3)
+        self.assertEqual(self.storage.deleted, ["screenshots/folder-other/image"])
+
+    def test_gc_missing_fence_fails_closed_but_allows_preview(self):
+        self.storage.add("screenshots/orphan")
+        with self.connection() as writer:
+            writer.execute("ALTER TABLE steps DISABLE TRIGGER screenshot_gc_write")
+        try:
+            self.assertEqual(maintenance.gc(self.settings)["candidates"], 1)
+            with self.assertRaisesRegex(RuntimeError, "026"):
+                maintenance.gc(self.settings, apply=True)
+            self.assertEqual(self.storage.deleted, [])
+        finally:
+            with self.connection() as writer:
+                writer.execute("ALTER TABLE steps ENABLE TRIGGER screenshot_gc_write")
+
     def test_gc_fails_closed_when_reference_recheck_fails(self):
         self.storage.add("screenshots/orphan")
+        # Force a fresh snapshot; a quiet run no longer scans twice.
+        self.storage.after_list = lambda: self.step({"updated": True})
         scan = maintenance._references
         calls = 0
         def fail_second_scan(*args):

@@ -282,7 +282,7 @@ class TaskStore:
     def get_dispatch(self, task_id: str, episode_id: str | None = None) -> dict[str, Any] | None:
         query = """
             SELECT t.task_id, e.episode_id, t.status, e.status AS episode_status,
-                   t.sandbox_id, t.runtime_backend
+                   t.sandbox_id, t.runtime_backend, t.task_type, t.eval_id
             FROM tasks AS t
             JOIN episodes AS e ON e.task_id = t.task_id
             WHERE t.task_id = %s

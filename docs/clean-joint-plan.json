@@ -1,0 +1,13 @@
+{
+  "schedule": "cosine",
+  "warmup_ratio": 0.05,
+  "min_lr_ratio": 0.1,
+  "sampling": "curriculum",
+  "max_exposure": 5,
+  "cover_all": true,
+  "stages": [
+    {"percent": 40, "mix": {"basic": 30, "standard": 35, "hard": 35}},
+    {"percent": 40, "mix": {"basic": 15, "standard": 35, "hard": 50}},
+    {"percent": 20, "mix": {"basic": 10, "standard": 20, "hard": 70}}
+  ]
+}

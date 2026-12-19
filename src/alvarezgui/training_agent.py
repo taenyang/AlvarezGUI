@@ -410,9 +410,9 @@ class TrainingAgent:
             "max_steps": config["max_steps"] if run.get("algorithm") != "sft" else SFT_EVAL_MAX_STEPS,
             **({"step_budget": "official"} if config.get("eval_step_budget") == "official" else {}),
             "temperature": 0.0,
-            "seed": config.get("seed", 0),
+            "seed": config["eval_seed"] if config.get("eval_seed") is not None else config.get("seed", 0),
             "run_id": run["run_id"],
-            "runtime_backend": run.get("runtime_backend", "firecracker"),
+            "runtime_backend": "auto",  # Evaluation pools need not match the rollout backend.
             "accelerator": "h800",
         }
 
@@ -624,6 +624,7 @@ def train_options(config: dict[str, Any], algorithm: str | None = None) -> dict[
     """Map a run's TrainingConfig onto ``policy_training.train`` keyword arguments."""
     return {
         "learning_rate": config["learning_rate"],
+        **({"sft_plan": config["sft_plan"]} if config.get("sft_plan") is not None else {}),
         "epochs": config["epochs"],
         "gradient_accumulation": config["gradient_accumulation"],
         "finetuning_method": config.get("finetuning_method", "full"),

@@ -1,143 +1,133 @@
-"""Deterministic gates shared by the RSI replacement planner and final assembly."""
+"""Validate complete raw demonstrations without a model, human overrides or semantic edits."""
 from __future__ import annotations
 
 import hashlib
-from collections import defaultdict
-from itertools import combinations
+import io
+import json
+from collections import Counter
+from pathlib import Path
 
-from audit_teacher_episodes import MAX_LENGTH_RATIO, audit
-from build_teacher_dataset import fold
-from rsi_joint import fingerprint, image_path
-from alvarezgui.node_agent.android_world_tasks import DOCKER_TASKS, EVAL_SEEDS, parse_app_image
-from alvarezgui.policy_output import THOUGHT_MAX_WORDS
-from alvarezgui.rsi import RECORD
+from PIL import Image
+
+from alvarezgui.node_agent.android_world_tasks import DOCKER_TASKS, TRAIN_SEEDS, official_max_steps, validate_teacher_action
+from alvarezgui.policy_training import validate_rows
+from alvarezgui.rsi import EVAL_NAMES
+from alvarezgui.rsi_correction import check_replacement, correction_type, state_digest
+from rsi_guidance import seed_plan
+from alvarezgui.rsi_policy import ASSEMBLE
+from build_teacher_dataset import build
+from rsi_replay import eligible, excluded_seed
 
 
-def eligible(eid: str, rows: list[dict]) -> bool:
+def _validate(eid: str, rows: list[dict], expected: tuple[str, str] | None = None) -> tuple[list[dict], bytes]:
     task, seed = eid.rsplit(":", 1)
-    return (task not in DOCKER_TASKS and int(seed) not in EVAL_SEEDS and
-            all(not r.get("app_image") or parse_app_image(r["app_image"]) == (task, int(seed)) for r in rows))
-
-
-def post_audit(eid: str, rows: list[dict]) -> dict:
-    # Audit both the original spelling and the actual ASCII string used by the trainer.
-    for row in rows:
-        text = fold(row["thought"]).strip()
-        if not text or len(text.split()) > THOUGHT_MAX_WORDS:
-            return {"verdict": "reject", "issues": [f"invalid thought at step {row['step_id']}"]}
-    report = audit({eid: rows})[eid]
-    if report["verdict"] not in ("reject", "fix"):
-        report = audit({eid: [{**r, "thought": fold(r["thought"])} for r in rows]})[eid]
-    return report
-
-
-def _frames(rows: list[dict]) -> tuple[bytes, ...]:
-    return tuple(hashlib.sha256(image_path(r).read_bytes()).digest() for r in rows)
-
-
-def has_recovery(rows: list[dict]) -> bool:
-    return any(r.get("mistake") and rows[i + 1].get("corrects_step") == r["step_id"]
-               for i, r in enumerate(rows[:-1]))
-
-
-def _template(item: dict) -> tuple:
-    recovery = item.get("recovery") or {}
-    return (item["entry_variant"], item["skill_template"], recovery.get("recovery_template"))
-
-
-def _choose(new, old, items, plans, dropped):
-    """At most nine candidates per task. Optimize coverage before length, not first-come first-served."""
-    frames = {eid: _frames(rows) for eid, rows in {**old, **new}.items()}
-    templates = {eid: _template(item) for eid, item in items.items()}
-    lanes, candidates = {}, []
-    for eid, rows in sorted(new.items()):
-        item = items[eid]
-        marked = any(r.get("mistake") for r in rows)
-        lanes[eid] = "recovery" if marked else "clean"
-        twin = next((k for k in old if frames[k] == frames[eid] or templates[k] == templates[eid]), None)
-        if not item["relevant"]:
-            dropped[eid] = "does not demonstrate diagnosed skill"
-        elif marked and not (has_recovery(rows) and item.get("recovery")):
-            dropped[eid] = "slip does not address diagnosed recovery"
-        elif twin:
-            dropped[eid] = f"template duplicate of {twin}"
-        else:
-            candidates.append(eid)
-    best, score = (), ()
-    for n in range(1, min(sum(plans.values()), len(candidates)) + 1):
-        for subset in combinations(candidates, n):
-            recovery = sum(lanes[k] == "recovery" for k in subset)
-            clean = n - recovery
-            if clean > plans["clean"] or recovery > plans["recovery"]:
-                continue
-            if len({frames[k] for k in subset}) != n or len({templates[k] for k in subset}) != n:
-                continue
-            entries = len({items[k]["entry_variant"] for k in subset})
-            qualifies = entries >= RECORD["min_variants"] and clean > 0 and recovery == plans["recovery"]
-            rank = (qualifies, n, entries, recovery, -sum(len(new[k]) for k in subset))
-            if rank > score:
-                best, score = subset, rank
-    for eid in candidates:
-        if eid not in best:
-            twin = next((k for k in best if frames[k] == frames[eid] or templates[k] == templates[eid]), None)
-            dropped[eid] = f"template duplicate of {twin}" if twin else "quota filled by better coverage"
-    return {k: new[k] for k in best}
-
-
-def select_variants(candidates: dict, base_rows: list[dict], targets: list[dict], *, enforce: bool,
-                    joint: dict, reviewer=None) -> tuple[dict, dict, dict]:
-    """Select complete, diverse task plans. In preview, also report partial coverage for refill."""
-    base = defaultdict(list)
-    tasks = {t["task"] for t in targets}
-    for row in base_rows:
-        eid = row["episode_id"]
-        if "#r" not in eid and eid.rsplit(":", 1)[0] in tasks:
-            base[eid].append(row)
-    for rows in base.values():
-        rows.sort(key=lambda r: r["step_id"])
-    selected, dropped, coverage = {}, {}, {}
+    if task not in EVAL_NAMES or int(seed) not in TRAIN_SEEDS or excluded_seed(int(seed)) or not eligible(eid, rows):
+        raise ValueError("excluded task/seed or inconsistent app_image")
+    if not rows or rows[-1].get("mistake") or rows[-1]["reward"].get("success") is not True:
+        raise ValueError("missing official success")
+    if task in DOCKER_TASKS:
+        reward = rows[-1]['reward']
+        if (reward.get('android_world_task') != task or reward.get('reward_version') != 'android-world-v1'
+                or reward.get('termination_requested') is not True or any(not r.get('capture') for r in rows)
+                or any(r['reward'].get('invalid_action') for r in rows)):
+            raise ValueError('missing Emulator capture or official device grade')
+    if len(rows) > official_max_steps(task):
+        raise ValueError(f"over budget: {len(rows)} > {official_max_steps(task)}")
+    digest = hashlib.sha256()
+    history = []
+    correction = None
+    for i, row in enumerate(rows):
+        if (row.get("episode_uid") != rows[0].get("episode_uid") or
+                row["episode_id"] != eid or row["step_id"] != i or row["id"] != f"{eid}:{i}"
+                or row["group_id"] != task):
+            raise ValueError("inconsistent identity or missing step")
+        goal = row.get("instruction") or row["conversations"][-2]["content"]
+        act = validate_teacher_action(json.loads(row["conversations"][-1]["content"]), goal)
+        last = i == len(rows) - 1
+        if row["done"] is not last or (act["type"] == "terminate") != last:
+            raise ValueError("unfinished or truncated trajectory")
+        if not row["thought"].strip():
+            raise ValueError("empty teacher note")
+        data = Path(row["image"]).read_bytes()
+        with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+            image.verify()
+        frame_hash = hashlib.sha256(data)
+        digest.update(frame_hash.digest())
+        meta = row.get("intervention")
+        if goal != (rows[0].get("instruction") or rows[0]["conversations"][-2]["content"]):
+            raise ValueError("inconsistent episode instruction")
+        if expected and row["reward"].get("invalid_action"):
+            raise ValueError("invalid intervention action")
+        if expected and correction is None:
+            if (not isinstance(meta, dict) or (meta.get("version"), meta.get("teacher")) != expected or
+                    meta.get("frame_sha256") != frame_hash.hexdigest() or
+                    meta.get("state_sha256") != state_digest(eid, i, goal, history, data) or
+                    row.get("mistake")):
+                raise ValueError("missing or inconsistent same-state intervention")
+            proposal = meta["proposal"]
+            if meta["actor"] == "student":
+                if proposal != {**act, "thought": row["thought"]}:
+                    raise ValueError("student prefix does not match executed action")
+            elif meta["actor"] == "correction" and isinstance(meta.get("evidence"), str) and meta["evidence"].strip():
+                check_replacement(proposal, act)
+                correction_type(meta)
+                correction = i
+            else:
+                raise ValueError("missing teacher correction evidence")
+        elif meta is not None:
+            raise ValueError("unexpected intervention outside student prefix")
+        history.append({**act, "thought": row["thought"]})
+        digest.update(json.dumps([goal, act, row["thought"], bool(row.get("mistake"))], sort_keys=True).encode())
+    if expected and correction is None:
+        raise ValueError("no teacher intervention")
+    _, targets, _ = build({eid: rows}, 8, False, preserve_thought=True)
     for target in targets:
-        task = target["task"]
-        new = {eid: rows for eid, rows in candidates.items() if eid.rsplit(":", 1)[0] == task}
-        old = {eid: rows for eid, rows in base.items() if eid.rsplit(":", 1)[0] == task and eligible(eid, rows)}
-        shortest = min((len(r) for r in [*old.values(), *new.values()]), default=0)
-        for eid in list(new):
-            if eid in old:
-                dropped[eid] = "duplicate base episode"
-            elif len(new[eid]) > shortest * MAX_LENGTH_RATIO:
-                dropped[eid] = f"longer than {MAX_LENGTH_RATIO} × shortest {shortest}"
-            else:
-                continue
-            del new[eid]
-        plans = {"recovery": target.get("recovery_count", int(bool(target.get("recovery"))))}
-        plans["clean"] = target["seeds"] - plans["recovery"]
-        if not (0 <= plans["recovery"] <= 2 and plans["clean"] >= 1):
-            raise ValueError(f"{task}: invalid clean/recovery counts")
-        counts = {"clean": 0, "recovery": 0}
-        kept, entries = {}, set()
-        report = joint.get(task, {})
-        pending = False
-        if new:
-            key = fingerprint(target, old, new)
-            if report.get("fingerprint") != key or not report.get("episodes"):
-                report = reviewer(target, old, new) if reviewer else {}
-                joint[task] = {**report, "fingerprint": key}
-            items = report.get("episodes", {})
-            pending = items.keys() != old.keys() | new.keys()
-            if pending:
-                dropped.update(dict.fromkeys(new, "joint review missing or stale"))
-            else:
-                kept = _choose(new, old, items, plans, dropped)
-                entries = {items[eid]["entry_variant"] for eid in kept}
-                for rows in kept.values():
-                    counts["recovery" if has_recovery(rows) else "clean"] += 1
-        need = {k: plans[k] - counts[k] for k in plans}
-        if len(entries) < RECORD["min_variants"] and not sum(need.values()):
-            need["clean"] = RECORD["min_variants"] - len(entries)
-        coverage[task] = {"variants": len(entries), "episodes": len(kept), "recoveries": counts["recovery"], "clean": counts["clean"],
-                          "need": sum(need.values()), "missing": need, "shortest": shortest, "pending_joint": pending}
-        if enforce and sum(need.values()):
-            dropped.update(dict.fromkeys(kept, "insufficient variants or missing recovery"))
-        else:
-            selected.update(kept)
-    return selected, dropped, coverage
+        target.pop('sft_bucket', None)
+        if rows[target['step_id']].get('corrects_step') is not None:
+            target['sft_bucket'] = 'recovery'
+    if correction is not None:
+        if not targets or targets[0]["step_id"] != correction or targets[0]["history"] != history[max(0, correction-8):correction]:
+            raise ValueError("correction state not preserved in training input")
+        targets[0]['sft_bucket'] = 'correction'
+        targets[0]["sft_weight"] = ASSEMBLE["correction_weight"]
+    validate_rows(targets, "thought-action-v1", algorithm="sft")
+    return targets, digest.digest()
+
+
+def raw_examples(raw: dict, historical: dict, tasks: set[str], *, plans: list[dict] | None = None,
+                 interventions: dict[str, tuple[str, str]] | None = None) -> tuple[dict, dict]:
+    """Reserve space for a verified intervention first, then pack complete short demonstrations."""
+    kept, dropped, seen = {}, {}, {}
+    # The recording may predate seed preview or come from a different source round.
+    for plan in plans or []:
+        task = plan["task"]
+        seeds = [int(eid.rsplit(":", 1)[1]) for eid in raw if eid.startswith(task + ":") and eid not in historical]
+        if seeds:
+            allowed, preview = seed_plan(plan, seeds)
+            if preview.get("required"):
+                for seed in set(seeds) - set(allowed):
+                    dropped[f"{task}:{seed}"] = f"training subtype mismatch: require {preview['required']}"
+    counts = Counter()
+    interventions = interventions or {}
+    for eid in sorted(raw, key=lambda k: (k not in interventions, len(raw[k]), k)):
+        if eid in dropped:
+            continue
+        task = eid.rsplit(":", 1)[0]
+        if task not in tasks or eid in historical:
+            dropped[eid] = "not a target or duplicate of historical episode"
+            continue
+        try:
+            targets, digest = _validate(eid, raw[eid], interventions.get(eid))
+        except (ValueError, OSError, SyntaxError, KeyError, AttributeError, IndexError, TypeError) as exc:
+            dropped[eid] = str(exc)[:200]
+            continue
+        if digest in seen:
+            dropped[eid] = f"exact duplicate of {seen[digest]}"
+            continue
+        if counts[task] + len(targets) > ASSEMBLE["max_new_rows_per_task"]:
+            dropped[eid] = "per-task row cap"
+            continue
+        counts[task] += len(targets)
+        kept[eid] = targets
+        seen[digest] = eid
+    return kept, dropped

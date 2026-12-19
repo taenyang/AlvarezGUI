@@ -95,6 +95,10 @@ class HotkeyAction(Action):
         return value
 
 
+class InfeasibleAction(Action):
+    type: Literal["infeasible"] = "infeasible"
+
+
 class TerminateAction(Action):
     type: Literal["terminate"] = "terminate"
     reason: str = Field(default="model_requested", min_length=1, max_length=500)
@@ -124,6 +128,7 @@ DESKTOP_ACTIONS: dict[str, type[Action]] = {
     "scroll": ScrollAction,
     "text": TextAction,
     "hotkey": HotkeyAction,
+    "infeasible": InfeasibleAction,
     "enter": EnterAction,
     "wait": WaitAction,
     "terminate": TerminateAction,

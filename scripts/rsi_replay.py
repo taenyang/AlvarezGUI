@@ -1,35 +1,42 @@
 """Replay only original, complete episodes from the champion's published dataset ancestry."""
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from audit_teacher_episodes import MAX_LENGTH_RATIO, MAX_MISTAKES, NON_VISUAL, action
-from rsi_joint import image_path
-from rsi_quality import eligible
-from alvarezgui.node_agent.android_world_tasks import official_max_steps, parse_app_image
+from audit_teacher_episodes import MAX_MISTAKES, NON_VISUAL, action
+from alvarezgui.h800_launcher import to_cfs
+from alvarezgui.node_agent.android_world_tasks import DOCKER_TASKS, EVAL_SEEDS, NOOP_EVAL_TASKS
+from alvarezgui.node_agent.android_world_tasks import official_max_steps, parse_app_image, runtime_for_task, TRAIN_SEEDS
 from alvarezgui.policy_training import validate_rows
-from alvarezgui.rsi import POLICY
+from alvarezgui.rsi_policy import ASSEMBLE as CONFIG, excluded_seed
 
 
-CONFIG = next(s["thresholds"] for s in POLICY["stages"] if s["key"] == "assemble")
+def image_path(row: dict) -> Path:
+    image = Path(row["image"])
+    return image if image.is_file() else to_cfs(str(image))
 
 
-def excluded_seed(seed: int) -> bool:
-    for item in CONFIG["replay_excluded_seeds"].split(","):
-        bounds = item.strip().split("-")
-        if int(bounds[0]) <= seed <= int(bounds[-1]):
-            return True
-    return False
+def eligible(eid: str, rows: list[dict]) -> bool:
+    task, seed = eid.rsplit(":", 1)
+    backend = runtime_for_task(task)
+    if task in DOCKER_TASKS and (int(seed) not in TRAIN_SEEDS or any(not r.get('runtime_backend') for r in rows)):
+        return False  # Do not manufacture Emulator provenance for legacy data.
+    return (task not in NOOP_EVAL_TASKS and int(seed) not in EVAL_SEEDS and
+            all(r.get('runtime_backend', backend) == backend and
+                parse_app_image(r.get('app_image', '')) == (task, int(seed)) for r in rows))
 
 
 def budget_error(eid: str, rows: list[dict]) -> str | None:
     ratio = CONFIG["max_budget_ratio"]
     limit = int(official_max_steps(eid.rsplit(":", 1)[0]) * ratio)
-    steps = sum(not r.get("mistake") for r in rows)
+    # IDs are zero-based execution indices. Prefixes and skipped mistakes cost
+    # real actions; training copies do not. The final terminate also costs one.
+    steps = max(r["step_id"] for r in rows) + 1
     return f"assemble: {steps} steps > budget {limit} ({ratio:g} x official)" if steps > limit else None
 
 
@@ -46,12 +53,10 @@ def _originals(rows: list[dict]) -> list[dict]:
     return [steps[sid] for sid in sorted(steps)]
 
 
-def _check(eid: str, rows: list[dict]) -> str | None:
+def _check(eid: str, rows: list[dict], mistakes: list[int] | None = None) -> str | None:
     task, seed = eid.rsplit(":", 1)
     if not eligible(eid, rows) or excluded_seed(int(seed)):
         return "excluded task/seed"
-    if any(parse_app_image(r.get("app_image", "")) != (task, int(seed)) for r in rows):
-        return "wrong task/seed"
     if budget_error(eid, rows):
         return "over budget"
     last = rows[-1]
@@ -59,7 +64,11 @@ def _check(eid: str, rows: list[dict]) -> str | None:
             or any(r.get("done") or action(r).get("type") == "terminate" for r in rows[:-1])):
         return "unfinished or truncated"
     # The builder skips mistake targets, not their actions. A gap must be explained by real history.
-    if last["step_id"] + 1 - len(rows) > MAX_MISTAKES or rows[0]["step_id"] < 0:
+    if mistakes is not None:
+        if (last["step_id"] >= official_max_steps(task) or
+                set(range(last["step_id"] + 1)) - {r["step_id"] for r in rows} != set(mistakes)):
+            return "invalid raw history"
+    elif last["step_id"] + 1 - len(rows) > MAX_MISTAKES or rows[0]["step_id"] < 0:
         return "missing steps"
     seen = {}
     for row in rows:
@@ -72,7 +81,7 @@ def _check(eid: str, rows: list[dict]) -> str | None:
                 return "inconsistent history"
         target = json.loads(row["conversations"][-1]["content"])
         seen[sid] = target
-        if not row.get("source") or not target.get("thought") or NON_VISUAL.search(target["thought"]):
+        if not row.get("source") or not target.get("thought") or (mistakes is None and NON_VISUAL.search(target["thought"])):
             return "missing source or non-visual thought"
     validate_rows(rows, "thought-action-v1", algorithm="sft")
     if any(not image_path(r).is_file() for r in rows):
@@ -85,6 +94,7 @@ class ReplayPool:
     lineage: list[str] = field(default_factory=list)
     episodes: dict[str, list[dict]] = field(default_factory=dict)
     sources: dict[str, str] = field(default_factory=dict)
+    origins: dict[str, dict] = field(default_factory=dict)
     rejected: dict[str, str] = field(default_factory=dict)
     tasks: set[str] = field(default_factory=set)
     shortest: dict[str, int] = field(default_factory=dict)
@@ -92,11 +102,24 @@ class ReplayPool:
     def add(self, name: str, rows: list[dict], qc: dict | None) -> None:
         self.lineage.append(name)
         accepted = None
+        raw = {}
         if qc is not None:
-            accepted = {a["episode_id"] for a in qc["added"] if a.get("gate1") in ("keep", "review", "fix")
-                        and (a.get("human") or a.get("gate2")) in ("keep", "fix")}
+            if qc.get("selection") == "raw-v1":
+                for item in qc["added"]:
+                    eid = item["episode_id"]
+                    prefix = item.get("student_prefix_steps", 0)
+                    correction = qc.get("corrections", {}).get(eid)
+                    if (type(prefix) is not int or not 0 <= prefix < official_max_steps(eid.rsplit(":", 1)[0])
+                            or (prefix and not correction) or (correction and correction["step_id"] != prefix)):
+                        raise ValueError(f"{name}: inconsistent student prefix for {eid}")
+                    raw[eid] = [*range(prefix), *item["mistakes"]]
+                accepted = set(raw)
+            else:
+                accepted = {a["episode_id"] for a in qc["added"] if a.get("gate1") in ("keep", "review", "fix")
+                            and (a.get("human") or a.get("gate2")) in ("keep", "fix")}
             if name == "teacher-v15-cont":
                 accepted.update(qc.get("kept_r7", []))
+        metadata = {a["episode_id"]: a for a in qc["added"]} if qc else {}
         groups = defaultdict(list)
         for row in rows:
             eid = row["episode_id"]
@@ -113,16 +136,21 @@ class ReplayPool:
                 self.tasks.add(task)
             try:
                 original = _originals(group)
-                reason = _check(eid, original)
+                reason = _check(eid, original, raw.get(eid))
             except (ValueError, KeyError, TypeError, IndexError) as exc:
                 reason = f"invalid episode: {exc}"[:160]
             if reason:
                 self.rejected[eid] = reason
                 continue
             self.episodes[eid] = original
-            self.shortest[task] = min(self.shortest.get(task, len(original)), len(original))
+            if eid in metadata:
+                self.origins[eid] = {**metadata[eid], "policy_version": qc.get("policy_version"),
+                                     "trajectory_schema": qc.get("trajectory", {}).get("schema_version")}
+            executed = original[-1]["step_id"] + 1
+            self.shortest[task] = min(self.shortest.get(task, executed), executed)
 
-    def sample(self, round_id: str) -> tuple[list[dict], dict]:
+    def sample(self, round_id: str, *, history: dict | None = None, targets: set[str] | None = None,
+               new_rows: int = 0, reference: dict | None = None) -> tuple[list[dict], dict]:
         by_task = defaultdict(list)
         for eid in sorted(self.episodes):
             by_task[eid.rsplit(":", 1)[0]].append(eid)
@@ -130,13 +158,79 @@ class ReplayPool:
         for task, ids in by_task.items():
             count = max(1, round(len(ids) * CONFIG["replay_fraction"]))
             selected.extend(random.Random(f"{round_id}:{task}").sample(ids, count))
-        rows = [r for eid in selected for r in self.episodes[eid]]
+        # A single one-trial wobble is not a protection signal. Give each at-risk task
+        # one additional route before giving any task a second; keep normal coverage intact.
+        losses = Counter()
+        for moves in (history or {}).values():
+            for task, delta in moves.items():
+                if task not in (targets or set()) and delta < 0:
+                    losses[task] -= delta
+        protected = sorted((t for t in losses if losses[t] >= 2), key=lambda t: (-losses[t], t))
+        budget = round(new_rows * CONFIG["protected_rows_per_new_row"])
+        extra = []
+        if reference is not None:
+            # Copy the exact source manifest, not just the RNG seed: new row counts can differ.
+            manifest = reference["selected"]
+            if not manifest or any(e not in self.episodes or self.sources[e] != src for e, src in manifest.items()):
+                raise ValueError("source replay does not match base ancestry")
+            selected = list(manifest)
+            protection = reference.get("protection", {})
+        else:
+            available = set(self.episodes) - set(selected)
+            candidates = {t: sorted(available.intersection(by_task.get(t, [])), key=lambda e: (self.episodes[e][-1]["step_id"], e))
+                          for t in protected}
+            remaining = budget
+            extra_rows = Counter()
+            for i in range(max(map(len, candidates.values()), default=0)):
+                if not remaining:
+                    break
+                for task in protected:
+                    if i < len(candidates[task]):
+                        eid = candidates[task][i]
+                        size = len(self.episodes[eid])
+                        if size <= remaining and extra_rows[task] + size <= CONFIG["max_extra_rows_per_task"]:
+                            extra.append(eid)
+                            extra_rows[task] += size
+                            remaining -= size
+            selected.extend(extra)
+            protection = {"tasks": protected, "missing": [t for t in protected if t not in by_task],
+                          "budget": budget, "rows": budget - remaining, "extra": extra, "by_task": dict(extra_rows)}
+        # Never inherit an ancestor's branch emphasis in a new round.
+        rows = [dict(r) for eid in selected for r in self.episodes[eid]]
+        for row in rows:
+            row.pop("sft_weight", None)
+            if row.get('sft_bucket') == 'correction':
+                row.pop('sft_bucket')
         report = {"lineage": self.lineage, "eligible": len(self.episodes), "tasks": len(by_task),
+                  "protection": protection,
                   "eligible_by_task": {k: len(v) for k, v in by_task.items()}, "shortest": self.shortest,
                   "selected": {eid: self.sources[eid] for eid in selected},
                   "missing_tasks": sorted(self.tasks - by_task.keys()),
                   "excluded": dict(Counter(self.rejected.values())), "rejected": self.rejected}
         return rows, report
+
+
+# Each release is a complete projection, not a delta against its source lineage.
+CLEAN_ROOTS = {
+    'teacher-clean-skills-v1': '7313d7bf0f62cc53509285728936d818cb59dc53473e82322b71456119bd8854',
+    'teacher-clean-skills-v2': '3c89e80a94021820a8a802a10f5f696882708a81477840f46d0a841d99a09fb9',
+}
+
+
+def _clean_root(pool, directory, rows, qc):
+    from alvarezgui.trajectory import TrajectoryDataset
+    dataset = TrajectoryDataset.load(directory)
+    if hashlib.sha256((directory / 'manifest.json').read_bytes()).hexdigest() != CLEAN_ROOTS[directory.name]:
+        raise ValueError('unrecognized clean replay manifest')
+    if rows != list(map(json.loads, (directory / 'train.jsonl').read_bytes().splitlines())):
+        raise ValueError('clean replay source mismatch')
+    skipped = defaultdict(list)
+    for step in dataset.steps:
+        if not step['supervision']['eligible']:
+            skipped[step['episode_uid']].append(step['step_id'])
+    added = [dict(episode_id=ep['legacy_episode_id'], episode_uid=ep['episode_uid'],
+                  mistakes=skipped[ep['episode_uid']]) for ep in dataset.episodes]
+    pool.add(directory.name, rows, {**qc, 'selection': 'raw-v1', 'added': added})
 
 
 def load_pool(root: Path, base_name: str, base_rows: list[dict]) -> ReplayPool:
@@ -158,10 +252,9 @@ def load_pool(root: Path, base_name: str, base_rows: list[dict]) -> ReplayPool:
         qc = json.loads((directory / "qc.json").read_text())
         if qc["dataset_version"] != name or (qc.get("gate3") or {}).get("promote") is False:
             raise ValueError(f"untrusted replay ancestry: {name}")
+        if name in CLEAN_ROOTS:
+            _clean_root(pool, directory, rows, qc)
+            break
         pool.add(name, rows, qc)
         name = qc["base"]["dataset_version"]
-    for eid, original in list(pool.episodes.items()):
-        if len(original) > MAX_LENGTH_RATIO * pool.shortest[eid.rsplit(":", 1)[0]]:
-            pool.rejected[eid] = "exceeds historical length ratio"
-            del pool.episodes[eid]
     return pool

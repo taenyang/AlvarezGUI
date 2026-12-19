@@ -59,6 +59,28 @@ class Settings(BaseSettings):
     docker_emulator_slots: str = Field(
         default="", validation_alias="ALVAREZ_DOCKER_EMULATOR_SLOTS"
     )
+    docker_emulator_grpc_screenshot: bool = Field(
+        default=False, validation_alias="ALVAREZ_DOCKER_EMULATOR_GRPC_SCREENSHOT"
+    )
+    docker_emulator_golden_reset: bool = Field(
+        default=False, validation_alias="ALVAREZ_DOCKER_EMULATOR_GOLDEN_RESET"
+    )
+    docker_emulator_template_dir: Path | None = Field(
+        default=None, validation_alias="ALVAREZ_DOCKER_EMULATOR_TEMPLATE_DIR"
+    )
+    docker_emulator_elastic: bool = Field(default=False, validation_alias="ALVAREZ_DOCKER_EMULATOR_ELASTIC")
+    docker_emulator_min_warm: int = Field(
+        default=2, ge=0, le=MAX_SANDBOXES, validation_alias="ALVAREZ_DOCKER_EMULATOR_MIN_WARM"
+    )
+    docker_emulator_max_instances: int = Field(
+        default=16, ge=1, le=MAX_SANDBOXES, validation_alias="ALVAREZ_DOCKER_EMULATOR_MAX_INSTANCES"
+    )
+    docker_emulator_idle_seconds: float = Field(
+        default=300, ge=0, allow_inf_nan=False, validation_alias="ALVAREZ_DOCKER_EMULATOR_IDLE_SECONDS"
+    )
+    docker_emulator_start_limit: int = Field(
+        default=4, ge=1, le=MAX_SANDBOXES, validation_alias="ALVAREZ_DOCKER_EMULATOR_START_LIMIT"
+    )
     # osworld: one desktop container per episode, driven over the guest's HTTP server.
     osworld_image: str = Field(default="", validation_alias="ALVAREZ_OSWORLD_IMAGE")
     # Pinned upstream checkout with evaluation_examples/examples/<domain>/<id>.json.
@@ -79,11 +101,26 @@ class Settings(BaseSettings):
     osworld_kvm: bool = Field(default=True, validation_alias="ALVAREZ_OSWORLD_KVM")
     # Ubuntu qcow2 the container boots as /System.qcow2 (upstream xlangai/ubuntu_osworld).
     osworld_vm_image: Path | None = Field(default=None, validation_alias="ALVAREZ_OSWORLD_VM_IMAGE")
+    osworld_template_dir: Path | None = Field(default=None, validation_alias="ALVAREZ_OSWORLD_TEMPLATE_DIR")
+    osworld_disable_thp: bool = Field(default=False, validation_alias="ALVAREZ_OSWORLD_DISABLE_THP")
+    osworld_keep_base_cache: bool = Field(default=False, validation_alias="ALVAREZ_OSWORLD_KEEP_BASE_CACHE")
+    osworld_desktop_agent: bool = Field(default=False, validation_alias="ALVAREZ_OSWORLD_DESKTOP_AGENT")
+    osworld_desktop_agent_slots: int | None = Field(default=None, ge=1,
+                                                   validation_alias="ALVAREZ_OSWORLD_DESKTOP_AGENT_SLOTS")
+    osworld_adaptive_settle: bool = Field(default=False, validation_alias="ALVAREZ_OSWORLD_ADAPTIVE_SETTLE")
+    # Queue evaluations only. Reference timing is not a claim of full benchmark equivalence.
+    osworld_eval_timing: Literal["reference", "fast"] = Field(
+        default="reference", validation_alias="ALVAREZ_OSWORLD_EVAL_TIMING"
+    )
     osworld_disk_size: str = Field(default="32G", pattern=r"^\d{1,3}[gG]$",
                                    validation_alias="ALVAREZ_OSWORLD_DISK_SIZE")
     # Task fixtures live on huggingface.co. Only those downloads use the proxy: a process-wide
     # HTTP(S)_PROXY would also capture the H800 model endpoint (a pod IP the proxy cannot reach).
     osworld_download_proxy: str = Field(default="", validation_alias="ALVAREZ_OSWORLD_DOWNLOAD_PROXY")
+    # Optional pinned, offline source for worker-side fixture downloads only.
+    osworld_fixture_dir: Path | None = Field(default=None, validation_alias="ALVAREZ_OSWORLD_FIXTURE_DIR")
+    # Passed to selected processes inside the disposable desktop, never to the worker itself.
+    osworld_guest_proxy: str = Field(default="", validation_alias="ALVAREZ_OSWORLD_GUEST_PROXY")
     docker_startup_timeout_seconds: float = Field(
         default=180.0,
         gt=0,

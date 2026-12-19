@@ -1,0 +1,57 @@
+{
+  "version": "teacher-data-policy-v18",
+  "stage_versions": {"record": 8, "assemble": 18, "gate3": 10, "planning": 10},
+  "initial_champion": "run_sft_teacher-v16-cont_20261215-171718-final-merged",
+  "stages": [
+    {
+      "key": "record",
+      "thresholds": {"min_variants": 2, "attempts_per_seed": 2, "failed_seeds": 3, "seed_preview": 64, "over_budget_stop": 2},
+      "title": "录制",
+      "owner": "scripts/teacher_bench.py"
+    },
+    {
+      "key": "gate1",
+      "title": "独立审计工具（不参与 RSI 选样）",
+      "owner": "scripts/audit_teacher_episodes.py",
+      "thresholds": {
+        "max_mistakes": 1,
+        "max_repeat": 3,
+        "dup_jaccard": 0.8,
+        "non_visual_pattern": "calibrat|offset|coordinat|oracle|\\badb\\b|\\bseed\\b|dumpsys|settings global|as before|previously recorded|known position"
+      }
+    },
+    {
+      "key": "assemble",
+      "title": "组装",
+      "owner": "scripts/rsi_round.py",
+      "thresholds": {
+        "max_new_rows_per_task": 120,
+        "replay_fraction": 0.2,
+        "protection_history": 2,
+        "protected_rows_per_new_row": 0.5,
+        "max_extra_rows_per_task": 120,
+        "correction_weight": 2,
+        "learning_rate": 2e-05,
+        "epochs": 1,
+        "trusted_replay_roots": ["teacher-v8-thought"],
+        "replay_excluded_seeds": "200, 1500-1599",
+        "max_budget_ratio": 1.0
+      }
+    },
+    {
+      "key": "gate3",
+      "title": "同场成对评测",
+      "owner": "评测请求（同一请求内含新模型与底座模型）",
+      "thresholds": {
+        "old_task_trials": 2,
+        "max_dropped_task_rate": 0.2,
+        "regression_task_margin": 5,
+        "eval_trials": 4,
+        "max_timeout_growth": 1.1,
+        "max_old_rate_drop": 0.02,
+        "infra_batch_trials": 20,
+        "score_cliff": 0.20
+      }
+    }
+  ]
+}

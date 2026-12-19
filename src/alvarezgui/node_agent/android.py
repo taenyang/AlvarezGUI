@@ -208,6 +208,16 @@ class AndroidRuntime:
     def _prepare_fixture_network(self, sandbox_id: str) -> None:
         return None
 
+    def _capture_png(self, sandbox_id: str, screenshot: Path) -> bytes:
+        if self.config.network_enabled:
+            image = self._screen_bridge_request("GET", "/screen", sandbox_id=sandbox_id)
+            if not image.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise RuntimeOperationError("screen bridge returned a non-PNG screenshot")
+            screenshot.write_bytes(image)
+            return image
+        self._adb(sandbox_id, "exec-out", "screencap", "-p", output=screenshot)
+        return screenshot.read_bytes()
+
     def observe(self, sandbox_id: str) -> dict[str, Any]:
         sandbox = self._get(sandbox_id)
         if sandbox.state not in {SandboxState.READY, SandboxState.RUNNING}:
@@ -215,14 +225,7 @@ class AndroidRuntime:
         output_dir = self.config.state_dir / "runs" / sandbox_id
         output_dir.mkdir(parents=True, exist_ok=True)
         screenshot = (output_dir / f"screen-{time.time_ns()}.png").resolve()
-        if self.config.network_enabled:
-            image = self._screen_bridge_request("GET", "/screen", sandbox_id=sandbox_id)
-            if not image.startswith(b"\x89PNG\r\n\x1a\n"):
-                raise RuntimeOperationError("screen bridge returned a non-PNG screenshot")
-            screenshot.write_bytes(image)
-        else:
-            self._adb(sandbox_id, "exec-out", "screencap", "-p", output=screenshot)
-        payload = screenshot.read_bytes()
+        payload = self._capture_png(sandbox_id, screenshot)
         width, height = _png_dimensions(payload)
         self._screen_sizes[sandbox_id] = (width, height)
         observation = {

@@ -56,6 +56,9 @@ def _prepare(base: Settings) -> None:
     from alvarezgui.db import connect
 
     with connect(base.model_copy(update={"postgres_db": TEST_DB})) as connection:
+        # Replaying early Firecracker-only migrations rejects leftovers from mixed-runtime tests.
+        if connection.execute("SELECT to_regclass('training_runs') IS NOT NULL AS present").fetchone()["present"]:
+            connection.execute("TRUNCATE tasks, training_runs CASCADE")
         for migration in sorted(MIGRATIONS.glob("*.sql")):
             connection.execute(migration.read_text())
         connection.commit()
