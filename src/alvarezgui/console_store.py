@@ -97,7 +97,7 @@ class EvaluationRequest(BaseModel):
     # None: each model serves the format it was trained on (a base model defaults to action-v1).
     # Set it to collect trajectories in thought-action-v1, which a base model learns from the prompt;
     # a fine-tuned checkpoint rejects a format other than its own.
-    output_format: Literal["action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1"] | None = None
+    output_format: Literal["action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1", "thought-memory-action-v2"] | None = None
     run_id: str | None = None
 
     def backend_for(self, spec: TaskSpec) -> str:
@@ -118,6 +118,8 @@ class EvaluationRequest(BaseModel):
         if any(spec.task_type == "osworld" for spec in self.tasks):
             from alvarezgui.node_agent.osworld_tasks import DRIVE_TASKS, drive_settings_dir
 
+            if self.output_format == 'thought-memory-action-v2':
+                raise ValueError('memory protocol is Android only')
             if any(spec.task_type != "osworld" for spec in self.tasks):
                 raise ValueError("OSWorld and Android require separate model action protocols")
             # Refuse an unconfigured Drive batch before allocating desktops or starting model inference.

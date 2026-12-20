@@ -190,6 +190,10 @@ ALVAREZ_OSWORLD_ADAPTIVE_SETTLE=false
 
 在本地 Linux x86_64 Docker 主机上，用实际 worker 配置创建临时沙箱，不连接调度器或模型。先确认无其他大规模负载，预留每槽 3 个连续端口和足够内存。默认逐档测试 1/2/4/8/16 个克隆（`29700–29747`），显式 `--levels` 支持 1–32（32 槽为 `29700–29795`）。报告要求新文件，两组应先后运行。
 
+`--boot-batch-size N` 只限制每批同时创建的克隆数，默认整档同时创建。比如 `--levels 32 --boot-batch-size 16` 先后创建两批各 16 台，全部就绪后仍由 32 台并行初始化、交互、判分。任一批发生冷启动回退就停止后续建机并清理已创建的克隆。报告中 `boot_batch_size` 是该档实际批量，`boot_waves_s` 记录各批耗时，`boot.wall_s` 包含所有批次。它不是 Console 的并发上限，也不会改变正式 Worker 的启动方式。
+
+先检查宿主 `/proc/sys/net/ipv4/ip_local_port_range`。若基准端口与临时端口范围重叠，优先用 `--port-base` 选择范围外、与正式 Worker 和其他服务不重叠的空闲段。预检只确认当时可绑定，不会一直占住端口；启用 Desktop Agent 后，Docker 还会为每槽另分配一个回环端口。预检通过但建机报 `Error starting userland proxy: listen` 时，先核对端口冲突、冷启动回退和本批资源清理，再用新报告复测，不要为压测停掉占用端口的服务。
+
 ```sh
 .venv/bin/python scripts/bench_osworld.py --steps 5 --report var/ow-bench-default.jsonl
 .venv/bin/python scripts/bench_osworld.py --steps 5 --no-thp --report var/ow-bench-no-thp.jsonl
@@ -198,7 +202,7 @@ ALVAREZ_OSWORLD_ADAPTIVE_SETTLE=false
   --report var/ow-bench-mixed.jsonl
 ```
 
-报告的 `fixture_source`（`manifest` 或 `network`）和 `guest_proxy_enabled` 表示配置，不表示实际发生过取件或代理连通。固定 `--mixed` 前 4 题不调用 `_fetch`，其中 VS Code 题需要 Marketplace 才能真正完成；冒烟只验证启动、操作、判分和清理。前 8 题还用到 Calc、Thunderbird 和 Writer 的 5 份文件。在能访问官方素材的机器上，可用下例准备该子集，不启动桌面；将整个目录连同清单校验后复制到目标机，再设置 `ALVAREZ_OSWORLD_FIXTURE_DIR`。示例不覆盖其余题目。
+报告的 `fixture_source`（`manifest` 或 `network`）和 `guest_proxy_enabled` 表示配置，不表示实际发生过取件或代理连通。固定 `--mixed` 前 4 题不调用 `_fetch`，其中 VS Code 题需要 Marketplace 才能真正完成；冒烟只验证启动、操作、判分和清理。前 8 题还用到 Calc、Thunderbird 和 Writer 的 5 份文件。下例在可访问官方素材的机器上准备此子集，不启动桌面。要跑 24/32 槽，将 `MIXED[:8]` 改为 `MIXED`，同时将输出改到新目录（固定版 16 题共 12 个素材 URL）。将完整目录连同清单校验后复制到目标机，再设置 `ALVAREZ_OSWORLD_FIXTURE_DIR`。
 
 ```sh
 .venv/bin/python - <<'PY'
@@ -260,6 +264,23 @@ done
 ```
 
 按 `pause_backend` 分组，比较逐步 `step_phases_s` 的暂停、恢复及整步 `step_s`，合并吞吐按总步数除以总交互时间计算。另用 `--editor` 和 `--scroll` 检查保存、重绘和落点，不能仅看 Shift 的吞吐。QMP 停止的是来宾执行，并非冻结整个容器；QEMU 的宿主线程、网络和外部服务仍可能运行。不要用 Docker `State.Paused` 判断 QMP 是否暂停，也不能据此宣称外部计时行为一致。
+
+### 克隆写层与 QMP 长尾
+
+`--tmpfs-overlay` 是基准测试开关，默认关闭，不影响正式 Worker。每台模板克隆使用独立、上限 1024 MiB 的容器 tmpfs，只有私有 `boot.qcow2` 和 `uefi.rom` 放在其中；基础盘和模板仍只读挂载，QEMU 正常处理刷写，销毁后不保留修改。不要用它承载需要持久化或大量写入的任务。
+
+```sh
+# 固定 QMP 与原始混合题组，分别使用默认容器写层和 tmpfs。先短测，再增大 --steps。
+for run in disk-a ram-a ram-b disk-b; do
+  set --
+  case "$run" in ram-*) set -- --tmpfs-overlay ;; esac
+  .venv/bin/python scripts/bench_osworld.py --mixed --levels 4 --steps 40 --qmp-pause \
+    --no-thp --keep-base-cache --desktop-agent --sample-agents --prefetch "$@" \
+    --report "var/ow-overlay-$run.jsonl" || break
+done
+```
+
+按 `overlay_tmpfs_mib` 分组（0 表示默认写层）。预检按每槽完整上限另计内存，不是启动时立即分配。采样时核验实际 tmpfs 挂载、容量和剩余空间，空闲不足 10% 则拒绝该批；不是实时限写保护，来宾可在两次采样间写满。`ready` / `active` 中的 `overlay_free_mib` 包括 UEFI 和磁盘写层占用后的剩余空间，`cow_mib` 只计 qcow2 实占。tmpfs 用量不能只看 QEMU PSS；同时检查宿主可用内存和内存压力。对照时分开看每槽最初几步、后续稳态、P95、P99 及最大值，避免大量空闲按键掩盖初始化后的慢暂停。两种配置都应另做带保存和重绘的交互验证。
 
 ### 桌面交互与重绘
 

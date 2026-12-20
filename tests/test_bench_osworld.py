@@ -34,6 +34,55 @@ class OsworldBenchmarkTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'headroom'):
             bench.preflight(29700, 16, '4096M')
 
+    @patch.object(bench, 'host', return_value={'available_mib': 32768 + 2 * (4096 + 512)})
+    def test_tmpfs_preflight_counts_the_full_limit_per_clone(self, host):
+        with patch.object(bench.socket, 'socket') as sock:
+            bench.preflight(29700, 2, '4g')
+            sock.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, 'headroom'):
+                bench.preflight(29700, 2, '4g', tmpfs_overlay=True)
+            sock.assert_not_called()
+            host.return_value['available_mib'] += 2 * bench.OVERLAY_TMPFS_MIB
+            bench.preflight(29700, 2, '4g', tmpfs_overlay=True)
+
+    def test_tmpfs_overlay_is_private_bounded_and_never_changes_builder(self):
+        kwargs = dict(cpus=4, memory='4g', control=Path('qmp'))
+        default = launch(Path('template'), 'test', **kwargs)
+        self.assertNotIn('--tmpfs', default)
+        args = launch(Path('template'), 'test', tmpfs_overlay=True, **kwargs)
+        self.assertEqual(args[args.index('--tmpfs') + 1], '/volatile:rw,nosuid,nodev,noexec,size=1024m,mode=0700')
+        self.assertIn(f"{Path('template').resolve()}:/template:ro", args)
+        script = args[args.index('-ec') + 1]
+        self.assertIn('-b /template/disk.qcow2 /volatile/boot.qcow2', script)
+        self.assertIn('cp /template/uefi.rom /volatile/uefi.rom', script)
+        self.assertIn('file=/volatile/boot.qcow2,format=qcow2,if=ide', args)
+        self.assertIn('file=/volatile/uefi.rom,format=raw,if=pflash', args)
+        kwargs['control'] = None
+        self.assertEqual(launch(Path('template'), 'test', tmpfs_overlay=True, **kwargs),
+                         launch(Path('template'), 'test', **kwargs))
+
+    def test_tmpfs_sampling_rejects_wrong_mount_capacity_or_nearly_full_layer(self):
+        import tempfile
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            (proc / 'root/volatile').mkdir(parents=True)
+            (proc / 'root/volatile/boot.qcow2').touch()
+            (proc / 'mountinfo').write_text('1 2 0:3 / /volatile rw - ext4 /dev/sdc rw\n')
+            with self.assertRaisesRegex(RuntimeError, 'missing'):
+                bench.overlay_stats(proc, True)
+            (proc / 'mountinfo').write_text('1 2 0:3 / /volatile rw - tmpfs tmpfs rw\n')
+            fs = SimpleNamespace(f_blocks=2048, f_frsize=bench.MIB, f_bavail=800)
+            with patch.object(bench.os, 'statvfs', return_value=fs):
+                with self.assertRaisesRegex(RuntimeError, 'capacity'):
+                    bench.overlay_stats(proc, True)
+                fs.f_blocks = 1024
+                self.assertEqual(bench.overlay_stats(proc, True), {'overlay_free_mib': 800, 'cow_mib': 0})
+                fs.f_bavail = 90
+                with self.assertRaisesRegex(RuntimeError, '10%'):
+                    bench.overlay_stats(proc, True)
+
     def test_editor_rejects_stale_observation_even_when_saved_file_is_correct(self):
         try:
             from PIL import Image
@@ -137,6 +186,50 @@ class OsworldBenchmarkTest(unittest.TestCase):
                     self.fail('stop request ignored')
             self.assertEqual(exit_code.exception.code, 128 + sig)
             self.assertIs(signal.getsignal(sig), previous)
+
+    def test_boot_batch_size_requires_a_positive_value(self):
+        with self.assertRaisesRegex(ValueError, 'boot batch size'):
+            bench.batch(self.config, 2, 1, False, boot_batch_size=0)
+        for size in ('0', '33'):
+            with patch('sys.argv', ['bench', '--report', 'unused', '--boot-batch-size', size]), patch('sys.stderr'):
+                with self.assertRaises(SystemExit) as error:
+                    bench.main()
+                self.assertEqual(error.exception.code, 2)
+
+    @patch.object(bench.tempfile, 'TemporaryDirectory')
+    @patch.object(bench, 'preflight')
+    @patch.object(bench, 'TimedRuntime')
+    def test_boot_waves_wait_for_the_whole_wave_and_clean_up_after_fallback(self, constructor, preflight, temp):
+        import threading
+
+        temp.return_value.__enter__.return_value = 'unused'
+        runtime = constructor.return_value
+        runtime.restored = set()
+        runtime._sandboxes = {}
+        runtime.times = {}
+        runtime._docker.return_value.stdout = b''
+        barrier = threading.Barrier(2, timeout=3)
+        finished = set()
+
+        def create(sid):
+            i = int(sid.rsplit('-', 1)[1])
+            runtime._sandboxes[sid] = Mock()
+            if i < 2:
+                barrier.wait()
+            else:
+                self.assertEqual(finished, {0, 1})
+                self.assertLess(i, 4)
+                return  # cold fallback in wave two: do not create the last slot
+            runtime.times[sid].update(qmp_running=1, docker_done=0)
+            runtime.restored.add(sid)
+            finished.add(i)
+
+        runtime.create.side_effect = create
+        with self.assertRaisesRegex(RuntimeError, 'cold fallback'):
+            bench.batch(self.config, 5, 1, False, boot_batch_size=2)
+        self.assertEqual(runtime.create.call_count, 4)
+        self.assertEqual({c.args[0] for c in runtime.destroy.call_args_list}, set(runtime._sandboxes))
+        runtime.initialize_task.assert_not_called()
 
     def test_agent_slot_cli_rejects_missing_agent_or_invalid_count(self):
         for options in (['--desktop-agent-slots', '1'], ['--desktop-agent', '--desktop-agent-slots', '0']):

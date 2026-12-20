@@ -95,9 +95,31 @@ class InterventionTest(unittest.TestCase):
         toolbar = hashlib.sha256(b'\xff' * (1080 * 208 * 3)).hexdigest()
         with patch('alvarezgui.teacher_capture._VLC_TOOLBAR', toolbar):
             self.assertTrue(teach.matches_review(task, a, b))
+            self.assertTrue(teach.match_capture('VlcCreatePlaylist', a, b, {}, intervention=False))
+            self.assertFalse(teach.match_capture('VlcCreatePlaylist', a, b, {}, intervention=True))
+            self.assertFalse(teach.match_capture('VlcCreatePlaylist', a, png(90, (540, 1200)), {}, intervention=False))
             self.assertFalse(teach.matches_review('SystemCopyToClipboard', a, b))
             for changed in (png(None), png(90, (540, 325)), png(90, (540, 1200))):
                 self.assertFalse(teach.matches_review(task, a, changed))
+
+    def test_ordinary_clock_tolerance_does_not_accept_caret_or_content(self):
+        from PIL import Image, ImageDraw
+        from alvarezgui.teacher_capture import caret_change, match_capture
+        def png(box):
+            im = Image.new('RGB', (1080, 2400), 'white')
+            if box:
+                ImageDraw.Draw(im).rectangle(box, fill='black')
+            data = io.BytesIO()
+            im.save(data, 'PNG')
+            return data.getvalue()
+        a, clock, cursor, text = (png(b) for b in (None, (45, 20, 80, 42), (90, 320, 94, 370), (90, 320, 145, 370)))
+        self.assertTrue(caret_change(a, cursor))
+        self.assertFalse(caret_change(a, text))
+        task = 'SimpleCalendarAddOneEventInTwoWeeks'
+        self.assertTrue(match_capture(task, a, clock, {}, intervention=False))
+        self.assertIsNone(match_capture(task, a, clock, {}, intervention=True))
+        for b in (text, cursor):
+            self.assertIsNone(match_capture(task, a, b, {}, intervention=False))
 
     def test_reserved_seed_and_wrong_model_blocked(self):
         from alvarezgui.model import ModelError
@@ -380,6 +402,176 @@ class RecorderProtocolTest(unittest.TestCase):
             self.assertEqual(next(events)["event"], "finished")
             with patch.object(bench, "EVENT_TIMEOUT", 0.02), self.assertRaises(TimeoutError):
                 next(events)
+
+    def test_transcription_wait_binds_visible_letters_not_random_noise(self):
+        import hashlib
+        from PIL import Image, ImageDraw
+        from alvarezgui.teacher_capture import match_capture, verify_captures
+
+        def frame(level, *, change=False, overlay=False):
+            im = Image.new('RGB', (1080, 2400))
+            video = Image.new('RGB', (320, 240), (level, level, level))
+            draw = ImageDraw.Draw(video)
+            for x in (52, 65, 78, 91):
+                draw.rectangle((x, 100, x + 4, 119), fill='yellow')
+            if change:
+                draw.rectangle((71, 110, 75, 119), fill='yellow')
+            im.paste(video.resize((1080, 810)), (0, 795))
+            if overlay:
+                im.putpixel((200, 2000), (255, 255, 255))
+            data = io.BytesIO()
+            im.save(data, 'PNG')
+            return data.getvalue()
+
+        task, vlc = 'MarkorTranscribeVideo', 'org.videolan.vlc'
+        wait = {'type': 'wait', 'duration_ms': 5000}
+        a, b = frame(120), frame(130)
+        def match(image, action=wait, app=vlc, name=task, review=False):
+            return match_capture(name, a, image, action, intervention=review, foreground_package=app)
+        self.assertEqual(match(b), 'vlc_transcription')
+        self.assertIsNone(match(frame(130, change=True)))
+        self.assertIsNone(match(frame(130, overlay=True)))
+        self.assertIsNone(match(b, app='net.gsantner.markor'))
+        self.assertIsNone(match(b, name='VlcCreatePlaylist'))
+        self.assertIsNone(match(b, review=True))
+        for action in ({'type': 'terminate', 'reason': 'done'}, {'type': 'text', 'text': 'no'},
+                       {'type': 'tap', 'x': 500, 'y': 500}):
+            self.assertIsNone(match(b, action))
+        with tempfile.TemporaryDirectory() as tmp:
+            original = Path(tmp)/'000.png'
+            original.write_bytes(a)
+            execution = original.with_suffix('.execution.png')
+            execution.write_bytes(b)
+            row = dict(step_id=0, image=str(original), episode_id=task + ':7', foreground_package=vlc,
+                       conversations=[dict(content=json.dumps(wait))], thought='Wait for the next word.',
+                       capture=dict(step_id=0, match='vlc_transcription', input_sha256=hashlib.sha256(a).hexdigest(),
+                                    execution_sha256=hashlib.sha256(b).hexdigest()))
+            verify_captures([row])
+            execution.write_bytes(frame(130, change=True))
+            row['capture']['execution_sha256'] = hashlib.sha256(execution.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(ValueError, 'unverified execution'):
+                verify_captures([row])
+
+    def test_vlc_loading_dots_are_not_a_general_animation_exemption(self):
+        import hashlib
+        from PIL import Image
+        from alvarezgui import teacher_capture as capture
+        a = Image.new('RGB', (1080, 2400), 'white')
+        def png(im):
+            output = io.BytesIO()
+            im.save(output, 'PNG')
+            return output.getvalue()
+        def digest(im, box):
+            return hashlib.sha256(im.crop(box).tobytes()).hexdigest()
+        def match(b, action, *, intervention=False, package='org.videolan.vlc'):
+            return capture.match_capture('MarkorTranscribeVideo', png(a), png(b), action,
+                                         intervention=intervention, foreground_package=package)
+        tap = dict(type='tap', x=180, y=200)
+        b = a.copy()
+        b.putpixel((880, 1437), (100, 100, 100))
+        self.assertIsNone(match(b, tap))
+        label = (0, 1380, 1080, 1475)
+        with patch.object(capture, '_VLC_BROWSE_TOOLBAR', digest(a, (0, 72, 1080, 280))), \
+             patch.object(capture, '_VLC_BROWSE_LABELS', {digest(a, label), digest(b, label)}):
+            self.assertEqual(match(b, tap), 'vlc_prompt')
+            self.assertIsNone(match(b, tap, intervention=True))
+            self.assertIsNone(match(b, tap, package='net.gsantner.markor'))
+            self.assertIsNone(match(b, dict(tap, y=600)))
+            b.putpixel((180, 420), (0, 0, 0))
+            self.assertIsNone(match(b, tap))
+
+    def test_transcription_prompt_requires_the_close_control_and_unchanged_body(self):
+        from PIL import Image
+        from alvarezgui.teacher_capture import match_capture
+        def png(dot=None):
+            im = Image.new('RGB', (1080, 2400), 'black')
+            # Recorded Pixel VLC tips X fingerprint, mocked only in this fixture.
+            if dot:
+                im.putpixel(dot, (255, 255, 255))
+            data = io.BytesIO()
+            im.save(data, 'PNG')
+            return data.getvalue()
+        a, b = png(), png((400, 2280))
+        def check(current, x=87, y=40, intervention=False):
+            return match_capture('MarkorTranscribeVideo', a, current, dict(type='tap', x=x, y=y),
+                                 intervention=intervention, foreground_package='org.videolan.vlc')
+        self.assertIsNone(check(b))
+        with patch('alvarezgui.teacher_capture.hashlib.sha256') as sha:
+            sha.return_value.hexdigest.return_value = '696f653cfc00bd16878c2a413804c6d80c57e3da0a123a36d0e47e7318b3a591'
+            self.assertEqual(check(b), 'vlc_prompt')
+            self.assertIsNone(check(b, intervention=True))
+            self.assertIsNone(check(b, 500, 500))
+            self.assertIsNone(check(png((400, 1200))))
+            self.assertIsNone(check(png((95, 95))))
+
+    def test_frozen_video_wait_uses_confirmed_pair_and_resumes_before_wait(self):
+        import hashlib
+        from PIL import Image, ImageDraw
+        from scripts import teach_android_world as teach
+        from alvarezgui.teacher_capture import verify_captures
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            observations = []
+            for index in range(3):
+                im = Image.new('RGB', (1080, 2400))
+                draw = ImageDraw.Draw(im)
+                draw.rectangle((0, 795, 1079, 1604), fill=(120+index, 120, 120))
+                draw.rectangle((175, 1132, 260 + 70 * (index == 2), 1198), fill='yellow')
+                path = root / f'input{index}.png'
+                im.save(path)
+                observations.append(dict(image_uri=path.as_uri(), foreground_package='org.videolan.vlc'))
+            rt = Mock(spec=teach.FirecrackerAndroidRuntime)
+            rt.config = Namespace(state_dir=root)
+            rt.initialize_task.return_value = {'instruction': 'Transcribe the video'}
+            rt.observe.side_effect = observations[:2]
+            rt.execute.return_value = dict(done=False, reward={'total': 0})
+            rt.health.side_effect = lambda sid: Namespace(sandbox_id=sid, healthy=True, state=teach.SandboxState.PAUSED)
+            digest = hashlib.sha256((root/'input0.png').read_bytes()).hexdigest()
+            command = dict(input_step=0, input_sha256=digest, thought='Wait for next word.',
+                           action={'type':'wait', 'duration_ms':1000})
+            args = Namespace(task='MarkorTranscribeVideo', seed=7, env_file=root, rootfs=None,
+                             out=root, commands=Path('-'), require_capture=True, resume=False)
+            with patch.object(teach, 'runtime_from_settings', return_value=rt), patch.object(teach, 'Settings'), \
+                 patch.object(teach, 'default_instruction', return_value='goal'), patch.object(teach.signal, 'signal'), \
+                 patch.object(teach.sys, 'stdin', io.StringIO('look\n' + json.dumps(command))), patch.object(teach, 'emit'):
+                self.assertEqual(teach.main(args), 1)
+            row = json.loads((root/'MarkorTranscribeVideo-7/steps.jsonl').read_text())
+            self.assertTrue(row['capture']['frozen_wait'])
+            self.assertEqual([c[0] for c in rt.method_calls][-7:],
+                             ['observe', 'observe', 'pause', 'health', 'resume', 'execute', 'destroy'])
+            verify_captures([row])
+            rt.observe.side_effect = observations[2:]
+            self.assertEqual(teach._freeze_video(rt, 's', observations[0]), (observations[2], None))
+            self.assertFalse(teach._is_video_wait(json.dumps(dict(command, intervention={}))))
+
+    def test_bound_video_freezes_thinking_but_rechecks_before_execution(self):
+        import hashlib
+        from PIL import Image
+        from scripts import teach_android_world as teach
+        for end in ('quit', 'wait', 'switch'):
+            with self.subTest(end=end), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                img = root/'example.png'
+                Image.new('RGB', (30, 40), 'white').save(img)
+                vlc = dict(foreground_package='org.videolan.vlc', image_uri=img.as_uri())
+                cmd = dict(input_step=0, input_sha256=hashlib.sha256(img.read_bytes()).hexdigest(),
+                           thought='Wait for another word.', action=dict(type='wait', duration_ms=4000))
+                rt = Mock(spec=teach.FirecrackerAndroidRuntime)
+                rt.config = Namespace(state_dir=root)
+                rt.initialize_task.return_value = {'instruction': 'Transcribe the video'}
+                rt.observe.side_effect = [vlc, vlc, dict(vlc, foreground_package='new') if end == 'switch' else vlc]
+                rt.execute.return_value = {'done': False, 'reward': {'total': 0}}
+                lines = ['look', 'look', 'quit' if end == 'quit' else json.dumps(cmd)]
+                args = Namespace(task='MarkorTranscribeVideo', seed=7, env_file=root, rootfs=None,
+                                 out=root, commands=Path('-'), require_capture=True, resume=False)
+                with patch.object(teach, 'runtime_from_settings', return_value=rt), patch.object(teach, 'Settings'), \
+                     patch.object(teach, 'default_instruction', return_value='goal'), patch.object(teach.signal, 'signal'), \
+                     patch.object(teach.sys, 'stdin', io.StringIO('\n'.join(lines))), patch.object(teach, 'emit'):
+                    self.assertEqual(teach.main(args), 1)
+                self.assertEqual(rt.pause.call_count, 2)
+                self.assertEqual(rt.resume.call_count, 1 if end == 'quit' else 2)
+                self.assertEqual(rt.execute.call_count, int(end == 'wait'))
+                rt.destroy.assert_called_once()
 
     def test_quit_and_parent_eof_destroy_vm_without_screenshot(self):
         from scripts import teach_android_world as teach

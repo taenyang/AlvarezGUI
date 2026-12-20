@@ -17,6 +17,7 @@ from PIL import Image
 from alvarezgui.action import COORDINATE_SPACE
 from alvarezgui.h800_launcher import serving_file
 from alvarezgui.node_agent.android_world_tasks import DOCKER_TASKS, EVAL_SEEDS, format_instruction, official_max_steps, runtime_for_task
+from alvarezgui import working_memory as wm
 from alvarezgui.policy_output import policy_instruction
 from alvarezgui.policy_training import validate_rows
 from alvarezgui.registry import ANDROID_SFT_SCHEMA
@@ -33,6 +34,15 @@ CONTRACT = {"schema_version": SCHEMA, "environment": "android_world", "action_sp
             "export_schema": ANDROID_SFT_SCHEMA}
 
 
+def contract(fmt: str) -> dict:
+    if fmt == FORMAT:
+        return CONTRACT
+    if fmt != wm.FORMAT:
+        raise ValueError('unsupported trajectory protocol')
+    return {**CONTRACT, 'output_format': fmt, 'history_steps': wm.WINDOW, 'prompt_version': 'android-memory-v2',
+            'memory_tokens': wm.MEMORY_TOKENS, 'thought_max_words': wm.WORDS, 'max_tokens': wm.OUTPUT_TOKENS}
+
+
 def _hash(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -42,7 +52,9 @@ def jsonl(rows: list[dict]) -> str:
 
 
 def _decision(action: dict) -> dict:
-    return {"thought": action["thought"], "action": {k: v for k, v in action.items() if k != "thought"}}
+    return {"thought": action["thought"],
+            **({'memory_update': action['memory_update']} if 'memory_update' in action else {}),
+            "action": {k: v for k, v in action.items() if k not in ("thought", "memory_update")}}
 
 
 def _executed(decision: dict) -> dict:
@@ -78,6 +90,7 @@ class TrajectoryDataset:
     corrections: list[dict] = field(default_factory=list)
     sampling: list[dict] = field(default_factory=list)
     correction_weight: float = field(default_factory=lambda: ASSEMBLE["correction_weight"])
+    output_format: str = FORMAT
     legacy_archive: bool = False  # Only for verified, immutable pre-v17 exports.
 
     @classmethod
@@ -95,6 +108,7 @@ class TrajectoryDataset:
                 raise ValueError("inconsistent legacy audit")
         dataset = cls(**{name: [json.loads(line) for line in (directory / f"{name}.jsonl").read_bytes().splitlines()]
                          for name in TABLES})
+        dataset.output_format = manifest['output_format']
         dataset.legacy_archive = sidecar.is_file()
         dataset.correction_weight = manifest["correction_weight"]
         if len(dataset.sampling) != manifest["sample_count"]:
@@ -109,11 +123,35 @@ class TrajectoryDataset:
         if len(selected) != len(episode_ids):
             raise ValueError("missing or ambiguous V2 replay episodes")
         self.episodes.extend(selected.values())
-        steps = [s for s in source.steps if s["episode_uid"] in selected]
+        steps = [dict(s, decision=dict(s['decision']) if s['decision'] else None)
+                 for s in source.steps if s['episode_uid'] in selected]
         self.steps.extend(steps)
         keys = {s["step_uid"] for s in steps}
         self.corrections.extend(c for c in source.corrections if c["step_uid"] in keys)
         return {s["legacy_id"]: s for s in steps if s["supervision"]["eligible"]}
+
+    def enable_memory(self) -> None:
+        """Upgrade complete episodes from their actual chronological decisions, never from training order."""
+        if self.legacy_archive:
+            raise ValueError('legacy archive requires a complete trajectory before migration')
+        action_only = {s['step_uid'] for s in self.sampling if s.get('sft_supervision') == 'action_only'}
+        states = {}
+        for step in sorted(self.steps, key=lambda s: (s['episode_uid'], s['step_id'])):
+            uid = step['episode_uid']
+            memory = states.get(uid, {})
+            decision = step['decision']
+            if not decision:
+                raise ValueError('cannot reconstruct missing v2 history')
+            if 'memory_update' not in decision:
+                if self.output_format == wm.FORMAT:
+                    raise ValueError('missing v2 memory_update')
+                eligible = (step['supervision']['eligible'] and step['step_uid'] not in action_only
+                            and decision['action']['type'] != 'terminate')
+                decision['memory_update'] = (wm.migrated_update(decision['thought'], step['step_id'], memory)
+                                             if eligible else {})
+                decision['memory_source'] = 'extractive-v1'
+            states[uid] = wm.apply(memory, decision['memory_update'])
+        self.output_format = wm.FORMAT
 
     def verify_images(self, root: Path) -> None:
         """Check local or CFS assets without trusting a digest in a filename."""
@@ -147,6 +185,8 @@ class TrajectoryDataset:
                 raise ValueError("bad trajectory step identity")
             grouped[uid][sid] = step
         targets = {}
+        fmt = self.output_format
+        width = contract(fmt)['history_steps']
         for uid, ep in episodes.items():
             task, seed = ep["task_name"], ep["task_seed"]
             runtime = ep.get('runtime_backend')
@@ -163,6 +203,7 @@ class TrajectoryDataset:
                 raise ValueError("not a successful training trajectory")
             instruction = format_instruction(ep["goal"]) if ep["formatted_goal"] else ep["goal"]
             history = []
+            memory = {}
             if ep["step_count"] < 1 or len(grouped[uid]) != ep["step_count"] or set(grouped[uid]) != set(range(ep["step_count"])):
                 raise ValueError("incomplete trajectory")
             for sid in range(ep["step_count"]):
@@ -186,25 +227,35 @@ class TrajectoryDataset:
                 if supervision["eligible"]:
                     if step["actor"] != "teacher" or supervision["kind"] not in ("demonstration", "recovery", "correction"):
                         raise ValueError("only verified teacher steps may be targets")
-                    if decision is None or any(h is None for h in history[-WINDOW:]):
+                    if decision is None or any(h is None for h in history[-width:]):
                         raise ValueError("missing decision or history")
                     obs = step["observation"]
                     path = Path(obs["path"])
                     if path.is_absolute() or '..' in path.parts:
                         raise ValueError("image outside dataset root")
                     target = _executed(decision)
-                    previous = history[-WINDOW:]
+                    previous = history[-width:]
+                    if fmt == wm.FORMAT:
+                        target = {'thought': decision['thought'], 'memory_update': decision['memory_update'],
+                                  **decision['action']}
                     targets[step["step_uid"]] = {
                         "id": step["legacy_id"], "episode_id": ep["legacy_episode_id"], "group_id": task,
                         **({'runtime_backend': runtime} if runtime else {}),
                         "step_id": sid, "image": str(root / path), "screen": f"{obs['width']}x{obs['height']}",
                         "source": ep["provenance"]["source"], "app_image": f"android_world:{task}:{seed}",
                         "reward": step["outcome"]["reward"], "done": step["outcome"]["done"],
-                        "instruction": instruction, "thought": decision["thought"], "output_format": FORMAT,
-                        "history": previous, "history_steps": WINDOW,
-                        "conversations": [{"role": "user", "content": policy_instruction(instruction, FORMAT, previous)},
+                        "instruction": instruction, "thought": decision["thought"], "output_format": fmt,
+                        "history": previous, "history_steps": width,
+                        **({'memory': memory} if fmt == wm.FORMAT else {}),
+                        "conversations": [{"role": "user", "content": policy_instruction(instruction, fmt, previous, memory=memory)},
                                           {"role": "assistant", "content": json.dumps(target, ensure_ascii=False,
                                                                                      separators=(',', ':'))}]}
+                if fmt == wm.FORMAT:
+                    if not decision or 'memory_update' not in decision:
+                        raise ValueError('incomplete memory trajectory')
+                    memory = wm.apply(memory, decision['memory_update'])
+                elif decision and 'memory_update' in decision:
+                    raise ValueError('memory decision in v1 trajectory')
                 history.append(_executed(decision) if decision is not None else None)
         result = []
         originals = set(targets)
@@ -251,7 +302,7 @@ class TrajectoryDataset:
             result.append(row)
         if originals or corrections or len({r["id"] for r in result}) != len(result):
             raise ValueError("inconsistent sample coverage")
-        validate_rows(result, FORMAT, algorithm="sft")
+        validate_rows(result, fmt, algorithm="sft")
         return result
 
     def files(self, qc: dict, exported: list[dict], *, original_export: bytes | None = None) -> dict[str, str]:
@@ -264,7 +315,7 @@ class TrajectoryDataset:
                    "roles": dict(Counter(s["role"] for s in self.sampling)),
                    "error_types": dict(Counter(c["error_type"] for c in self.corrections)),
                    "history_only": sum(not s["supervision"]["eligible"] for s in self.steps)}
-        manifest = {**CONTRACT, "dataset_version": qc["dataset_version"], "policy_version": qc["policy_version"],
+        manifest = {**contract(self.output_format), "dataset_version": qc["dataset_version"], "policy_version": qc["policy_version"],
                     "round_id": qc["round_id"], "base_model": qc["base"]["model"],
                     "parent_dataset": qc["base"]["dataset_version"], "sample_count": len(exported),
                     "correction_weight": self.correction_weight, "source_dataset": qc.get("source_dataset"),
@@ -283,7 +334,7 @@ def verify_files(directory: Path, qc: dict, *, check_export: bool = True) -> dic
     data = (directory / 'manifest.json').read_bytes()
     manifest = json.loads(data)
     if (_hash(data) != qc["trajectory"]["manifest_sha256"] or
-            any(manifest.get(k) != v for k, v in CONTRACT.items()) or
+            any(manifest.get(k) != v for k, v in contract(qc.get("output_format", FORMAT)).items()) or
             manifest["dataset_version"] != directory.name or manifest["dataset_version"] != qc["dataset_version"] or
             manifest["policy_version"] != qc["policy_version"] or manifest["base_model"] != qc["base"]["model"] or
             manifest["parent_dataset"] != qc["base"]["dataset_version"] or
@@ -306,6 +357,8 @@ def _recorded_steps(raw: list[dict]) -> dict:
                 "recovery" if row.get("corrects_step") is not None else "demonstration")
         steps[row["step_id"]] = {"actor": "student" if student else "teacher", "kind": kind,
                                  "decision": {"thought": row["thought"].strip(),
+                                              **({'memory_update': row['memory_update'], 'memory_source': 'recorded'}
+                                                 if 'memory_update' in row else {}),
                                               "action": json.loads(row["conversations"][-1]["content"])},
                                  "foreground": row.get("foreground_package"),
                                  "image": row["image"], "reward": row["reward"], "done": row["done"]}
@@ -320,7 +373,7 @@ def _legacy_steps(rows: list[dict], prefix: int) -> dict:
         sid = row["step_id"]
         for i, prior in enumerate(row["history"], sid - len(row["history"])):
             decision = _decision(prior)
-            if i in steps and steps[i]["decision"] != decision:
+            if i in steps and _executed(steps[i]["decision"]) != _executed(decision):
                 raise ValueError(f"conflicting replay history: {row['id']}")
             steps.setdefault(i, {"actor": "student" if i < prefix else "unknown", "kind": "history_only",
                                  "decision": decision})
@@ -443,4 +496,6 @@ def assemble(raw: dict, chosen: dict, combined: list[dict], qc: dict, origins: d
         if 'sft_supervision' in row:
             samples[row['id']]['sft_supervision'] = row['sft_supervision']
     dataset.sampling = [samples[r["id"]] for r in combined]
+    if qc.get('output_format') == wm.FORMAT:
+        dataset.enable_memory()
     return dataset

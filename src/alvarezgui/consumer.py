@@ -15,6 +15,7 @@ from urllib.request import url2pathname
 
 import redis
 
+from alvarezgui import working_memory as wm
 from alvarezgui.action import validate_action
 from alvarezgui.artifacts import get as get_artifact, local_file, put_png, remove_local_screenshot
 from alvarezgui.config import MAX_SANDBOXES, Settings
@@ -62,8 +63,8 @@ def harness_hints_enabled(context: dict[str, Any]) -> bool:
     """
     return bool(context.get("eval_id")) and not context.get("run_id")
 
-# ponytail: fixed budget; a replacement H800 serving pod took ~3 minutes on 2026-11-23.
-H800_MODEL_WAIT_SECONDS = 1800  # a preempted 35B pod took 17 min to come back (eval_6ef68b45, 12-05)
+# Replacement after endpoint withdrawal took 37 min on eval_deb48a90 (12-19).
+H800_MODEL_WAIT_SECONDS = 2700
 H800_MODEL_POLL_SECONDS = 10
 
 
@@ -102,6 +103,9 @@ class Consumer:
             max_workers=max(worker_count, MAX_SANDBOXES),  # Threads start lazily, up to worker_count busy.
             thread_name_prefix=f"{self.runtime_backend}-worker",
         )
+        # Bound short-lived task DB connections independently of sandbox fan-out.
+        # Four hosts x two Android workers must leave slots for leases and the API.
+        self._store_slots = threading.BoundedSemaphore(8)
         self._in_flight: set[Future[object]] = set()
         # Message ids a worker thread is processing. A message is acked only when its episode ends, so
         # XAUTOCLAIM hands it back to this consumer every claim_idle_ms; a second thread would then
@@ -574,6 +578,7 @@ class Consumer:
                 ),
                 ui_tree_uri=observation.get("ui_tree_uri"),
                 history=self._store_call("recent_actions", context["episode_id"], MAX_HISTORY),
+                memory=context.get("memory") or {},
                 temperature=context.get("temperature") or 0.0,
                 timeout_ms=int(self.settings.model_request_timeout_seconds * 1000),
                 seed=_step_seed(context.get("seed"), context["current_step"]),
@@ -609,7 +614,13 @@ class Consumer:
             # step (recent_actions feeds it back as history) but never hand it to the runtime, whose action
             # models forbid unknown keys.
             thought = response.action.get("thought") if isinstance(response.action, dict) else None
-            action = validate_action({k: v for k, v in response.action.items() if k != "thought"},
+            # The snapshot is committed with record_step, never on a rejected
+            # proposal or failed execution. Keep it out of device actions.
+            payload = dict(response.action)
+            if response.output_format == wm.FORMAT:
+                delta = payload.pop('memory_update')
+                model_output.update(memory_update=delta, memory_after=wm.apply(request.memory, delta))
+            action = validate_action({k: v for k, v in payload.items() if k != "thought"},
                                      request.action_space)
             if isinstance(thought, str) and thought.strip():
                 action = {**action, "thought": thought}
@@ -669,7 +680,7 @@ class Consumer:
             log.warning("destroying %s failed", sandbox_id, exc_info=True)
 
     def _store_call(self, method: str, *args: Any) -> Any:
-        with connect(self.settings) as connection:
+        with self._store_slots, connect(self.settings) as connection:
             return getattr(TaskStore(connection), method)(*args)
 
 

@@ -33,6 +33,7 @@ from starlette.background import BackgroundTask
 
 from alvarezgui.artifacts import get as get_artifact, put_png
 from alvarezgui.auth import SESSION_COOKIE, SESSION_SECONDS, ConsoleAuth
+from alvarezgui import working_memory as wm
 from alvarezgui.config import Settings
 from alvarezgui.console_store import (
     ConsoleStore,
@@ -95,7 +96,7 @@ from alvarezgui.db import connect, get_db
 from alvarezgui.device_lab import DeviceLab, add_device_routes
 from alvarezgui.h800_launcher import CFS_ROOT, MERGE_TARGET, cfs_checkpoint, cfs_staged_copy, serving_file
 from alvarezgui.policy_training import DatasetValidationError, _validate_row, validate_rows
-from alvarezgui.sft_plan import make_plan
+from alvarezgui.sft_plan import SAMPLING_MODES, make_plan
 from alvarezgui.rsi import (EVAL_NAMES, EVAL_TASKS, GATE3, LEGACY_EVAL_IMAGES, RECORD, RsiStore,
                              apply_old_recheck, outdated_champion, review_goal, validate_recording)
 from alvarezgui.task_store import (
@@ -137,6 +138,13 @@ class PhoneInferenceRequest(BaseModel):
     instruction: str = Field(min_length=1, max_length=4000)
     image_uri: str = Field(min_length=1, max_length=12 * 1024 * 1024)
     history: list[dict[str, Any]] = Field(default_factory=list, max_length=16)
+    memory: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator('memory')
+    @classmethod
+    def bounded_memory(cls, value: dict[str, str]) -> dict[str, str]:
+        return wm.validate(value)
+
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     seed: int | None = None
     timeout_ms: int = Field(default=120_000, ge=1, le=300_000)
@@ -186,7 +194,6 @@ DOC_IMAGES_DIR = REPO_DIR / "docs" / "images"
 GUIDE_ARTICLES = {
     "docs/sandbox.md",
     "docs/osworld.md", "docs/sft.md", "docs/rl.md", "docs/rsi.md", "android-agent/README.md",
-    "docs/legacy-trajectory-audit.md", "docs/rsi-failure-analysis.md",
 }
 PHONE_INFER_PATH = "/api/v1/phone/infer"
 # The login page loads these before a session exists; the rest of /console/static stays behind login.
@@ -439,7 +446,11 @@ def create_app(
         except InvalidActionOutputError:
             raise HTTPException(status_code=422, detail="invalid action output") from None
         http_response.headers["Cache-Control"] = "no-store"
-        return result.model_dump(mode="json")
+        payload = result.model_dump(mode="json")
+        if result.output_format == wm.FORMAT:
+            delta = payload['action'].pop('memory_update')
+            payload['memory_after'] = wm.apply(request.memory, delta)
+        return payload
 
     @app.post("/internal/v1/model/infer")
     def infer_model(request: InferenceRequest) -> dict:
@@ -516,7 +527,7 @@ def create_app(
     ) -> dict:
         if not idempotency_key.strip():
             raise HTTPException(status_code=422, detail="Idempotency-Key must not be blank")
-        if request.config.sft_plan is not None:
+        if request.config.sft_plan is not None or (request.algorithm == 'sft' and request.config.output_format == wm.FORMAT):
             preview_sft(request, connection)
         try:
             result, created = RegistryStore(connection).create_training_run(
@@ -779,6 +790,7 @@ def create_app(
             "tasks": list(TASK_CATALOG),
             "task_sets": [{"name": name, **task_set} for name, task_set in TASK_SETS.items()],
             "model_versions": store.list_model_versions(),
+            "sft_sampling_modes": SAMPLING_MODES,
             "datasets": store.list_datasets(),
             "runtime_backend": current_settings.runtime_backend,
             "runtime_backends": list(current_settings.scheduler_backend_list),

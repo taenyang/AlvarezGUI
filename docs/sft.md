@@ -4,7 +4,7 @@
 
 **SFT 是训练方法，RSI 是组织多轮改进的流程。** 有现成数据集时，可以直接新建 SFT 实验。要根据评测结果补数据、训练并决定是否替换底座，请从 [RSI 操作手册](rsi.md) 开始。两条路径使用同一个训练器。
 
-**按目的阅读**：[检查轨迹和训练行](#2-数据契约) · [监督范围](#3-prompt-与-loss-掩码) · [课程计划](#sft-训练计划与课程采样) · [配方版本](#保存与复用-sft-配方) · [预览示例](#用已发布混合集预览) · [断点续训](#6-断点续训) · [自动评测](#8-训练后自动评测)。
+**按目的阅读**：[检查轨迹和训练行](#2-数据契约) · [增量记忆协议](#android-增量记忆协议) · [记忆版对照](#memory-版与原版的同场对照) · [监督范围](#3-prompt-与-loss-掩码) · [课程计划](#sft-训练计划与课程采样) · [配方版本](#保存与复用-sft-配方) · [预览示例](#用已发布混合集预览) · [断点续训](#6-断点续训) · [自动评测](#8-训练后自动评测)。
 
 ## 1. 一次 SFT 的完整链路
 
@@ -64,8 +64,9 @@ flowchart LR
 | 检查 | 拒绝原因 |
 |---|---|
 | `output_format` 与本次训练一致，且在 `policy_output.MAX_TOKENS` 里 | 同一批混了两种协议 |
+| `thought-memory-action-v2` 的说明不超过 64 词，`memory_update` 必填；首次记忆为空，相邻目标的记忆与历史连续 | 防止下步信息泄漏、跨任务串用或历史与线上推理不一致 |
 | 最后两轮必须是 `user` → `assistant` | 行结构错 |
-| 声明 `instruction` 时，最后一条 user prompt 必须逐字等于 `policy_instruction(instruction, output_format, history, history_outcomes)` | 训练时看到的 prompt 和线上服务拼出来的不一致，等于训了个假输入 |
+| 声明 `instruction` 时，最后一条 user prompt 必须逐字等于 `policy_instruction(instruction, output_format, history, history_outcomes=..., memory=...)` | 训练时看到的 prompt 和线上服务拼出来的不一致，等于训了个假输入 |
 | assistant 内容能被 `parse_policy_output` 严格解析 | 目标本身不合法 |
 | `thought-action-v1` 的 thought ≤ 30 词 | prompt 里承诺了 30 词上限，超了就是教模型违反自己的格式 |
 | `app_image` 的 seed 不属于评测 seed 集合 | 训练集混入评测题，之后所有评测分数失效 |
@@ -82,7 +83,7 @@ flowchart LR
 
 ### 轨迹存储与训练导出
 
-从数据策略 v17 开始，AndroidWorld RSI 在每个新版本目录生成以下文件。`gui-trajectory-v2` 是轨迹存储协议；数据库仍将 `train.jsonl` 登记为 `android-sft-v1`，模型输出仍为 `thought-action-v1`。不修改旧版数据、上传契约或线上 Prompt。
+从数据策略 v17 开始，AndroidWorld RSI 在每个新版本目录生成以下文件。`gui-trajectory-v2` 是轨迹存储协议；数据库仍将 `train.jsonl` 登记为 `android-sft-v1`，模型输出由 manifest 固定。v21 起新增 `thought-memory-action-v2`，旧数据和旧模型仍使用各自的原始协议。
 
 | 文件 | 数据粒度与用途 |
 |---|---|
@@ -92,7 +93,7 @@ flowchart LR
 | `corrections.jsonl` | 以 `step_uid` 关联接管步骤，记录未执行的学生提议、错误类型、教师依据和验证信息。正确动作只存于 `steps.jsonl`。不作为模型输入。 |
 | `sampling.jsonl` | 按训练文件导出顺序记录每行 `sample_id`、关联 `step_uid`、用途 `new_demo / new_correction / replay / protected_replay`、相对权重与原因。来源和本轮用途分开。训练计划可在此基础上再打乱或重复采样。 |
 | `qc.json` | 原有选样报告，另含 `trajectory` 摘要及清单哈希。 |
-| `train.jsonl` | 由结构化决策重建最近 8 步真实历史和 `conversations`。顶层 `thought` 由监督目标派生；导出时与原训练内容逐行核对。训练器和原下载接口只消费训练行及对应截图，不会导出被拒提议。 |
+| `train.jsonl` | 由结构化决策按协议重建真实历史（v1 为 8 步，记忆版为 16 步）、记忆和 `conversations`。顶层 `thought` 由监督目标派生；导出时与原训练内容逐行核对。训练器和原下载接口只消费训练行及对应截图，不会导出被拒提议。 |
 
 新录制使用独立的轨迹 UUID，旧录制按来源和原 ID 确定性补齐；当前选样策略仍保持每个任务与 seed 只选一条。新 PNG 按内容哈希去重，`observation.path` 相对于数据集根目录（非单个版本目录）。旧回放直接引用来源图片；V2 回放继承原步骤与证据，不继承上一轮权重。历史 V1 仅有上下文而无截图的步骤标为 `history_only`，无法还原的观测、奖励或动作填 `null`。旧版顶层思考与 assistant 冲突时，以实际训练过的 assistant 为准。
 
@@ -119,7 +120,7 @@ rows = dataset.export(root)
 
 - 历史采样表的 `copy_kind` 保留 `~dupN` 步副本与 `#rN` 轨迹副本及顺序；轨迹表按真实步骤存一份。`task_seed` 取自 `app_image`，旧恢复轨迹编号中的 1501 等不当作真实 seed。只保留了非终止恢复窗口的旧数据明确标记 `recovery_window`，成功状态未知；这不是完整成功示范。
 - `TrajectoryDataset.load(directory).export(root)` 默认使用真实监督目标派生 `thought`；如要逐字段还原旧文件，可传 `restore_legacy_metadata=True`。旧的冗余 thought 差异只供还原，不进入监督。历史归档无同状态纠错权重，不可直接绕过主回放池校验。
-- 审计报告按轨迹列出 `retain`、`review`、`excluded` 和 `experiment_only`。这是程序筛查，不是视觉人工验收；`review` 不表示已自动移除。详见[历史迁移审计](legacy-trajectory-audit.md)。
+- 审计报告按轨迹列出 `retain`、`review`、`excluded` 和 `experiment_only`。这是程序筛查，不是视觉人工验收；`review` 不表示已自动移除。逐条结论见对应归档目录的 `audit-v2.json`。
 
 ### 从录制轨迹到训练行
 
@@ -138,9 +139,9 @@ rows = dataset.export(root)
 
 ### RSI 增量数据与回放
 
-- **训练与评测分开**：正式 Firecracker 评测使用题面 seed `1000000`。训练用 `0–999` 中可用的 seed，排除评测保留段 `1000000–1000999`、同题历史使用过的 seed 及策略排除值。可以针对同一个任务类型补录，但不能拿评测轨迹当示范。
+- **训练与评测分开**：AndroidWorld 的 Firecracker 和 Emulator 正式评测均使用题面 seed `1000000`。训练用 `0–999` 中可用的 seed，排除评测保留段 `1000000–1000999`、同题历史使用过的 seed 及策略排除值。可以针对同一个任务类型补录，但不能拿评测轨迹当示范。
 - **新增部分**：保留符合官方步数、完整性和协议的教师原文；完全重复的轨迹去重，每题最多 120 个新增目标，不截断示范。见 [原始轨迹与校验](rsi.md#4-原始轨迹与校验)。
-- **历史部分**：[rsi_replay.py](../scripts/rsi_replay.py) 从所选底座的训练集沿 `qc.base.dataset_version` 向前追溯，增量集只提取当轮实际入集的新增示范，直到可信根数据集。旧增量血缘通常终止于 `teacher-v8-thought`；`teacher-clean-skills-v1` 和 `teacher-clean-skills-v2` 分别校验固定清单后独立终止，不能把 v2、v1 与旧池再次拼接。去掉 `#r…` 重复轨迹和 `~dup…` 重复行，重查成功、历史、协议、来源与步数；不合格的整条排除，不截短凑预算。
+- **历史部分**：[rsi_replay.py](../scripts/rsi_replay.py) 从所选底座的训练集沿 `qc.base.dataset_version` 向前追溯，增量集只提取当轮实际入集的新增示范，直到可信根数据集。旧增量血缘通常终止于 `teacher-v8-thought`；`teacher-clean-skills-v1`、`teacher-clean-skills-v2`、`teacher-clean-skills-memory-v1` 分别校验固定清单后独立终止，不能把这三版与旧池再次拼接。去掉 `#r…` 重复轨迹和 `~dup…` 重复行，重查成功、历史、协议、来源与步数；不合格的整条排除，不截短凑预算。
 - **配比**：新增训练行总计出现 1 次，历史池按题抽 `max(1, round(合格 episode 数 × 0.2))` 条完整轨迹（无合格轨迹的题不抽）。按轮次和题名固定抽样。20% 指各题合格轨迹的抽样率，不是最终训练行中的占比。v15 另外从近期回归题抽取未用过的整条历史轨迹，额外预算为新增行数的一半，计入 `replay_rows`，不凑满、不复制。详见[保护规则](rsi.md#5-构建与训练)。
 - **局部权重**：SFT 可选 `sft_weight`（正数，最大 10，默认 1）。每行先对回答 token 的交叉熵取平均，再乘以该行权重除以平均权重（无计划为全数据集，有计划为本阶段的实际曝光），最后在批内取平均。`train/loss` 为加权后值，`train/loss_weight` 为归一化权重。策略梯度算法仍使用原 `loss_weight`。RSI v16 只给同状态接管步相对权重 2，其他目标默认 1，后续回放清除旧权重。接管前 `student_prefix_steps` 个学生动作不产生训练目标，和 `mistakes` 分开记录，实际执行的动作仍出现在最近 8 步历史。`qc.json.corrections` 记录接管证据摘要；不会用跨 seed 动作差异做加权。
 
@@ -163,10 +164,30 @@ RSI 将 `teacher-rsi-<轮次标识前8位>` 的四张源表、清单、`train.js
 |---|---|---|
 | `action-v1` | `{"type":"tap","x":int,"y":int}` 等 | 128 |
 | `thought-action-v1` | 同样，但必须带非空 `"thought"`，≤30 词 | 256 |
+| `thought-memory-action-v2` | `thought` ≤64 词 + 必填 `memory_update` + 扁平 Android 动作 | 384 |
 | `desktop-action-v1` | 桌面动作，例如 `{"type":"hotkey","keys":["ctrl","s"]}` | 128 |
 | `desktop-thought-action-v1` | 桌面动作加非空 `thought`，训练目标 ≤30 词 | 256 |
 
-AndroidWorld 的 V2 导出固定使用 `thought-action-v1`，不通过重命名协议把手机动作变成桌面动作。两套动作见 [Sandbox](sandbox.md#动作和评分)。`history_steps` 允许 0–16 步，RSI 使用 8。
+### Android 增量记忆协议
+
+`thought-memory-action-v2` 是 Android 输出格式，与轨迹表版本 `gui-trajectory-v2` 无关。首次上线先应用迁移 028，同步控制面、推理服务、Android Worker、Launcher 和手机客户端。当前截图 + 任务 + 最近 16 步真实动作及其简短说明 + 执行前的 `memory` 是本步输入。旧的成功轨迹通过完整 `steps.jsonl` 重建，不允许直接把 8 改为 16 或在一批数据里混用两套格式。
+
+```json
+{"thought":"The first item is saved. Return to the source.","memory_update":{"set":{"completed":"item A"},"delete":["draft"]},"type":"back"}
+```
+
+- 每个 episode 从 `{}` 开始。`memory_update` 只能是 `{}` 或包含 `set`、`delete` 的增量，键为 1–32 位小写蛇形标识，值是非空字符串。同一键不能同时修改和删除。历史只携带动作和说明；记忆由框架单独维护，不执行为设备动作。核心模型和 SGLang 共用提示与解析。模型主动输出的记忆不代表判分事实。
+- 当前行的目标增量**只影响下一步**，执行失败、被拒提议及重试不写入。评测在 `steps.model_output` 随动作落库，按 episode 读取前一步快照。训练重建时包含错误步、学生前缀等仅历史步骤，先按步号验证再应用采样顺序。检查点固定 64 词、384 输出 tokens、512 记忆 tokens。分词预算按模型 tokenizer 核实，不截断已执行动作。v1/桌面协议的提示和窗口不变。
+- `memory_visibility` 只标记目标中长随机串在任务、历史和记忆里均不可见的训练行，供对照截图人工复核，不自动删行。旧版迁移只从当步已有说明抽取候选观察（`memory_source=extractive-v1`），不获取后续目标、隐藏答案或判分器；错误步、仅动作监督步及终止步不生成推断更新。新录制增量标记为 `recorded`。迁移标注未做独立视觉审核，不等同于模型原生的记忆示范，也不会把旧说明扩写到 64 词。
+
+已发布的 `teacher-clean-skills-memory-v1` 可直接用于[训练计划预览](#用已发布混合集预览)，不必重新转换。要复核迁移，用 `.venv` 安装 `tokenizers`，指定同级**未使用的新目录**。脚本不改源文件，不登记或启动训练；转换后仍引用 `teacher-clean-skills-v2/images/`，不能删除原图。
+
+```bash
+PYTHONPATH=scripts:src .venv/bin/python scripts/build_memory_dataset.py \
+  /home/alvarez-datasets/teacher-clean-skills-v2 \
+  /home/alvarez-datasets/teacher-memory-local-check \
+  --tokenizer /ainf-cfs/yangtianze/alvarez-checkpoints/merged/sft-clean-joint-v1-final-merged/tokenizer.json
+```
 
 thought 版的 thought 会**进入它自己的历史**：下一行的 history 里带上这一步的 thought，模型能看到自己之前为什么这么做。这样多步推理是连贯的，代价是历史更长、显存更高。
 
@@ -185,9 +206,9 @@ labels[labels == pad_token_id] = -100
 
 这也是为什么 Qwen3.5 / Qwen3.6 的 family 条目里 `chat_template_kwargs` 强制 `enable_thinking: False`：开 thinking 时，模板对「带答案」和「不带答案」渲染的格式不同（比如多一层 `<think>` 包装），prompt 不再是前缀，训练会立刻失败。thought-action-v1 的思考写在 JSON 的 `thought` 字段里，和模板 thinking 是两回事。
 
-**仅监督动作（可选）**：Android `thought-action-v1` 的 SFT 行可设置 `"sft_supervision":"action_only"`，V2 在对应 `sampling.jsonl` 行保存该字段。未设置或 `full` 仍按原规则监督整个回答。`pending`、`history_only` 不能作为训练行；监督资格草案不会自动注入此字段。旧归档禁止新增监督标记。
+**仅监督动作（可选）**：Android `thought-action-v1` 或 `thought-memory-action-v2` 的 SFT 行可设置 `"sft_supervision":"action_only"`，V2 在对应 `sampling.jsonl` 行保存该字段。未设置或 `full` 仍按原规则监督整个回答。`pending`、`history_only` 不能作为训练行；监督资格草案不会自动注入此字段。旧归档禁止新增监督标记。
 
-只接受 `{"thought":"...","type":...}` 顺序的紧凑 JSON。按 JSON 解码得到说明的结束位置，校验独立分词与完整对话中回答部分的 token ID 完全匹配；跨越说明末尾的混合 token 也屏蔽，保留动作及模板终止 token。不能可靠定位、缺少 offsets 或分词不一致时直接失败，不回退到全监督。不会改变输入 token，也不会把说明从历史或当前回答里清除：动作仍在原说明条件下预测，只是不对说明本身计算直接损失。该字段不用于策略优化。
+只接受 `{"thought":"...","type":...}` 顺序的紧凑 JSON；v2 在 `type` 前插入 `memory_update`，仅动作监督时将它与说明一起屏蔽。按 JSON 解码得到说明的结束位置，校验独立分词与完整对话中回答部分的 token ID 完全匹配；跨越说明末尾的混合 token 也屏蔽，保留动作及模板终止 token。不能可靠定位、缺少 offsets 或分词不一致时直接失败，不回退到全监督。不会改变输入 token，也不会把说明从历史或当前回答里清除：动作仍在原说明条件下预测，只是不对说明本身计算直接损失。该字段不用于策略优化。
 
 loss 的粒度：
 
@@ -246,9 +267,33 @@ LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0, bias="none",
 在 Console「新建训练实验 → SFT 训练计划」设置，或向 `POST /api/v1/training/preview` 传与创建实验相同的请求，计划放入 `config.sft_plan`。预览只读取已注册数据，不排队，不下载模型。创建带计划的实验时再校验一次，训练器用同一算法生成顺序。未传计划保持旧版恒定学习率、按 epoch 打乱和权重逻辑，不影响在线算法。平台仅支持单个 Accelerate 进程的 SFT 计划（可使用现有模型分卡）。
 
 - 学习率：`schedule` 可取 `constant`、`linear`、`cosine`、`staged`。`learning_rate` 为峰值，`warmup_ratio` 为预热更新占比（向上取整），前 N 次以 1/N 到 1 线性升高。线性/余弦末步为峰值乘 `min_lr_ratio`；仅一次更新时取峰值。分段倍率为各阶段 `lr_factor`，预热限制在第一阶段。顶层参数组按相同比率缩放。调度按已完成的优化器更新推进，不按单条样本推进。
-- 采样：`original` 使用原顺序或原有种子打乱；`task_balanced` 在 `group_id` 间轮转，开启 `cover_all` 时先保证每行一次；`curriculum` 按阶段 `mix` 分配。后两种要求 `shuffle=true`。总曝光是行数 × epochs，每个 epoch 尾部独立刷新梯度，阶段按实际更新窗口取整，不拆分窗口。每阶段、各类用最大余数法分配；同类不放回轮转，耗尽才重新洗牌。`max_exposure` 限制每一行的总次数，不按截图或语义去重。无样本的类别不可分配正比例。`cover_all=true` 时预算或比例不足会拒绝，特别是单 epoch 通常无法同时满足非原始配比与全覆盖。
-- 类别：显式 `sft_bucket` 可取 `basic`、`standard`、`hard`、`recovery`、`correction`。未标记时按同一 `episode_id` 的最大实际步号加一分短（≤6）、中（7–16）、长（≥17）三档。这不是人工技能评级或质量 A/B/C。新 RSI 构建会标注恢复和验证过的接管，回放去掉接管标志及其加权。旧数据不根据 `sft_weight` 反推纠错身份。`correction_weight` 只覆盖显式纠错行的原权重；不填沿用数据值。所有权重按各阶段实际曝光均值归一化。预览展示加权曝光比例，不等价于实测梯度贡献。
+- 采样：`original` 使用原顺序或原有种子打乱；`task_balanced` 在 `group_id` 间轮转，开启 `cover_all` 时先保证每行一次；`curriculum` 按阶段 `mix` 分配固定百分比；`adaptive` 按实际样本量和各阶段 `multipliers` 分配。后三种要求 `shuffle=true`。总曝光是行数 × epochs，每个 epoch 尾部独立刷新梯度，阶段按实际更新窗口取整，不拆分窗口。每阶段、各类用最大余数法分配；同类不放回轮转，耗尽才重新洗牌。`max_exposure` 限制每一行的总次数，不按截图或语义去重。固定课程中，无样本的类别不可分配正比例。固定课程 `cover_all=true` 时预算或比例不足会拒绝，特别是单 epoch 通常无法同时满足非原始配比与全覆盖。
+- 类别：显式 `sft_bucket` 可取 `basic`、`standard`、`hard`、`recovery`、`correction`。未标记时按同一 `episode_id` 的最大实际步号加一分短（≤6）、中（7–16）、长（≥17）三档。这不是人工技能评级或质量 A/B/C。RSI v19 起逐步标注新增示范并补齐未分类回放；回放去掉接管标志及其加权。旧数据不根据 `sft_weight` 反推纠错身份。`correction_weight` 只覆盖显式纠错行的原权重；不填沿用数据值。所有权重按各阶段实际曝光均值归一化。预览展示加权曝光比例，不等价于实测梯度贡献。
 - 恢复：计划摘要随训练配方写入断点，校验数据、顺序、调度和总预算；改变阶段、epochs 等需新建实验。不另存随机游标，使用同一 seed 重建，再按原 epoch/batch 跳过已完成窗口。监控显示实际学习率、课程阶段、优化器更新、归一化 Loss 权重和进度。
+
+#### 自适应课程（适用于 RSI 增量数据）
+
+- **整份配方**：在 RSI 页面展开「新建 RSI 配方 · 自适应推荐配置」，或在训练实验页选择 SFT →「填入 RSI 推荐配置」。预填 LoRA + 视觉 merger、`thought-memory-action-v2`、峰值 `2e-5`、1 epoch、micro-batch 1、梯度累积 32、梯度裁剪 1、seed 0、打乱、预处理缓存、梯度检查点、每 10 次更新保存续训状态，以及下方课程计划。`checkpoint_every`、单行曝光上限、纠错权重留空，分别表示仅保留最终模型、不额外限制次数、沿用数据权重。配方不包含模型、数据集或评测设置。
+- **仅课程计划**：在训练实验页展开「SFT 训练计划」→「载入 RSI 自适应示例」，预览后可保存为新配方。示例只修改计划：余弦衰减至峰值的 10%、预热 5%、全覆盖、下表的三阶段倍率。另在表单确认打乱、epoch、峰值学习率、有效 batch 等。控制台检查 `/api/v1/catalog` 的 `sft_sampling_modes`；旧控制面未声明 `adaptive` 时会禁用入口。
+
+| 更新占比 | 基础 | 常规 | 复杂 | 恢复 | 纠错 |
+|---|---:|---:|---:|---:|---:|
+| 40% | 1.5 | 1.3 | 0.7 | 1 | 1 |
+| 40% | 1 | 1 | 1 | 1.2 | 1.5 |
+| 20% | 0.6 | 0.8 | 1.4 | 1.5 | 2 |
+
+API 示例（`config.sft_plan`，两阶段简版）：
+
+```json
+{"sampling":"adaptive","cover_all":true,"stages":[
+  {"percent":50,"multipliers":{"basic":1.5,"hard":0.7}},
+  {"percent":50,"multipliers":{"basic":0.6,"hard":1.4}}
+]}
+```
+
+- 阶段 `percent` 合计 100。每阶段至少指定一个类别倍率，范围 0.01–100，省略的类别为 1×，不与固定 `mix` 混用。空类别不占配额。倍率影响顺序和抽样次数，不改变单行 Loss 权重；没有 `correction` 样本时仍需留空 `correction_weight`。
+- 先按各阶段实际行数、各类容量 × 倍率计算相对需求。全覆盖时预留每行一次，剩余曝光按总需求分配，达到上限后份额转给其他类。再按当前与后续阶段的需求拆分各类预算，最大余数取整。单轮全覆盖只改变顺序，不增加某类总次数，也不挤掉新增示范。只有一种类别时正常打乱。总曝光上限不足或某阶段分不到一个更新时仍拒绝，需增加预算或减少阶段。
+- 新增、回放和保护回放共同参与分层，不额外按来源设硬性配额。RSI 在真实补录完成后计算计划；预览其他数据集只是演示，不是本轮的实际分布。
 
 若本机已有尚未注册的候选集，可离线预演，`--preview-plan` 不加载权重或创建训练目录。示例配比仅供实验，并非最优结论：
 
@@ -275,7 +320,7 @@ PYTHONPATH=scripts:src .venv/bin/python scripts/skill_curriculum.py \
 
 ### 用已发布混合集预览
 
-[技能分层计划](clean-joint-skills.json) 是 `config.sft_plan` 的**值**，不是完整训练请求；[三桶示例](clean-joint-plan.json) 用于未显式标记恢复和纠错的旧候选。下例仅向 `/preview` 提交预览，使用前需已注册 `teacher-clean-skills-v2`，并在当前 Shell 提供 `BASE`、`CONSOLE_PASSWORD` 和 `BASE_MODEL`（实际完整版本名）。代码使用 [控制面客户端](../src/alvarezgui/training_agent.py) 发送参数，不公开密码、不提交训练。
+[技能分层计划](clean-joint-skills.json) 是 `config.sft_plan` 的**值**，不是完整训练请求；[三桶示例](clean-joint-plan.json) 用于未显式标记恢复和纠错的旧候选。下例只预览记忆版，不启动训练。使用前需已注册 `teacher-clean-skills-memory-v1`，并在当前 Shell 提供 `BASE`、`CONSOLE_PASSWORD` 和 `BASE_MODEL`（实际完整版本名）。代码使用 [控制面客户端](../src/alvarezgui/training_agent.py) 发送参数，不公开密码、不提交训练。
 
 ```bash
 export BASE CONSOLE_PASSWORD BASE_MODEL
@@ -286,11 +331,12 @@ from alvarezgui.training_agent import ControlPlane
 
 body = {
     'algorithm': 'sft', 'base_model': os.environ['BASE_MODEL'],
-    'environment_version': 'android-firecracker-v1', 'reward_version': 'android-world-v1',
-    'dataset_version': 'teacher-clean-skills-v2',
+    'environment_version': 'android-firecracker-v1', 'reward_version': 'android-task-v1',
+    'dataset_version': 'teacher-clean-skills-memory-v1',
     'config': {
         'finetuning_method': 'lora', 'train_merger_mlp': True,
-        'output_format': 'thought-action-v1', 'seed': 42, 'shuffle': True,
+        'output_format': 'thought-memory-action-v2', 'seed': 42, 'shuffle': True,
+        'max_grad_norm': 1.0, 'cache_preprocessed': True, 'gradient_checkpointing': True,
         'epochs': 3, 'batch_size': 1, 'gradient_accumulation': 32,
         'learning_rate': 5e-5, 'resume_every_updates': 20, 'eval_trials': 0,
         'sft_plan': json.loads(Path('docs/clean-joint-skills.json').read_text()),
@@ -308,8 +354,9 @@ PY
 |---|---|---:|---:|---|---:|---|
 | `teacher-clean-skills-v1` | 423 / 83 / 4,532 | 13,596 | 142 × 3 = 426 | 171 / 170 / 85 | 22 | `9b525af39465835f` |
 | `teacher-clean-skills-v2` | 461 / 97 / 4,754 | 14,262 | 149 × 3 = 447 | 179 / 179 / 89 | 23 | `4a7b35a900370901` |
+| `teacher-clean-skills-memory-v1` | 461 / 97 / 4,754 | 14,262 | 149 × 3 = 447 | 179 / 179 / 89 | 23 | `4a7b35a900370901` |
 
-v2 的 4,754 行按 `basic / standard / hard / recovery / correction` 为 `792 / 1919 / 1983 / 60 / 0`，其中 56 个 `action_only` 是监督范围，不是第六个采样桶。`updates = epochs × ceil(行数 / (batch_size × gradient_accumulation))`，不是对全部曝光一次取整。两版均 `missed=0`，单行最多曝光 5 次。计划摘要用于比对采样与调度，不能替代图片或模型内容校验，也不是训练完成证明。
+原版 `teacher-clean-skills-v2` 与记忆版的 4,754 行按 `basic / standard / hard / recovery / correction` 为 `792 / 1919 / 1983 / 60 / 0`，其中 56 个 `action_only` 是监督范围，不是第六个采样桶。`updates = epochs × ceil(行数 / (batch_size × gradient_accumulation))`，不是对全部曝光一次取整。三版均 `missed=0`，单行最多曝光 5 次。计划摘要用于比对采样与调度，不能替代图片或模型内容校验，也不是训练完成证明。
 
 预览返回 422 时，按以下顺序检查：
 
@@ -317,6 +364,19 @@ v2 的 4,754 行按 `basic / standard / hard / recovery / correction` 为 `792 /
 2. 阶段不超过 12 个，`percent` 合计 100，每阶段 `mix` 合计 100，且有至少一个更新窗口；`max_exposure` 不低于 epochs。
 3. 对比 `capacities` 和各阶段配额。空桶不可分配正比例，没有显式 `correction` 不填 `correction_weight`。若 `cover_all=true`，零配额也不能遗漏非空桶；不要靠改标签规避约束。
 4. 通过后查看 `stages[].counts`（曝光）、`contributions`（按权重的份额）、`curve`（学习率采样点）。创建训练时传同一请求体到 `/api/v1/training/runs`，另加唯一幂等键；此操作会消耗训练资源。
+
+### Memory 版与原版的同场对照
+
+这是两个从 `qwen3.6-35b-a3b` 分别初始化的 SFT 实验。记忆版没有续训原版的 adapter，也未加入旧 RSI 轮次的补录。复现时，在上面的预览示例中将 `BASE_MODEL` 设为 `qwen3.6-35b-a3b`。原版预览需同时切换数据集和输出协议。
+
+| 实验 | 训练数据集 | 模型协议 | 训练 run |
+|---|---|---|---|
+| 原版 | `teacher-clean-skills-v2` | `thought-action-v1` | `run_sft_teacher-clean-skills-v2_20261219-181306` |
+| 记忆版 | `teacher-clean-skills-memory-v1` | `thought-memory-action-v2` | `run_sft_teacher-clean-skills-memory-v1_20261220-073414` |
+
+两版使用同样的原始轨迹、动作和三阶段采样计划。记忆版有 1,823 行获得更长历史，2,976 行输入包含非空记忆，1,175 行输出包含非空更新。`qc.json` 的 `migration.visibility_before` 和 `visibility_after` 显示，9 处长随机串中，无法在文本上下文中找到的数量从 8 降至 0。该检查不读取截图，不能证明记忆标注正确或模型成功率提升。
+
+正式对照将 `eval_baseline` 设为 `sft-clean-joint-v1-final-merged`，记忆版合并目标为 `sft-clean-memory-v1-final-merged`。设 `eval_set=android_world-eval`、`eval_step_budget=official`、`eval_trials=4`、`eval_seed=0`。合并注册后，两个模型在同一请求中以温度 0 评测，各用自己检查点的协议。核对 116 题 × 4 次 × 2 版共 928 个有效结果，再按题比较成功次数和超时。预览摘要相同只说明采样计划一致；实验同时改变历史窗口、记忆和输出预算，不能把变化归因于单一因素。
 
 ### 保存与复用 SFT 配方
 
@@ -349,7 +409,7 @@ v2 的 4,754 行按 `basic / standard / hard / recovery / correction` 为 `792 /
 
 ### RSI 提交的训练配方
 
-未选版本时，[脚本中的 `RECIPE`](../scripts/rsi_round.py) 使用 LoRA + merger、`thought-action-v1`、学习率 `2e-5`、1 epoch、`batch_size=1`、`gradient_accumulation=32`，开启预处理缓存和梯度检查点，每 10 次更新保存恢复状态。学习率、epoch 和回放配比来自[RSI 迭代配置](../src/alvarezgui/rsi_policy.json)。训练器函数默认值、控制台表单默认值和 RSI 实际提交值不是一回事；复现实验要看该 run 的 `config` 和 `metrics.json`。
+未选版本时，[脚本中的 `RECIPE`](../scripts/rsi_round.py) 使用 LoRA + merger、`thought-memory-action-v2`、学习率 `2e-5`、1 epoch、`batch_size=1`、`gradient_accumulation=32`，开启预处理缓存和梯度检查点，每 10 次更新保存恢复状态。学习率、epoch 和回放配比来自[RSI 迭代配置](../src/alvarezgui/rsi_policy.json)。训练器函数默认值、控制台表单默认值和 RSI 实际提交值不是一回事；复现实验要看该 run 的 `config` 和 `metrics.json`。
 
 **跨轮继续训练 LoRA 与同一 run 的故障恢复不同。** RSI 新建 run，继承可训练的 adapter 权重，使用新数据集和新的训练进度；不会接着上一轮的 optimizer 或 batch 游标训练。下面第 6 节描述的是同一 run 被抢占后的恢复。
 
@@ -458,7 +518,7 @@ AndroidWorld 的分数跨天不可复现：初始状态按「今天」生成，5
 
 ### RSI 正式验收与历史实验的区别
 
-RSI 使用 `eval_set=android_world-eval`、`eval_step_budget=official`、`eval_trials=4`、`temperature=0`。每道题只有一组题面参数；四次 trial 是重跑，不是四道独立题。只对两边都完整判分的题，比较各自成功次数，再按涨跌题数裁决。`pass@1`、`pass@k` 便于观察，但不能替代[RSI 的验收条件](rsi.md#6-成对评测与裁决)。
+RSI 使用 `eval_set=android_world-eval`、`eval_step_budget=official`、`eval_trials=4`、`temperature=0`。每道题只有一组题面参数；四次 trial 是重跑，不是四道独立题。双模型正式验收必须取得 116 题的全部 928 个可计分结果，不能只用已完成的子集晋级。补齐后逐题比较成功次数，再按涨跌题数裁决。`pass@1`、`pass@k` 便于观察，但不能替代[RSI 的验收条件](rsi.md#6-成对评测与裁决)。
 
 下面是历史实验。题集、步数预算和运行环境曾经变化，不能把这些数字当成新一轮的对照组。
 

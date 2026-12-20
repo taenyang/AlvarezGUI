@@ -47,6 +47,20 @@ class PhoneApiTest(unittest.TestCase):
         self.assertEqual(response["request_id"], "phone-step-1")
         self.assertEqual(response["action"]["type"], "terminate")
 
+    def test_phone_memory_is_not_an_executable_field(self):
+        service = MagicMock()
+        service.infer.return_value = InferenceResponse(
+            request_id='phone-step-1', model_version='phone-v1', latency_ms=1,
+            action=dict(thought='Go.', type='home', memory_update={'set': {'count': '2'}}),
+            raw_output='{}', output_format='thought-memory-action-v2')
+        app = create_app(settings(), model_service=service)
+        status, result = request(app, 'POST', PHONE_INFER_PATH, body(memory={'count': '1'}), self.auth())
+        self.assertEqual(status, 200)
+        self.assertEqual(result['memory_after'], {'count': '2'})
+        self.assertEqual(result['action'], {'thought': 'Go.', 'type': 'home'})
+        self.assertEqual(service.infer.call_args.args[0].memory, {'count': '1'})
+        self.assertEqual(request(app, 'POST', PHONE_INFER_PATH, body(memory={'bad key': 'x'}), self.auth())[0], 422)
+
     def test_unconfigured_phone_api_is_closed(self):
         app = create_app(settings(None), model_service=FakeModelService({"phone-v1"}))
         self.assertEqual(request(app, "POST", PHONE_INFER_PATH, body(), self.auth())[0], 503)

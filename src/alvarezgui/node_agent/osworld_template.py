@@ -12,6 +12,7 @@ from alvarezgui.node_agent.osworld_desktop import PORT as DESKTOP_PORT
 from alvarezgui.node_agent.runtime import RuntimeOperationError
 
 FILES = ("memory.bin", "disk.qcow2", "uefi.rom")
+OVERLAY_TMPFS_MIB = 1024
 
 # Match the pinned osworld-docker desktop, but without its non-migratable +invtsc,
 # per-container MAC, or ancillary web/VNC services. Both ends use the same devices.
@@ -28,7 +29,8 @@ QEMU = (
 
 
 def launch(directory: Path, image: str, *, control: Path | None, cpus: int, memory: str,
-           disable_thp: bool = False, desktop_agent: bool = False, keep_base_cache: bool = False) -> list[str]:
+           disable_thp: bool = False, desktop_agent: bool = False, keep_base_cache: bool = False,
+           tmpfs_overlay: bool = False) -> list[str]:
     # The original disk stays mounted at /System.qcow2 on both sides. In the builder
     # only, /template is writable; every clone writes exclusively inside its container.
     build = control is None
@@ -38,7 +40,12 @@ def launch(directory: Path, image: str, *, control: Path | None, cpus: int, memo
         firmware = "/usr/share/OVMF/edk2-x86_64-code.fd"
         migration = ["-qmp", "unix:/template/qmp,server=on,wait=off"]
     else:
-        disk, flash, backing = "/boot.qcow2", "/uefi.rom", "/template/disk.qcow2"
+        # Keep normal QEMU flush semantics. Only the disposable clone's private
+        # writes move to tmpfs; neither the template nor its base is copied.
+        root = '/volatile' if tmpfs_overlay else ''
+        if tmpfs_overlay:
+            mounts += ['--tmpfs', f'{root}:rw,nosuid,nodev,noexec,size={OVERLAY_TMPFS_MIB}m,mode=0700']
+        disk, flash, backing = f'{root}/boot.qcow2', f'{root}/uefi.rom', '/template/disk.qcow2'
         firmware = "/template/uefi.rom"
         mounts += ["-v", f"{control.resolve()}:/control:rw"]
         migration = ["-qmp", "unix:/control/qmp,server=on,wait=off", "-incoming", "file:/template/memory.bin"]

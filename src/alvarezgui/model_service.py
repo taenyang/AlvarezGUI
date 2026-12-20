@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 
 from alvarezgui.action import COORDINATE_SPACE
 from alvarezgui.model_families import model_family
+from alvarezgui import working_memory as wm
 from alvarezgui.policy_output import (FORMAT_ACTION_SPACES, MAX_TOKENS, OUTPUT_FORMATS, THOUGHT_FORMATS,
                                       format_for, history_steps, parse_policy_output,
                                       policy_history_outcomes, policy_instruction, recent)
@@ -88,7 +89,7 @@ def _request_format(version: str, policy: dict[str, Any], action_space: str) -> 
     output_format = policy["output_format"]
     if FORMAT_ACTION_SPACES[output_format] == action_space:
         return output_format
-    if policy["trained"]:  # A wiring error, not a model output: serving answers 400, never a retry.
+    if policy["trained"] or output_format == wm.FORMAT:  # A wiring error, not a model output: serving answers 400, never a retry.
         raise ValueError(f"{version} was trained on {output_format}; it cannot act in the "
                          f"{action_space} action space")
     return format_for(action_space, output_format in THOUGHT_FORMATS)
@@ -126,7 +127,7 @@ def _parse_action(raw_output: str, output_format: str = "action-v1") -> dict[str
             raise ValueError("non-integer coordinate")
         # One parser for both formats: it enforces the thought a thought checkpoint must emit and
         # rejects one from an action-v1 checkpoint, so neither can silently serve the other's shape.
-        return parse_policy_output(json.dumps(value), output_format)
+        return parse_policy_output(raw_output if output_format == wm.FORMAT else json.dumps(value), output_format)
     except (TypeError, ValueError) as exc:
         raise InvalidActionOutputError(
             "model output did not contain a valid Android action; "
@@ -269,6 +270,8 @@ class PolicyModelService:
         trained = "output_format" in policy
         if type(max_tokens) is not int or not 1 <= max_tokens <= 4096:
             raise ValueError("invalid checkpoint token budget")
+        window = wm.WINDOW if not trained and output_format == wm.FORMAT else history_steps(policy)
+        outcomes = policy_history_outcomes(policy)
         while len(self.models) >= self.max_loaded:
             self._evict()
         model, processor, self.torch = self.loader(path)
@@ -278,8 +281,8 @@ class PolicyModelService:
             "trained": trained,
             # A base model's budget follows the format it is prompted in; a checkpoint keeps its own.
             "max_tokens": max_tokens if "max_tokens" in policy else None,
-            "history_steps": history_steps(policy),
-            "history_outcomes": policy_history_outcomes(policy),
+            "history_steps": window,
+            "history_outcomes": outcomes,
         }
         return model, processor
 
@@ -329,8 +332,12 @@ class PolicyModelService:
             output_format = _request_format(request.model_version, policy, request.action_space)
             content = [{"type": "image", "image": image}]
             history = recent(request.history, policy["history_steps"])
+            if output_format == wm.FORMAT:
+                wm.check_tokens(request.memory, processor.tokenizer)
+                request = request.model_copy(update={'max_tokens': min(request.max_tokens or wm.OUTPUT_TOKENS,
+                                                                       wm.OUTPUT_TOKENS)})
             content.append({"type": "text",
-                            "text": policy_instruction(request.instruction, output_format, history, request.hint,
+                            "text": policy_instruction(request.instruction, output_format, history, request.hint, memory=request.memory,
                                                       history_outcomes=policy["history_outcomes"],
                                                       base_model=not policy["trained"])})
             messages = [{"role": "user", "content": content}]
@@ -341,6 +348,8 @@ class PolicyModelService:
         self.requests += 1
         try:
             action = _parse_action(raw_output, output_format)
+            if output_format == wm.FORMAT:
+                wm.check_tokens(wm.apply(request.memory, action['memory_update']), processor.tokenizer, raw_output)
         except (InvalidActionOutputError, ValueError, TypeError) as exc:
             self.rejected += 1
             raise InvalidActionOutputError(

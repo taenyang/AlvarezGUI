@@ -23,6 +23,31 @@ def test_skill_rules_use_operation_and_context_not_just_length():
     assert skill.bucket('NotesIsTodo', {'type': 'terminate', 'answer': 'No'}, {'lookup'}, False)[0] == 'hard'
 
 
+def test_all_recordable_tasks_have_skill_rules():
+    from alvarezgui.rsi import EVAL_NAMES, NOOP_EVAL_TASKS
+    for task in EVAL_NAMES - NOOP_EVAL_TASKS:
+        assert skill.family(task)
+
+
+def test_rsi_labels_steps_not_episode_length_and_preserves_replay():
+    from alvarezgui.skill_buckets import annotate_round
+    dataset = TrajectoryDataset()
+    rows = []
+    for i, action in enumerate(('back', 'tap', 'terminate', 'tap')):
+        key = f'task:{i}'
+        dataset.steps.append(dict(step_uid=key, step_id=i + 17, decision=dict(action={'type': action}),
+                                  supervision={'kind': 'demonstration'}))
+        dataset.sampling.append(dict(sample_id=key, step_uid=key, role='new_demo' if i < 3 else 'replay'))
+        rows.append(dict(id=key, group_id='RecipeAddMultipleRecipesFromMarkor'))
+    dataset.sampling[-1]['sft_bucket'] = rows[-1]['sft_bucket'] = 'basic'
+    counts = annotate_round(dataset, rows)
+    assert [r['sft_bucket'] for r in rows] == ['basic', 'hard', 'standard', 'basic']
+    assert counts == {'new_demo': {'basic': 1, 'hard': 1, 'standard': 1}, 'replay': {'basic': 1}}
+    assert 'cross_app' in dataset.sampling[1]['curriculum']['skills']
+    assert dataset.sampling[1]['curriculum']['reason'] == 'composite_task'
+    assert 'curriculum' not in rows[1]
+
+
 def test_all_emulator_tasks_have_one_skill_family_but_never_invent_corrections():
     from alvarezgui.node_agent.android_world_tasks import DOCKER_TASKS
     for task in DOCKER_TASKS:

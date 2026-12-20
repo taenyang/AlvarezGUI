@@ -516,6 +516,7 @@ class TrainingAgent:
 
     def rows(self, run: dict[str, Any], round_number: int, rollouts: list[dict[str, Any]],
              policy_path: str | None = None) -> list[dict[str, Any]]:
+        from alvarezgui import working_memory as wm
         from alvarezgui.policy_output import history_steps, policy_history_outcomes, policy_instruction, recent
 
         # Render each step's prompt from the checkpoint that sampled it, so the row matches what serving
@@ -541,6 +542,8 @@ class TrainingAgent:
                 downloads.append((f"/api/v1/episodes/{rollout['episode_id']}/steps/{step['step_id']}/screenshot",
                                   image))
                 history = recent(_recent_actions(steps[:index], outcomes), window)
+                memory = (steps[index - 1]['model_output']['memory_after']
+                          if output_format == wm.FORMAT and index else {})
                 rows.append({
                     "id": f"{rollout['episode_id']}-step-{step['step_id']}",
                     "episode_id": rollout["episode_id"],
@@ -550,11 +553,12 @@ class TrainingAgent:
                     "instruction": rollout["instruction"],
                     "history": history,
                     "history_steps": window,
+                    **({"memory": memory} if output_format == wm.FORMAT else {}),
                     "history_outcomes": outcomes,
                     "output_format": output_format,
                     "conversations": [
                         {"role": "user", "content": policy_instruction(
-                            rollout["instruction"], output_format, history, history_outcomes=outcomes)},
+                            rollout["instruction"], output_format, history, history_outcomes=outcomes, memory=memory)},
                         {"role": "assistant", "content": output["raw_output"]},
                     ],
                     "reward": {"total": rollout["reward_total"]},

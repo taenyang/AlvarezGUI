@@ -6,6 +6,7 @@ import hashlib
 import json
 import uuid
 
+from alvarezgui import working_memory as wm
 from alvarezgui.action import validate_action
 from alvarezgui.model import InferenceRequest, InvalidActionOutputError, ModelError
 from alvarezgui.model_http import HttpModelService
@@ -28,17 +29,19 @@ def require_training_seed(seed: int) -> None:
         raise ValueError("student intervention requires an eligible training seed")
 
 
-def state_digest(eid: str, step: int, goal: str, history: list, png: bytes) -> str:
+def state_digest(eid: str, step: int, goal: str, history: list, png: bytes, *, memory: dict | None = None) -> str:
     # Bind the proposal to the actual training input, not just to a task and seed.
-    header = json.dumps([eid, step, goal, history[-8:]], sort_keys=True, ensure_ascii=False).encode()
+    state = [eid, step, goal, history[-8:]] if memory is None else [eid, step, goal, history[-wm.WINDOW:], memory]
+    header = json.dumps(state, sort_keys=True, ensure_ascii=False).encode()
     return hashlib.sha256(header + b'\0' + png).hexdigest()
 
 
-def propose(service, version: str, seed: int, goal: str, png: bytes, history: list) -> dict:
+def propose(service, version: str, seed: int, goal: str, png: bytes, history: list, *, memory: dict | None = None) -> dict:
     require_training_seed(seed)
     request = InferenceRequest(request_id=uuid.uuid4().hex, model_version=version, instruction=goal,
                                image_uri="data:image/png;base64," + base64.b64encode(png).decode(),
-                               history=history[-8:], temperature=0, seed=seed + len(history), timeout_ms=180_000)
+                               history=history[-8:] if memory is None else history[-wm.WINDOW:], memory=memory or {},
+                               temperature=0, seed=seed + len(history), timeout_ms=180_000)
     for attempt in range(3):
         try:
             response = service.infer(request)
@@ -49,10 +52,13 @@ def propose(service, version: str, seed: int, goal: str, png: bytes, history: li
             request = request.model_copy(update={"hint": retry_hint(exc.raw_output, exc.output_format or "action-v1")})
     if response.model_version != version or response.request_id != request.request_id:
         raise ModelError("student response does not match the requested model and observation")
-    if response.output_format != "thought-action-v1":
-        raise ModelError("same-state recording requires a thought-action-v1 student")
+    expected = 'thought-action-v1' if memory is None else wm.FORMAT
+    if response.output_format != expected:
+        raise ModelError(f'same-state recording requires a {expected} student')
     try:
         action = parse_policy_output(json.dumps(response.action), response.output_format)
+        if memory is not None:
+            wm.apply(memory, action['memory_update'])
     except ValueError as exc:
         raise ModelError("invalid student action") from exc
     action["thought"] = action["thought"].strip()
@@ -102,10 +108,14 @@ def review(text: str, proposal: dict, goal: str, *, remaining: int) -> tuple[str
         raise ValueError("steps_needed must include the selected action and terminate")
     if result == {"decision": "accept"}:
         actor = "student"
-        obj = {"thought": proposal["thought"], "action": {k: v for k, v in proposal.items() if k != "thought"}}
+        obj = {"thought": proposal["thought"], "action": {k: v for k, v in proposal.items() if k not in ("thought", "memory_update")}}
+        if 'memory_update' in proposal:
+            obj['memory_update'] = proposal['memory_update']
     else:
         actor = "correction"
         obj = _correction(result, proposal, goal)
+        if 'memory_update' in proposal:
+            obj['memory_update'] = result.get('memory_update')
     if (obj["action"]["type"] == "terminate") != (needed == 1):
         raise ValueError("only terminate can finish in one action")
     if needed > remaining:
@@ -127,7 +137,7 @@ def _correction(result: dict, proposal: dict, goal: str) -> dict:
 def check_replacement(proposal: dict, action: dict) -> None:
     if not isinstance(proposal, dict) or not isinstance(proposal.get("thought"), str) or not proposal["thought"].strip():
         raise ValueError("missing student proposal")
-    proposed = validate_action({k: v for k, v in proposal.items() if k != "thought"})
+    proposed = validate_action({k: v for k, v in proposal.items() if k not in ("thought", "memory_update")})
     if proposed == action or (proposed["type"] == action["type"] == "terminate" and
                               proposed.get("answer") == action.get("answer")):
         raise ValueError("same action is not a correction")

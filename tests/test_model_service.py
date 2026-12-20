@@ -206,7 +206,7 @@ class PolicyModelServiceTest(unittest.TestCase):
         consumer._next_action = Mock(side_effect=ModelUnavailableError("gone"))
         with patch("alvarezgui.consumer.time.sleep"), \
                 patch("alvarezgui.consumer.time.monotonic", side_effect=itertools.count(0, 500)), \
-                self.assertRaisesRegex(Exception, "unavailable for 1800s"):
+                self.assertRaisesRegex(Exception, "unavailable for 2700s"):
             consumer._run_episode("t", "e", "s", "l")
 
     def test_invalid_output_and_off_control_tap_are_recorded_then_fail_the_trial(self) -> None:

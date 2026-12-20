@@ -31,6 +31,7 @@ from alvarezgui.model_service import (PolicyModelService, _parse_action, _read_i
                                         check_coordinate_space, serve)
 from alvarezgui.model import InferenceRequest, InferenceResponse, InvalidActionOutputError, ModelVersionNotFoundError
 from alvarezgui.model_families import model_family
+from alvarezgui import working_memory as wm
 from alvarezgui.policy_output import (FORMAT_ACTION_SPACES, MAX_TOKENS, THOUGHT_FORMATS, format_for, history_steps,
                                       policy_history_outcomes, policy_instruction, recent)
 
@@ -75,9 +76,12 @@ class SglangService:
         self.trained = "output_format" in policy
         if policy.get("visual_views", "full") != "full":
             raise ValueError("unsupported checkpoint visual views")
-        self.history_steps = history_steps(policy)
+        self.history_steps = wm.WINDOW if not self.trained and self.output_format == wm.FORMAT else history_steps(policy)
         self.history_outcomes = policy_history_outcomes(policy)
         self.max_tokens = policy.get("max_tokens")
+        if self.output_format == wm.FORMAT:
+            from tokenizers import Tokenizer
+            self.memory_tokenizer = Tokenizer.from_file(str(Path(path) / 'tokenizer.json'))
         # Chat template arguments are per architecture (MiniCPM-V: downsample_mode, max_slice_nums; Qwen3-VL: none).
         self.family = model_family(SimpleNamespace(**json.loads((Path(path) / "config.json").read_text())))
         # transformers' generate() reads the checkpoint's generation_config.json (these models ship
@@ -99,7 +103,7 @@ class SglangService:
     def format_for(self, request: InferenceRequest) -> str:
         if FORMAT_ACTION_SPACES[self.output_format] == request.action_space:
             return self.output_format
-        if self.trained:  # A wiring error, not a model output: serving answers 400, never a retry.
+        if self.trained or self.output_format == wm.FORMAT:  # A wiring error, not a model output: serving answers 400, never a retry.
             raise ValueError(f"{self.version} was trained on {self.output_format}; it cannot act in the "
                              f"{request.action_space} action space")
         return format_for(request.action_space, self.output_format in THOUGHT_FORMATS)
@@ -109,14 +113,18 @@ class SglangService:
         image = _read_image(request.image_uri, request.timeout_ms / 1000)
         content: list[dict[str, Any]] = [{"type": "image_url", "image_url": {"url": _data_uri(image)}}]
         history = recent(request.history, self.history_steps)
+        if output_format == wm.FORMAT:
+            wm.check_tokens(request.memory, self.memory_tokenizer)
         content.append({"type": "text",
-                        "text": policy_instruction(request.instruction, output_format, history, request.hint,
+                        "text": policy_instruction(request.instruction, output_format, history, request.hint, memory=request.memory,
                                                   history_outcomes=self.history_outcomes, base_model=not self.trained)})
         body = {"model": "default", "messages": [{"role": "user", "content": content}],
                 "temperature": request.temperature,
                 "max_tokens": request.max_tokens or self.max_tokens or MAX_TOKENS[output_format],
                 "logprobs": True, "top_logprobs": TOP_LOGPROBS,
                 "chat_template_kwargs": self.family.chat_template_kwargs}
+        if output_format == wm.FORMAT:
+            body['max_tokens'] = min(body['max_tokens'], wm.OUTPUT_TOKENS)
         if request.temperature > 0:  # Sampling knobs mean nothing under greedy decoding.
             if self.top_p is not None:
                 body["top_p"] = self.top_p
@@ -144,6 +152,8 @@ class SglangService:
         self.requests += 1
         try:
             action = _parse_action(raw_output, output_format)
+            if output_format == wm.FORMAT:
+                wm.check_tokens(wm.apply(request.memory, action['memory_update']), self.memory_tokenizer, raw_output)
         except (InvalidActionOutputError, ValueError, TypeError) as exc:
             self.rejected += 1
             raise InvalidActionOutputError(

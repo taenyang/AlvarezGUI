@@ -819,7 +819,7 @@ function algorithmLabel(algorithm) {
 }
 
 // Config knobs each algorithm consumes; the form shows and submits only these.
-const SHARED_KNOBS = ["learning_rate", "epochs", "gradient_accumulation", "max_grad_norm", "batch_size", "cache_preprocessed", "gradient_checkpointing", "max_steps", "checkpoint_every", "eval_trials", "seed"];
+const SHARED_KNOBS = ["learning_rate", "epochs", "gradient_accumulation", "max_grad_norm", "batch_size", "cache_preprocessed", "gradient_checkpointing", "checkpoint_every", "eval_trials", "seed"];
 // Policy-algorithm components (training_agent.ALGORITHM_PRESETS); blank keeps the algorithm's preset.
 const COMPONENT_KNOBS = ["advantage_std", "drop_zero_variance_groups", "clip_epsilon_high", "overlong", "overlong_penalty",
   "loss_normalization", "loss_normalization_constant", "step_advantage_omega", "step_advantage_gamma", "invalid_output_reward",
@@ -827,7 +827,7 @@ const COMPONENT_KNOBS = ["advantage_std", "drop_zero_variance_groups", "clip_eps
 const ALGORITHM_KNOBS = {
   // RL inherits output_format from the sampling checkpoint and keeps rollout order; neither is a free RL knob.
   sft: ["finetuning_method", "output_format", "shuffle", "train_merger_mlp", ...SHARED_KNOBS, "resume_every_updates"],
-  grpo: ["finetuning_method", "rounds", "tasks_per_round", "group_size", "mixed_group_resamples", "temperature", "clip_epsilon", ...SHARED_KNOBS, ...COMPONENT_KNOBS],
+  grpo: ["finetuning_method", "max_steps", "rounds", "tasks_per_round", "group_size", "mixed_group_resamples", "temperature", "clip_epsilon", ...SHARED_KNOBS, ...COMPONENT_KNOBS],
 };
 ALGORITHM_KNOBS.dapo = ALGORITHM_KNOBS.dr_grpo = ALGORITHM_KNOBS.gigpo = ALGORITHM_KNOBS.grpo;
 // Shown next to each component: what blank means for the chosen algorithm. Mirrors ALGORITHM_PRESETS.
@@ -856,7 +856,8 @@ const recipeRef = ({ name, version }) => ({ name, version });
 const recipeLabel = r => `${r.name} v${r.version}`;
 function recipeOption(r) {
   const c = r.config;
-  return h("option", { value: recipeLabel(r) }, `${recipeLabel(r)} · ${c.epochs} epoch · ${c.learning_rate} · ${c.sft_plan?.schedule || "constant"} / ${c.sft_plan?.sampling || "original"}`);
+  const sampling = c.sft_plan?.sampling || "original";
+  return h("option", { value: recipeLabel(r) }, `${recipeLabel(r)} · ${c.epochs} epoch · ${c.learning_rate} · ${c.sft_plan?.schedule || "constant"} / ${sampling === "adaptive" ? "自适应课程" : sampling}`);
 }
 
 async function runsPage() {
@@ -924,6 +925,7 @@ function runtimeLabel(backend) {
   }[backend] || backend;
 }
 
+const SFT_ROLES = { new_demo: "新增示范", new_correction: "接管纠错", replay: "普通回放", protected_replay: "保护回放" };
 const SFT_BUCKETS = { basic: "基础", standard: "常规", hard: "复杂", recovery: "恢复", correction: "纠错" };
 
 function planReport(plan) {
@@ -944,11 +946,34 @@ function planReport(plan) {
     h("p", { class: "hint mono" }, `计划摘要 ${plan.sha256}`));
 }
 
-function sftPlanEditor() {
+// Keep the optional RSI recommendation distinct from the runner's default strategy.
+const RSI_DEFAULT_TRAINING = {
+  finetuning_method: "lora", train_merger_mlp: true, output_format: "thought-memory-action-v2",
+  learning_rate: 2e-5, epochs: 1, batch_size: 1, gradient_accumulation: 32, max_grad_norm: null,
+  cache_preprocessed: true, gradient_checkpointing: true, shuffle: true, seed: 0,
+  checkpoint_every: null, resume_every_updates: 10, sft_plan: null,
+};
+function rsiAdaptiveConfig() {
+  return { ...RSI_DEFAULT_TRAINING, max_grad_norm: 1, sft_plan: {
+    schedule: "cosine", warmup_ratio: .05, min_lr_ratio: .1, sampling: "adaptive", cover_all: true,
+    stages: [[40,1.5,1.3,.7,1,1], [40,1,1,1,1.2,1.5], [20,.6,.8,1.4,1.5,2]].map(([percent,basic,standard,hard,recovery,correction]) =>
+      ({ percent, multipliers: { basic, standard, hard, recovery, correction } })),
+  } };
+}
+function rsiCompatible(c) {
+  return c.finetuning_method === "lora" && c.train_merger_mlp && ["thought-action-v1", "thought-memory-action-v2"].includes(c.output_format);
+}
+function settingsGroup(title, ...fields) {
+  return h("section", { class: "settings-group" }, h("h3", {}, title), h("div", { class: "form" }, fields));
+}
+
+function sftPlanEditor(supportsAdaptive, recipeOnly) {
   const select = options => h("select", {}, options.map(([value, name]) => h("option", { value }, name)));
   const number = (value, min, max, step = 1) => h("input", { type: "number", min, max, value, step, required: value !== "" });
   const schedule = select([["constant", "恒定"], ["linear", "线性衰减"], ["cosine", "余弦衰减"], ["staged", "分阶段倍率"]]);
-  const sampling = select([["original", "原始分布"], ["task_balanced", "按任务均衡"], ["curriculum", "分阶段课程"]]);
+  const sampling = select([["original", "原始分布"], ["task_balanced", "按任务均衡"], ["curriculum", "分阶段课程（固定比例）"], ["adaptive", "自适应课程（倍率）"]]);
+  // Static assets can update before the control-plane process restarts.
+  sampling.querySelector('option[value="adaptive"]').disabled = !supportsAdaptive;
   const warmup = number(0, 0, 99.99, "any"), minimum = number(0, 0, 100, "any");
   const cap = number("", 1, 1000), weight = number("", 0.000001, 10, "any"), cover = yesNo(true);
   const list = h("div"), result = h("div");
@@ -957,29 +982,38 @@ function sftPlanEditor() {
   function addStage(s = {}) {
     const stage = { percent: number(s.percent ?? 100, 1, 100), factor: number(s.lr_factor ?? 1, .000001, 1, "any") };
     stage.mix = Object.fromEntries(Object.keys(SFT_BUCKETS).map(k => [k, number(s.mix?.[k] ?? (k === "standard" ? 100 : 0), 0, 100)]));
+    stage.multipliers = Object.fromEntries(Object.keys(SFT_BUCKETS).map(k => [k, number(s.multipliers?.[k] ?? 1, .01, 100, "any")]));
     stages.push(stage);
   }
   const add = h("button", { type: "button", onclick: () => { addStage(); sync(); } }, "+ 添加阶段");
-  const editor = h("div", {}, h("p", { class: "hint" }, "阶段按优化器更新划分，训练占比之和为 100%。每阶段类别合计 100%。优先使用逐行 sft_bucket；未标记时按轨迹长度回退为基础（≤6 步）、常规（7–16 步）、复杂（≥17 步）。"), list, add);
+  const hint = h("p", { class: "hint" });
+  const editor = h("div", {}, h("p", { class: "hint" }, "阶段按优化器更新划分，训练占比之和为 100%。优先使用逐行技能标签，未标记时按轨迹长度回退分档。"), hint, list, add);
   const preview = h("button", { type: "button" }, "预览训练计划");
   const preset = h("button", { type: "button", onclick: () => load({
     schedule: "cosine", warmup_ratio: .05, min_lr_ratio: .1, max_exposure: 5, sampling: "curriculum",
     stages: [[40,22,48,29,1], [40,14,40,44,2], [20,8,31,58,3]].map(([percent,basic,standard,hard,recovery]) =>
       ({ percent, mix: { basic, standard, hard, recovery, correction: 0 } })),
   }) }, "载入技能分层示例");
-  const root = h("details", { class: "wide sft-plan" }, h("summary", {}, "SFT 训练计划 · 学习率、采样与纠错权重"),
-    h("div", { class: "row" }, preset, h("span", { class: "hint" }, "仅替换计划，要求有恢复样本。预演参考：3 epochs、有效 batch 32、打乱、seed 42、峰值 5e-5。")),
-    h("div", { class: "form" }, field("学习率策略", schedule, "使用表单学习率作为峰值，按优化器更新调度"),
-      field("预热占比 %", warmup, "从峰值的 1/N 线性升到峰值；0 关闭"), field("最低学习率 / 峰值 %", minimum),
-      field("采样策略", sampling, "非原始采样须开启打乱。预算 = 行数 × epochs"),
-      field("保证全部行至少一次", cover, "均衡模式先覆盖全池，课程模式按配额验证"),
-      field("单行最大曝光次数", cap, "留空不限；容量不足时拒绝提交"),
-      field("纠错步相对权重", weight, "留空沿用数据值；仅覆盖标记为 correction 的行，不与原权重相乘")),
-    editor, preview, result);
+  const adaptivePreset = h("button", { type: "button", disabled: !supportsAdaptive,
+    onclick: () => load(rsiAdaptiveConfig().sft_plan) }, "载入 RSI 自适应示例");
+  const planTitle = h("summary");
+  const root = h("details", { class: "wide sft-plan" }, planTitle,
+    !recipeOnly ? h("div", { class: "row plan-presets" }, adaptivePreset, preset,
+      h("span", { class: "hint" }, "示例只替换计划。固定分层示例要求有恢复样本。")) : null,
+    h("div", { class: "form" }, field("学习率策略", schedule), field("预热占比 %", warmup, "填 0 关闭预热"),
+      field("最低学习率 / 峰值 %", minimum)),
+    h("div", { class: "form" }, field("采样策略", sampling, "非原始采样需开启打乱"),
+      field("保证全部行至少一次", cover), field("单行最大曝光次数", cap, "留空不限"),
+      field("纠错步相对权重", weight, "留空沿用数据值；没有纠错样本时必须留空")),
+    editor, recipeOnly ? null : preview, result);
   function sync() {
     invalidate();
     const mixed = sampling.value === "curriculum", staged = schedule.value === "staged";
-    editor.hidden = !(mixed || staged);
+    const adaptive = sampling.value === "adaptive";
+    planTitle.textContent = `SFT 训练计划 · ${schedule.selectedOptions[0].text} / ${sampling.selectedOptions[0].text}`;
+    editor.hidden = !(mixed || staged || adaptive);
+    hint.textContent = adaptive ? "各类填相对倍率（0.01–100），不必合计 100%。1× 为原始分布，空类别自动跳过。全覆盖且 1 epoch 时只调整顺序，每行恰好一次。"
+      : mixed ? "各阶段的类别占比须合计 100%，空类别必须填 0。" : "";
     if (!root.hidden) {
       minimum.parentElement.hidden = minimum.disabled = !["cosine", "linear"].includes(schedule.value);
       cover.parentElement.hidden = cover.disabled = sampling.value === "original";
@@ -987,6 +1021,7 @@ function sftPlanEditor() {
     add.disabled = stages.length >= 12;
     list.replaceChildren(...stages.map((s, i) => h("div", { class: "stage-row" },
       h("strong", {}, `阶段 ${i+1}`), field("训练占比 %", s.percent), staged ? field("峰值倍率", s.factor) : null,
+      adaptive ? Object.entries(s.multipliers).map(([k, input]) => field(`${SFT_BUCKETS[k]} ×`, input)) : null,
       mixed ? Object.entries(s.mix).map(([k, input]) => field(`${SFT_BUCKETS[k]} %`, input)) : null,
       h("button", { type: "button", disabled: stages.length === 1, onclick: () => { stages.splice(i, 1); sync(); } }, "移除"))));
     for (const node of list.querySelectorAll("input")) node.disabled = editor.hidden;
@@ -1009,6 +1044,7 @@ function sftPlanEditor() {
       correction_weight: weight.value === "" ? null : +weight.value, max_exposure: cap.value === "" ? null : +cap.value,
       stages: editor.hidden ? [] : stages.map(s => ({ percent: +s.percent.value,
         lr_factor: schedule.value === "staged" ? +s.factor.value : 1,
+        ...(sampling.value === "adaptive" ? { multipliers: Object.fromEntries(Object.entries(s.multipliers).map(([k, v]) => [k, +v.value])) } : {}),
         mix: sampling.value === "curriculum" ? Object.fromEntries(Object.entries(s.mix).map(([k, v]) => [k, +v.value])) : {} })) };
     if (options.schedule === "constant" && options.sampling === "original" && !options.warmup_ratio &&
         options.max_exposure === null && options.correction_weight === null) return undefined;
@@ -1037,7 +1073,9 @@ function sftPlanEditor() {
   } };
 }
 
-function runForm(catalog, recipes) {
+function runForm(catalog, recipes, onRecipeSaved = null) {
+  const recipeOnly = !!onRecipeSaved;
+  const supportsAdaptive = catalog.sft_sampling_modes?.includes("adaptive");
   const models = fullWeightModels(catalog.model_versions);
   const runtimeBackends = catalog.runtime_backends || [catalog.runtime_backend || "firecracker"];
   const defaultBackend = catalog.runtime_backend || runtimeBackends[0];
@@ -1057,6 +1095,7 @@ function runForm(catalog, recipes) {
     output_format: h("select", {},
       h("option", { value: "action-v1" }, "action-v1（只输出动作）"),
       h("option", { value: "thought-action-v1" }, "thought-action-v1（短 thought + 动作）"),
+      h("option", { value: "thought-memory-action-v2" }, "thought-memory-action-v2（16 步 + 增量记忆）"),
       h("option", { value: "desktop-action-v1" }, "desktop-action-v1（OSWorld 桌面动作）"),
       h("option", { value: "desktop-thought-action-v1" }, "desktop-thought-action-v1（OSWorld：短 thought + 桌面动作）")),
     shuffle: yesNo(true),
@@ -1128,10 +1167,12 @@ function runForm(catalog, recipes) {
       component("invalid_output_reward", "无效输出 reward", "JSON 不合法或点到按钮以外的轨迹的 reward，−1 到 0，默认 −0.2；只影响训练，评测成功率不变"),
       knob("stuck_penalty", "无进展重复动作惩罚", "连续 3 次相同动作且 UI/画面未变化时，给该步额外负 advantage；成功轨迹不罚。默认 0，只影响训练，评测 reward 不变")));
   const submit = h("button", { class: "primary", type: "submit", disabled: !models.length }, "创建实验");
-  const planEditor = sftPlanEditor();
+  const planEditor = sftPlanEditor(supportsAdaptive, recipeOnly);
   const recipeSelect = h("select", {}, h("option", { value: "" }, "选择历史版本…"), recipes.map(recipeOption));
   const recipeName = h("input", { type: "text", maxlength: 80, placeholder: "例如 联合训练" });
-  const recipeStatus = h("span", { class: "hint" });
+  const recipeStatus = h("span", { class: "hint", role: "status" });
+  const saveStatus = h("span", { class: "hint", role: "status" });
+  const batchSummary = h("span", { class: "hint" });
   let loaded = null;
   function trainingKnobs() {
     const knobs = ALGORITHM_KNOBS[inputs.algorithm.value].filter((key) => !inputs[key].disabled).map((key) => {
@@ -1145,7 +1186,7 @@ function runForm(catalog, recipes) {
     return { ...Object.fromEntries(knobs), sft_plan: planEditor.config() };
   }
   function recipeConfig() {
-    const { max_steps, eval_trials, ...config } = trainingKnobs();
+    const { eval_trials, ...config } = trainingKnobs();
     return { train_merger_mlp: false, ...config };
   }
   function currentRecipe() {
@@ -1153,6 +1194,8 @@ function runForm(catalog, recipes) {
       ? loaded.ref : undefined;
   }
   function showRecipeStatus() {
+    const batch = Number(inputs.batch_size.value) * Number(inputs.gradient_accumulation.value);
+    batchSummary.textContent = batch ? `有效 batch ${batch}` : "";
     recipeStatus.textContent = !loaded ? "" : currentRecipe() ? `已关联 ${recipeLabel(loaded.ref)}`
       : "训练参数已修改，将按自定义配置提交；可另存为新版本。";
   }
@@ -1165,32 +1208,61 @@ function runForm(catalog, recipes) {
     recipeName.value = ref?.name || "";
     showRecipeStatus();
   }
-  const apply = h("button", { type: "button", onclick: () => {
-    const r = recipes.find(item => recipeLabel(item) === recipeSelect.value);
-    if (!r) { associate(null); return; }
-    for (const [key, value] of Object.entries(r.config)) {
+  function loadConfig(config, ref = null) {
+    for (const [key, value] of Object.entries(config)) {
       if (inputs[key]) inputs[key].value = value == null ? "" : String(value);
     }
-    planEditor.load(r.config.sft_plan);
+    planEditor.load(config.sft_plan);
     syncAlgorithm();
-    associate(r, JSON.stringify(recipeConfig()));
+    associate(ref, JSON.stringify(recipeConfig()));
+    saveStatus.textContent = "";
+  }
+  function recommend() {
+    loadConfig(rsiAdaptiveConfig());
+    recipeName.value = "RSI自适应续训";
+    planEditor.root.open = !recipeOnly;
+    recipeStatus.textContent = "已填入 RSI 推荐参数和三阶段课程，尚未保存。";
+  }
+  const apply = h("button", { type: "button", onclick: () => {
+    const r = recipes.find(item => recipeLabel(item) === recipeSelect.value);
+    if (r) loadConfig(r.config, r);
+    else associate(null);
   } }, "载入配方");
-  const save = h("button", { type: "button", onclick: async () => {
+  const recommendButton = h("button", { type: "button", disabled: !supportsAdaptive, onclick: recommend },
+    recipeOnly ? "恢复推荐参数" : "填入 RSI 推荐配置");
+  const save = h("button", { type: "button", class: recipeOnly ? "primary" : "", onclick: async () => {
     const name = recipeName.value.trim();
-    if (!name) { recipeStatus.textContent = "请先输入配方名称。"; recipeName.focus(); return; }
+    if (!name) { saveStatus.textContent = "请先输入配方名称。"; recipeName.focus(); return; }
     const config = recipeConfig();
+    if (recipeOnly && !form.reportValidity()) return;
+    if (recipeOnly && !rsiCompatible(config)) {
+      saveStatus.textContent = "RSI 需要 LoRA、全量训练视觉 merger 和 Android thought 或 memory 协议。";
+      return;
+    }
     save.disabled = true;
+    if (recipeOnly) form.inert = true;
     try {
       const r = await api(recipePath, { method: "POST", body: JSON.stringify({ name, config }) });
       recipes.unshift(r);
       recipeSelect.options.add(recipeOption(r), 1);
       associate(r, JSON.stringify(config));
-    } catch (err) { recipeStatus.textContent = `保存失败：${err.message}`; }
-    finally { save.disabled = false; }
+      saveStatus.textContent = `已保存 ${recipeLabel(r)}，未创建实验。`;
+      if (recipeOnly) onRecipeSaved(r);
+    } catch (err) { saveStatus.textContent = `保存失败：${err.message}`; }
+    finally {
+      save.disabled = false;
+      if (recipeOnly) {
+        form.inert = false;
+        form.dispatchEvent(new Event("recipe-settled", { bubbles: true }));
+      }
+    }
   } }, "保存为新版本");
-  const recipePanel = h("div", { class: "wide recipe-controls" }, h("div", { class: "row" },
-    field("SFT 训练配方", recipeSelect), apply, field("配方名称", recipeName), save, recipeStatus),
-    h("p", { class: "hint" }, "同名保存会新增版本，不覆盖历史。只载入训练参数和计划，保留模型、数据集与评测设置。保存不校验数据分布，提交前请预览。"));
+  const recipePanel = h("section", { class: "recipe-controls" },
+    h("div", { class: "row" }, field("SFT 训练配方", recipeSelect), apply, recommendButton),
+    h("div", { class: "hint" }, recipeOnly ? "仅可载入兼容 RSI 的配方。" : supportsAdaptive ? "推荐配置会填入全部训练参数及课程，不改模型、数据集和评测。" : "当前控制面尚未启用自适应课程。"), recipeStatus);
+  const savePanel = h("section", { class: "recipe-controls" }, h("div", { class: "row" },
+    field("配方名称", recipeName), save, saveStatus),
+    h("div", { class: "hint" }, "只保存训练参数和计划，同名追加版本。无需选择模型和数据集，不会启动训练。"));
   function requestBody() {
     const data = inputs.data.value;
     const backend = inputs.runtime_backend.value;
@@ -1211,8 +1283,23 @@ function runForm(catalog, recipes) {
     };
     return body;
   }
-  const form = h("form", { class: "form", onsubmit: async (event) => {
+  const rollout = settingsGroup("在线采集",
+    field("Runtime", inputs.runtime_backend, "仅用于训练采集，评测按题路由"),
+    knob("rounds", "轮数", "每轮采集一批题目并更新策略"),
+    knob("tasks_per_round", "每轮题目数", "按 seed 洗牌，遍历一轮后再重复"),
+    knob("group_size", "每组 rollout 数 (group size)", "同一题的采样次数"),
+    knob("mixed_group_resamples", "零方差组补采次数", "0 关闭；奖励全相同时尝试补采"),
+    knob("temperature", "采样 temperature", "训练采样温度，评测固定为 0"),
+    knob("max_steps", "每条 rollout 最大步数", "达到上限时按超长轨迹规则处理"),
+    knob("clip_epsilon", "clip ε", "限制新旧策略概率比的更新幅度"), components);
+  const evaluation = settingsGroup("训练后自动评测 · 不随配方保存",
+    knob("eval_trials", "训练后每任务评测次数", "填 0 关闭本次实验的自动评测"),
+    field("评测题目集", inputs.eval_set), field("评测步数上限", inputs.eval_step_budget),
+    field("自动评测对照模型", inputs.eval_baseline, "可选，与新模型同场评测"),
+    field("自动评测 seed", inputs.eval_seed, "留空沿用训练 seed"));
+  const form = h("form", { class: "training-form", onsubmit: async (event) => {
     event.preventDefault();
+    if (recipeOnly || event.submitter !== submit) return;
     const body = requestBody();
     submit.disabled = true;
     try {
@@ -1222,47 +1309,42 @@ function runForm(catalog, recipes) {
       message.replaceChildren(h("p", { class: "error-text" }, `创建失败：${error.message}`));
     } finally { submit.disabled = false; }
   } },
-  field("算法", inputs.algorithm, "4 种在线算法共用同一套 rollout，只是 advantage 和每步 loss 权重不同（见使用教程）。默认 Dr. GRPO：多步任务里不按轨迹长度归一，短的成功轨迹不会被压低权重"),
-  field("Runtime", inputs.runtime_backend, "仅用于训练 rollout。训练后评测根据每道题自动分配 runtime，不沿用这里的选择。"),
-  field("基础模型", inputs.base_model, models.length ? "只选完整权重。LoRA SFT 选择合并版时自动续训原 adapter；全参数训练直接用所选权重。" : "暂无可用的完整权重，请先注册模型或在资源页合并 LoRA。"),
-  field("模型产物名称", inputs.model_name, "可选，默认用实验 ID。只允许字母、数字、点、下划线和短横线；每轮自动加后缀，如 -r0、-r11"),
-  field("数据集", inputs.data, "在线算法选题目集：每轮从中抽题，在真实 Android 上采样。选轨迹数据集则离线训练。SFT 只能选轨迹数据集"),
+  recipeOnly ? null : settingsGroup("实验与数据 · 不随配方保存",
+    field("算法", inputs.algorithm), field("模型产物名称", inputs.model_name, "可选，留空使用实验 ID"),
+    field("基础模型", inputs.base_model, "合并版做 LoRA SFT 时续训原 adapter"),
+    field("数据集", inputs.data, "SFT 使用离线轨迹；在线训练可选题目集")),
   recipePanel,
-  knob("finetuning_method", "微调方式", "全参数：直接训练完整权重。LoRA SFT：原始模型新建 adapter，合并模型续训原 adapter，merger 设置须与原配方一致。在线 RL 从所选完整权重开始，后续轮次沿用本实验的 adapter"),
-  knob("output_format", "输出格式", "必须与数据集的 output_format 一致。thought-action-v1 在动作前输出不超过 30 词的观察与意图；在线 RL 自动继承采样 checkpoint 的格式"),
-  knob("shuffle", "打乱训练样本", "SFT 每个 epoch 按 seed 重新打乱；在线 RL 保持 rollout 顺序，不提供此开关"),
-  knob("train_merger_mlp", "全量训练视觉 merger", "仅 LoRA；额外全量训练视觉-语言投影层（MiniCPM-V：model.merger.mlp.0，约 2,597 万参数；Qwen3-VL：model.visual.merger）"),
-  field("评测题目集", inputs.eval_set, "训练结束后自动评测用，只能选评测题目集；选好训练题目集后默认换成同一类的评测集"),
-  field("自动评测对照模型", inputs.eval_baseline, "可选完整权重，与新模型在同一个请求中成对评测。评测次数为 0 时不提交对照模型"),
-  field("自动评测 seed", inputs.eval_seed, "每次试验从该值递增，不改变训练 seed。RSI 验收从 0 开始"),
-  field("评测步数上限", inputs.eval_step_budget, "训练后自动评测的步数：官方步数按 AndroidWorld 每题 10 × complexity（10–120 步）；固定步数沿用旧口径，便于和旧模型的自动评测对比"),
-  knob("rounds", "轮数", "每轮：用上一轮的策略采样、再训练一次，最多 100 轮。每道题练到的次数 = 轮数 × 每轮题目数 ÷ 题目集大小，默认 20 × 8 ÷ 95 ≈ 1.7 次；想多练同一批题就缩小题目集或加轮数。实际耗时随题目和步数变化"),
-  knob("tasks_per_round", "每轮题目数", "按 seed 洗牌后依次取题，题目集做完一遍才会重复，最多 16。每轮 rollout 数 = 题目数 × group size，默认 8 × 8 = 64。题少则每次更新只来自几道题、噪声大；题多则每轮更慢、两次采样之间策略改得更多"),
-  knob("group_size", "每组 rollout 数 (group size)", "同一道题采样几次，advantage 在组内比较。组内 reward 全相同时这组不参与训练；8 比 4 更容易出现成功和失败混在一组"),
-  knob("mixed_group_resamples", "零方差组补采次数", "终局 reward 全相同的组追加一整组新 seed，原轨迹仍留在基线中，避免只保留好结果。0 关闭，最多 3 次；有运行时错误的组不补采"),
-  knob("temperature", "采样 temperature", "rollout 的采样温度。组内需要 reward 差异，建议 ≥ 0.7；训练时 logprob 也按这个温度计算"),
-  knob("max_steps", "每条 rollout 最大步数", "到步数还没完成记为失败。AndroidWorld 的操作题常见 10–40 步，50 给模型留出试错的余地"),
-  knob("learning_rate", "学习率", "全参数默认 1e-6：1e-7 时 BF16 几乎舍掉全部更新（12 轮后与基础模型逐关结果相同），1e-5 曾破坏输出格式"),
-  knob("epochs", "epochs", "每轮样本训练几遍。在线算法建议 1：多遍会偏离采样时的策略，clip 比例上升"),
-  knob("gradient_accumulation", "梯度累积", "每多少个样本做一次 optimizer 更新（有效 batch = micro-batch × 梯度累积）。默认 16：一轮约 300–500 行，约 20–30 次更新；设成 1 相当于每个样本更新一次"),
-  knob("max_grad_norm", "梯度范数裁剪阈值", "每次 optimizer 更新前裁剪梯度 L2 范数，留空不裁剪；图里仍显示裁剪前的值。SFT 可先用 1.0；在线 RL 参考常规梯度的约 3 倍，只削尖峰"),
-  knob("clip_epsilon", "clip ε", "PPO-clip 范围：新旧策略概率比超出 1 ± ε 的 token 不再贡献梯度"),
-
-  knob("batch_size", "micro-batch", "一次前向放几个样本。在线算法建议 1：H800 上 batch 4 只快 10%，峰值显存已到 78.7 GB（80 GB 卡），长样本会爆显存。SFT 在 H800 常用 4"),
-  knob("cache_preprocessed", "缓存预处理输入", "把截图预处理结果放在 CPU 内存里复用。在线算法的 old_logprob 和训练共用一份，预处理时间减半；SFT 多个 epoch 也只做一遍"),
-  knob("gradient_checkpointing", "梯度检查点", "开启后反向时重算前向，省显存但更慢。H800 上关闭训练快约 21%，在线算法 batch 1 显存 20 → 30 GB，远低于 80 GB；大模型显存不够时再开"),
-  knob("checkpoint_every", "checkpoint 保存间隔", "在线算法每 N 轮、SFT 每 N 个 epoch 保留一个 checkpoint，其余训练结束后删除；最后一轮总是正式模型。留空只保留正式模型"),
-  knob("resume_every_updates", "续训状态保存间隔", "仅 SFT：每 N 次 optimizer update 额外存一份可续训状态（只保留最新一份），pod 被抢占时最多重跑 N 次 update；留空只在每个 epoch 末保存，被抢占最多重跑当前 epoch"),
-  knob("eval_trials", "训练后每任务评测次数", "训练成功后在 H800 上评测正式模型，题目集和步数见上，0 表示不评测。自动评测用 temperature 0，同一题重复结果基本相同，所以默认 1"),
-  knob("seed", "随机 seed", "决定抽题顺序和采样 seed；同一个 seed 重跑，每轮抽到的题相同"),
-  components, planEditor.root,
-  h("div", { class: "wide row" }, submit, message));
+  settingsGroup("微调与输出",
+    knob("finetuning_method", "微调方式", "合并版续训时，merger 设置需与原配方一致"),
+    knob("train_merger_mlp", "全量训练视觉 merger", "LoRA 之外同时更新视觉投影层"),
+    knob("output_format", "输出格式", "与训练数据一致；新 RSI 默认使用 thought-memory-action-v2")),
+  recipeOnly ? null : rollout,
+  settingsGroup(["优化参数", batchSummary],
+    knob("learning_rate", "学习率", "动态调度时作为峰值"), knob("epochs", "epochs", "每批数据训练几遍"),
+    knob("batch_size", "micro-batch", "每次前向的样本数"), knob("gradient_accumulation", "梯度累积", "有效 batch = micro-batch × 梯度累积"),
+    knob("max_grad_norm", "梯度范数裁剪阈值", "留空不裁剪"), knob("shuffle", "打乱训练样本"),
+    knob("seed", "随机 seed", "控制训练抽样与打乱顺序")),
+  planEditor.root,
+  settingsGroup("显存与保存",
+    knob("cache_preprocessed", "缓存预处理输入", "复用预处理结果，占用 CPU 内存"),
+    knob("gradient_checkpointing", "梯度检查点", "以重新计算换取显存空间"),
+    knob("resume_every_updates", "续训状态保存间隔", "每 N 次更新保存最新断点，留空只在 epoch 末保存"),
+    knob("checkpoint_every", "checkpoint 保存间隔", "每 N 个 epoch 或在线轮保留模型，留空只保留最终模型")),
+  savePanel,
+  recipeOnly ? null : [evaluation, h("div", { class: "row run-submit" }, message, submit)]);
   planEditor.bind(form, requestBody);
   const syncEvaluation = () => {
-    inputs.eval_baseline.disabled = inputs.eval_seed.disabled = Number(inputs.eval_trials.value) <= 0;
+    for (const input of [inputs.eval_baseline, inputs.eval_seed, inputs.eval_set, inputs.eval_step_budget]) {
+      input.disabled = Number(inputs.eval_trials.value) <= 0;
+      input.parentElement.hidden = input.disabled;
+    }
   };
   inputs.eval_trials.addEventListener("input", syncEvaluation);
-  form.addEventListener("input", showRecipeStatus);
+  // Enter in a recipe field must never submit a GPU experiment.
+  form.addEventListener("keydown", event => {
+    if (event.key === "Enter" && event.target.tagName === "INPUT" && !event.isComposing) event.preventDefault();
+  });
+  form.addEventListener("input", () => { saveStatus.textContent = ""; showRecipeStatus(); });
   form.addEventListener("change", showRecipeStatus);
   planEditor.root.addEventListener("click", showRecipeStatus);
   const syncAlgorithm = () => {
@@ -1271,9 +1353,10 @@ function runForm(catalog, recipes) {
 
     // Disabled controls skip validation, so a hidden knob can never block submit.
     for (const [key, label] of Object.entries(knobLabels)) label.hidden = inputs[key].disabled = !visible.has(key);
-    components.hidden = inputs.algorithm.value === "sft";
-    recipePanel.hidden = !components.hidden;
-    planEditor.show(components.hidden);
+    const isSft = inputs.algorithm.value === "sft";
+    rollout.hidden = isSft;
+    recipePanel.hidden = savePanel.hidden = !isSft;
+    planEditor.show(isSft);
     syncEvaluation();
     for (const [key, hint] of Object.entries(presetHints)) {
       const preset = PRESET_LABELS[key]?.[inputs.algorithm.value];
@@ -1291,7 +1374,22 @@ function runForm(catalog, recipes) {
     const evalName = name === "android_world-docker-emulator-train" ? "android_world-eval" : name?.replace(/-train$/, "-eval");
     if ([...inputs.eval_set.options].some((option) => option.value === evalName)) inputs.eval_set.value = evalName;
   });
+  if (recipeOnly) {
+    inputs.algorithm.value = "sft";
+    recommend();
+    // New RSI recipes default to v2; a saved v1 recipe keeps its original format.
+    for (const option of inputs.output_format.options) {
+      option.disabled = !["thought-action-v1", "thought-memory-action-v2"].includes(option.value);
+    }
+    for (const input of [inputs.finetuning_method, inputs.train_merger_mlp]) {
+      for (const option of input.options) option.disabled = !option.selected;
+    }
+    const editor = h("details", { class: "recipe-only" }, h("summary", {}, "新建 RSI 配方 · 自适应推荐配置"),
+      h("p", { class: "hint" }, "已预填完整配置。保存后自动选中新版本；收起编辑器则继续使用上方所选配方。"), form);
+    return editor;
+  }
   syncAlgorithm();
+  showRecipeStatus();
   const details = h("details", { class: "card" }, h("summary", {}, "新建训练实验"), h("div", { style: "margin-top:12px" }, form));
   details.load = (run) => {
     // Runs created before task sets stored a single task in config.tasks, used for training and evaluation.
@@ -1556,12 +1654,15 @@ async function qcReport(version) {
       h("dt", {}, "策略"), h("dd", { class: "mono" }, qc.policy_version),
       qc.trajectory ? [h("dt", {}, "轨迹结构"), h("dd", {}, `${qc.trajectory.schema_version} · ${qc.trajectory.episodes} 条轨迹，${qc.trajectory.steps} 步，含 ${qc.trajectory.history_only} 个仅历史步骤`),
         h("dt", {}, "训练用途"), h("dd", {}, Object.entries(qc.trajectory.roles).map(([role, n]) =>
-          `${({new_demo:"新增示范", new_correction:"接管纠错", replay:"普通回放", protected_replay:"保护回放"})[role] || role} ${n} 行`).join(" · ")),
+          `${SFT_ROLES[role] || role} ${n} 行`).join(" · ")),
         h("dt", {}, "纠错分类（含回放）"), h("dd", {}, Object.entries(qc.trajectory.error_types).map(([type, n]) => `${type} ${n}`).join(" · ") || "无")] : null,
       qc.migration_audit ? [h("dt", {}, "历史迁移审计"), h("dd", {}, `原始 ${qc.rows} 行 · 独立目标 ${qc.migration_audit.unique_targets} · 过采样副本 ${qc.migration_audit.copies} · 补回历史截图 ${qc.migration_audit.restored_frames}`),
         h("dt", {}, "本集轨迹（含回放）"), h("dd", {}, `保留 ${qc.migration_audit.retain || 0} · 建议复核 ${qc.migration_audit.review || 0} · 回放排除 ${qc.migration_audit.excluded || 0} · 仅实验 ${qc.migration_audit.experiment_only || 0}`)] : null,
       h("dt", {}, "底座"), h("dd", {}, h("span", { class: "mono" }, qc.base.dataset_version || "基础集"), qc.replay_rows != null ? ` 回放 ${qc.replay_rows} 行` : ` 原样 ${fmt.num(qc.base.rows, 0)} 行`),
       h("dt", {}, "新增"), h("dd", {}, `${qc.migration_audit && !qc.base.dataset_version ? qc.trajectory.episodes : qc.episodes ?? qc.added.length} 条 episode，${fmt.num(qc.rows - (qc.replay_rows ?? qc.base.rows), 0)} 行；合计 ${fmt.num(qc.rows, 0)} 行`),
+      qc.skill_buckets_by_role ? [h("dt", {}, "逐步技能分层"), h("dd", {}, Object.entries(qc.skill_buckets_by_role).map(([role, counts]) =>
+        h("div", {}, `${SFT_ROLES[role] || role}：`,
+          Object.entries(SFT_BUCKETS).map(([k, name]) => `${name} ${counts[k] || 0}`).join(" · "))))] : null,
       qc.new_rows_by_runtime ? [h('dt', {}, '新增运行环境'), h('dd', {}, Object.entries(qc.new_rows_by_runtime).map(([k,n]) => `${runtimeLabel(k)} ${n} 行`).join(' · '))] : null,
       qc.replay_pool ? [h("dt", {}, "晋级历史池"), h("dd", {}, `${qc.replay_pool.lineage.join(" ← ")}：${qc.replay_pool.eligible} 条合格，抽取 ${Object.keys(qc.replay_pool.selected).length} 条，覆盖 ${qc.replay_pool.tasks} 题`),
         h("dt", {}, "待补录老题"), h("dd", {}, qc.replay_pool.missing_tasks.join("、") || "无"),
@@ -1876,6 +1977,8 @@ async function episodeView(episodeId) {
           h("dt", {}, "步骤"), h("dd", {}, String(s.step_id)),
           h("dt", {}, "动作"), h("dd", {}, describeAction(s.action)),
           h("dt", {}, "模型输出"), h("dd", { class: "mono" }, modelOutput(s.model_output?.raw_output, s.model_output?.invalid)),
+          s.model_output?.memory_after ? [h("dt", {}, "执行后记忆"),
+            h("dd", { class: "mono" }, JSON.stringify(s.model_output.memory_after))] : null,
           h("dt", {}, "延迟"), h("dd", {}, fmt.ms(s.model_output?.latency_ms)),
           s.model_output?.entropy != null ? [h("dt", {}, "采样熵"), h("dd", {}, `${fmt.num(s.model_output.entropy, 3)} nats/token`)] : null,
           h("dt", {}, "reward"), h("dd", {}, `${fmt.num(s.reward.total)}${s.reward.success ? " · 成功" : ""}${s.done ? " · 结束" : ""}`),
@@ -2455,7 +2558,7 @@ async function rsiPage() {
     api("/api/v1/catalog"), api("/api/v1/evaluations"), api("/api/v1/rsi/champion"), loadRecipes()]);
   const models = catalog.model_versions;
   const list = h("div", { class: "card" });
-  view.replaceChildren(pageHeading("SELF-IMPROVEMENT / 06", "RSI 迭代"), rsiFlow(), rsiForm(models, evaluations, champion, recipes),
+  view.replaceChildren(pageHeading("SELF-IMPROVEMENT / 06", "RSI 迭代"), rsiFlow(), rsiForm(models, evaluations, champion, recipes, catalog),
     h("h3", {}, "迭代轮次"), list);
   await poll(async () => {
     const rounds = await api("/api/v1/rsi/rounds");
@@ -2471,15 +2574,55 @@ async function rsiPage() {
   }, 5000);
 }
 
-function rsiForm(models, evaluations, champion, recipes) {
+function rsiRecipeSummary(c) {
+  const plan = c.sft_plan || {};
+  const sampling = ({ original: "原始分布", adaptive: "自适应课程", curriculum: "固定比例课程", task_balanced: "按任务均衡" })[plan.sampling || "original"];
+  const schedule = ({ cosine: "余弦", linear: "线性", staged: "分段", constant: "恒定" })[plan.schedule || "constant"];
+  const percent = value => `${Number(((value || 0) * 100).toFixed(2))}%`;
+  const item = (name, value) => h("div", {}, h("dt", {}, name), h("dd", {}, value));
+  return h("div", { class: "recipe-overview" },
+    h("dl", {}, item("采样", `${sampling} · ${c.epochs} epoch`),
+      item("学习率", `${c.learning_rate} · ${schedule} · 预热 ${percent(plan.warmup_ratio)}`),
+      item("有效 batch", `${c.batch_size} × ${c.gradient_accumulation} = ${c.batch_size * c.gradient_accumulation}`),
+      item("梯度裁剪", c.max_grad_norm ?? "不裁剪")),
+    h("details", {}, h("summary", {}, "查看全部训练参数"),
+      h("dl", {}, item("微调与输出", `LoRA + merger · ${c.output_format}`),
+        item("打乱 / seed", `${c.shuffle ? "是" : "否"} / ${c.seed}`),
+        item("缓存 / 梯度检查点", `${c.cache_preprocessed ? "开" : "关"} / ${c.gradient_checkpointing ? "开" : "关"}`),
+        item("续训状态", c.resume_every_updates ? `每 ${c.resume_every_updates} 次更新` : "仅 epoch 末"),
+        item("保留模型", c.checkpoint_every ? `每 ${c.checkpoint_every} 个 epoch` : "仅最终模型"),
+        ["linear", "cosine"].includes(plan.schedule) ? item("最低学习率 / 峰值", percent(plan.min_lr_ratio)) : null,
+        item("全覆盖 / 单行曝光上限", `${plan.cover_all === false ? "否" : "是"} / ${plan.max_exposure ?? "不限"}`),
+        item("纠错步权重", plan.correction_weight ?? "沿用数据值")),
+      (plan.stages || []).map((stage, i) => h("p", { class: "hint" }, `阶段 ${i + 1}（${stage.percent}%）`,
+        plan.schedule === "staged" ? `学习率 ×${stage.lr_factor} · ` : "",
+        plan.sampling === "adaptive" || plan.sampling === "curriculum" ? Object.entries(SFT_BUCKETS).map(([key, title]) =>
+          `${title} ${stage.multipliers ? `${stage.multipliers[key] ?? 1}×` : `${stage.mix[key] ?? 0}%`}`).join(" · ") : ""))));
+}
+
+function rsiForm(models, evaluations, champion, recipes, catalog) {
   const message = h("div");
   const formal = fullWeightModels(models);
   const base = h("select", {}, formal.map((m) => h("option", { value: m.version }, modelLabel(m))));
   const evalSelect = h("select", {});
-  const compatible = (recipes || []).filter(({ config: c }) => c.finetuning_method === "lora" && c.train_merger_mlp && c.output_format === "thought-action-v1");
+  const compatible = (recipes || []).filter(r => rsiCompatible(r.config));
   const recipe = h("select", { disabled: !recipes }, h("option", { value: "" }, recipes ? "按 RSI 默认策略训练" : "配方加载失败，仅可用 RSI 默认策略"), compatible.map(recipeOption));
+  const selectedRecipe = () => compatible.find(item => recipeLabel(item) === recipe.value);
+  const overview = h("div");
+  const showRecipe = () => overview.replaceChildren(rsiRecipeSummary(selectedRecipe()?.config || RSI_DEFAULT_TRAINING));
+  recipe.addEventListener("change", () => { message.replaceChildren(); showRecipe(); });
+  showRecipe();
+  const editor = recipes && catalog.sft_sampling_modes?.includes("adaptive") ? runForm(catalog, compatible, saved => {
+    recipe.options.add(recipeOption(saved), 1);
+    recipe.value = recipeLabel(saved);
+    showRecipe();
+    editor.open = false;
+    message.replaceChildren(h("span", { class: "good-text" }, `已保存并选中 ${recipe.value}，尚未创建轮次。`));
+  }) : null;
   const sameState = h("input", { type: "checkbox" });
+  const roundType = h("span", { class: "hint" });
   const refreshEvals = () => {
+    roundType.textContent = base.value === champion.version ? "当前最佳底座 · 可参与晋级裁决" : "实验轮 · 训练和评测照常进行，但不会替换当前最佳底座";
     const usable = evaluations.filter((e) => e.model_versions.includes(base.value) && e.status === "FINISHED"
       && e.step_budget === "official" && e.temperature === 0 && e.trials_per_task === 4 && e.task_set.every((t) => t.task_type === "android_world"));
     evalSelect.replaceChildren(...(usable.length ? usable.map((e) => h("option", { value: e.eval_id },
@@ -2490,26 +2633,36 @@ function rsiForm(models, evaluations, champion, recipes) {
   refreshEvals();
   const submit = h("button", { class: "primary", disabled: !formal.length, onclick: async () => {
     message.replaceChildren();
+    if (editor?.open || editor?.querySelector("form").inert) return;
     if (!evalSelect.value) { message.replaceChildren(h("p", { class: "error" }, "先选一个包含该模型的评测")); return; }
     try {
-      const selected = compatible.find(item => recipeLabel(item) === recipe.value);
+      const selected = selectedRecipe();
       const round = await api("/api/v1/rsi/rounds", { method: "POST", body: JSON.stringify({
         recipe: selected && recipeRef(selected),
         base_version: base.value, prev_eval_id: evalSelect.value, same_state: sameState.checked }) });
       location.hash = `#/rsi/${round.round_id}`;
     } catch (error) { message.replaceChildren(h("p", { class: "error" }, error.message)); }
   } }, "第二步：诊断并新建一轮");
-  return h("div", { class: "card" },
-    h("div", { class: "form" },
-      h("label", { class: "wide" }, "基座模型", base),
-      h("label", { class: "wide" }, "诊断用评测", evalSelect),
-      h("label", { class: "wide" }, "训练配方", recipe, h("span", { class: "hint" },
-        "在训练实验页保存 LoRA + merger、thought-action-v1 配方。新建时固定版本，构建后按真实数据校验采样配额；不改变同场验收规则。"))),
-    h("label", { class: "row" }, sameState, "同状态教师纠错（每题用一个直接示范名额，录制时底座需在线）"),
-    h("p", { class: "muted" }, "启用后学生在训练 VM 提议动作，教师网关会收到当前截图、学生提议和历史。接手并判分成功后仅训练教师部分。"),
-    h("p", { class: "muted" }, "选非当前最佳底座时这一轮是实验轮：照常录制、训练、成对评测，裁决时不会替换底座。"),
+  if (editor) {
+    const syncEditing = () => {
+      const editing = editor.open || editor.querySelector("form").inert;
+      submit.disabled = editing || !formal.length;
+      recipe.disabled = editing;
+      overview.hidden = editing;
+    };
+    editor.addEventListener("toggle", syncEditing);
+    editor.addEventListener("recipe-settled", () => { syncEditing(); if (!editor.open) recipe.focus(); });
+  }
+  return h("div", { class: "card rsi-setup" },
+    settingsGroup("底座与诊断", h("label", {}, "基座模型", base, roundType),
+      field("诊断用评测", evalSelect, "使用已完成的 AndroidWorld 评测：官方步数、温度 0、每题 4 次")),
+    settingsGroup("增量训练", h("label", { class: "wide" }, "训练配方", recipe),
+      h("div", { class: "wide" }, overview, editor,
+        h("p", { class: "hint" }, "新建轮次时锁定所选版本。底座、补录数据和同场评测由 RSI 管理，无需另建训练实验。"))),
+    h("label", { class: "row" }, sameState, "同状态教师纠错（可选，需底座在线）"),
+    h("p", { class: "hint" }, "开启后每题占用一个直接示范名额，教师网关会收到截图、学生提议和历史；接管成功后仅训练教师部分。"),
     formal.length ? null : h("p", { class: "error" }, "暂无可用的完整权重模型"),
-    submit, message);
+    h("div", { class: "row" }, submit, message));
 }
 
 async function rsiDetailPage(roundId) {
@@ -2536,13 +2689,15 @@ function rsiSummary(r) {
     h("dt", {}, "状态"), h("dd", {}, rsiStep(r) === 6 ? h("span", { class: "badge warning" }, "评测已结束，待裁决") : badge(r.status),
       r.note ? h("span", { class: "muted" }, ` ${r.note}`) : null),
     h("dt", {}, "基座模型"), h("dd", { class: "mono" }, r.base_version),
+    h("dt", {}, "录制 / 训练协议"), h("dd", {}, r.diagnosis?.output_format || "thought-action-v1"),
     r.diagnosis?.same_state ? [h("dt", {}, "同状态教师纠错"), h("dd", {}, "已启用，请在录制期间保持底座在线；学生步骤仅作为历史。 ")] : null,
     r.diagnosis?.reference_version ? [h("dt", {}, "对照实验（不晋级）"),
       h("dd", {}, r.diagnosis.reference_version, " · ", link(`#/rsi/${r.diagnosis.source_round}`, r.diagnosis.source_round))] : null,
     h("dt", {}, "第一步：诊断用评测"), h("dd", {}, link(`#/evaluations/${r.prev_eval_id}`, fmt.short(r.prev_eval_id))),
     (r.diagnosis?.invalid_evaluations || []).map((e) => [h("dt", {}, "无效评测"),
       h("dd", {}, link(`#/evaluations/${e.eval_id}`, fmt.short(e.eval_id)), ` ${e.decision.reasons.join("；")}`)]),
-    h("dt", {}, "训练配方"), h("dd", {}, r.diagnosis?.recipe ? recipeLabel(r.diagnosis.recipe) : "RSI 默认策略"),
+    h("dt", {}, "训练配方"), h("dd", {}, r.diagnosis?.recipe ? recipeLabel(r.diagnosis.recipe) : "RSI 默认策略",
+      r.diagnosis?.recipe?.config ? rsiRecipeSummary(r.diagnosis.recipe.config) : null),
     h("dt", {}, "第四步：数据集"), h("dd", {}, link(`#/data`, r.dataset_version)),
     h("dt", {}, "第四步：训练"), h("dd", {}, link(`#/runs/${r.run_id}`, r.run_id)),
     h("dt", {}, "新模型"), h("dd", { class: "mono" }, r.model_version || "–"),

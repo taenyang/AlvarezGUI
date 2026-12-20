@@ -1,6 +1,6 @@
 {
-  "version": "teacher-data-policy-v18",
-  "stage_versions": {"record": 8, "assemble": 18, "gate3": 10, "planning": 10},
+  "version": "teacher-data-policy-v21",
+  "stage_versions": {"record": 10, "assemble": 20, "gate3": 11, "planning": 10},
   "initial_champion": "run_sft_teacher-v16-cont_20261215-171718-final-merged",
   "stages": [
     {
@@ -44,7 +44,8 @@
       "owner": "评测请求（同一请求内含新模型与底座模型）",
       "thresholds": {
         "old_task_trials": 2,
-        "max_dropped_task_rate": 0.2,
+        "max_dropped_task_rate": 0,
+        "daily_max_dropped_task_rate": 0.2,
         "regression_task_margin": 5,
         "eval_trials": 4,
         "max_timeout_growth": 1.1,

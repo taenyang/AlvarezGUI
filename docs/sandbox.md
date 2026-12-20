@@ -104,12 +104,12 @@ sequenceDiagram
 
 | 约束 | Android | Linux 桌面 |
 |---|---|---|
-| 输出格式 | `action-v1`、`thought-action-v1` | `desktop-action-v1`、`desktop-thought-action-v1` |
+| 输出格式 | `action-v1`、`thought-action-v1`、`thought-memory-action-v2` | `desktop-action-v1`、`desktop-thought-action-v1` |
 | 共同动作 | `tap`、`swipe`、`text`、`enter`、`wait`、`terminate` | 同左；`tap` 为左键、`swipe` 为左键拖动 |
 | 专用动作 | `back`、`home`、`long_press` | `double_click`、`right_click`、`scroll`、`hotkey`、`infeasible` |
 | 终止 | AndroidWorld 用 `terminate` 调用任务判分，问答用 `answer` | `terminate` 对应 DONE，`infeasible` 对应 FAIL；最后一个合法动作达到上限也判一次 |
 
-归一化坐标在整个画面上取 `0..999`，由 Runtime 转为像素；不传绝对坐标。`swipe` 用 `x1/y1/x2/y2`，`wait` 的 `duration_ms` 为 1–120000，桌面 `scroll.dy` 正数向下。模型的 `thought` 保留在历史中，不作为设备指令执行。教师的 AndroidWorld 终止另要求 `reason="done"`。
+归一化坐标在整个画面上取 `0..999`，由 Runtime 转为像素；不传绝对坐标。`swipe` 用 `x1/y1/x2/y2`，`wait` 的 `duration_ms` 为 1–120000，桌面 `scroll.dy` 正数向下。模型的 `thought` 保留在历史中，不作为设备指令执行。[记忆版](sft.md#android-增量记忆协议)的 `memory_update` 也不传给设备，Worker 将执行后的 `memory_after` 与本步记录一起保存。教师的 AndroidWorld 终止另要求 `reason="done"`。
 
 AndroidWorld 默认 `ANDROID_WORLD_SCREEN=1080x2400@420`，Android fixtures 为 `720x1280@320`。启动任务时通常预打开首个 App，`OpenAppTaskEval` 等有例外；这和上游统一从主屏起步不同。Firecracker 本地调用上游 evaluator；Emulator 通过官方任务 HTTP 服务初始化、获取题面、取分和 teardown。原始浮点 `total` 大于等于 1 才标记成功；未显式终止就耗尽步数不自动补做 AndroidWorld 判分。桌面覆盖与均分另见 [判分规则](osworld.md#评测时序与判分)。
 

@@ -151,6 +151,25 @@ class ElasticEmulatorTest(unittest.TestCase):
             self.assertEqual(future.result(timeout=3), slots[2])
             p.release(slots[2], bad=False)
 
+    def test_transient_port_failure_does_not_fail_waiting_trials(self):
+        r = self.runtime(capacity=1, min_warm=0)
+        def docker(cmd, *args, **kwargs):
+            if cmd == 'start' and len(self.created) == 1:
+                raise RuntimeOperationError('driver failed programming external connectivity')
+            return self.docker(cmd, *args, **kwargs)
+        r._docker.side_effect = docker
+        r.pool.start('a')
+        with ThreadPoolExecutor(1) as executor:
+            future = executor.submit(r.create, 'one')
+            with r.pool.condition:
+                self.assertTrue(r.pool.condition.wait_for(lambda: bool(r.pool.error), timeout=3))
+                self.assertFalse(future.done())
+                r.pool.retry_at = 0
+                r.pool.condition.notify_all()
+            future.result(timeout=5)
+        self.assertEqual(self.removed, self.created[:1])
+        self.assertEqual(r._slot_for['one'].container_name, self.created[1])
+
     def test_failed_start_removes_only_new_container_and_fails_promptly(self):
         r = self.runtime(capacity=1, min_warm=0)
         r._wait_ready.side_effect = RuntimeOperationError('not healthy')

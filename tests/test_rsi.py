@@ -127,7 +127,7 @@ class CompareTest(unittest.TestCase):
     def test_reads_thresholds_from_the_policy_file(self):
         from alvarezgui.rsi import GATE3
         self.assertEqual(GATE3["regression_task_margin"], 5)
-        self.assertEqual(GATE3["max_dropped_task_rate"], 0.2)
+        self.assertEqual(GATE3["max_dropped_task_rate"], 0)
         self.assertEqual(GATE3["max_timeout_growth"], 1.1)
 
     def test_five_more_tasks_up_than_down_promotes(self):
@@ -165,6 +165,15 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(verdict["verdict"], "有些许提升")
         self.assertFalse(verdict["promote"])
         self.assertTrue(any("超时" in r for r in verdict["reasons"]))
+
+    def test_single_missing_trial_blocks_formal_acceptance(self):
+        base, new = paired({f'T{i}': 0 for i in range(116)}, {f'T{i}': 4 for i in range(116)})
+        for incomplete in (new[:-1], [*new[:-1], dict(new[-1], state='infra')]):
+            verdict = compare(base, incomplete)
+            self.assertTrue(verdict['invalid'])
+            self.assertFalse(verdict['promote'])
+            self.assertEqual(verdict['tasks']['dropped'], ['T115'])
+        self.assertTrue(compare(base, new)['promote'])
 
     def test_tasks_with_an_infra_trial_are_dropped_and_too_many_invalidate(self):
         base, new = paired({f"T{i}": 0 for i in range(10)}, {f"T{i}": 2 for i in range(10)})
@@ -392,11 +401,13 @@ class DiagnosisTest(unittest.TestCase):
         from pathlib import Path
         from unittest.mock import patch
         rnd = self.r.Round.__new__(self.r.Round)
+        rnd.row = {'diagnosis': {'output_format': 'thought-memory-action-v2'}}
         rnd.dry_run, rnd.fallback, rnd.teacher_key, rnd.teacher_gateway = False, "gpt", "k", "g"
         with tempfile.TemporaryDirectory() as tmp, patch.object(self.r, "run_bench", return_value=None) as run:
             rnd.work = Path(tmp)
             rnd.bench("TaskA", 3, Path(tmp) / "rec", "- read the date first")
             cmd = run.call_args[0][0]
+            self.assertIn("--memory", cmd)
             self.assertEqual(cmd[cmd.index("--rules") + 1], f"TaskA={tmp}/rules/TaskA.txt")
             self.assertEqual(Path(tmp, "rules/TaskA.txt").read_text(), "- read the date first")
         self.assertEqual(rnd.teacher_rules({"task": "T", "gap": "g1", "rules": "r", "rules_for": "g1"}), {})
@@ -669,6 +680,11 @@ class RoundQualityTest(unittest.TestCase):
         replay, report = pool.sample("child", reference=report)
         child = assemble({}, {}, replay, {"added": [], "replay_pool": report}, pool.origins, root,
                          replay_root=folder.parent)
+        from alvarezgui.skill_buckets import annotate_round
+        counts = annotate_round(child, replay)
+        self.assertNotIn('correction', counts['protected_replay'])
+        self.assertTrue(all(r.get('sft_bucket') in ('hard', 'standard') for r in replay))
+        self.assertEqual(qc['skill_buckets_by_role']['new_correction'], {'correction': 1})
         self.assertEqual(child.corrections, source.corrections)
         self.assertEqual(child.episodes[0]["provenance"]["origin_dataset"], folder.name)
         self.assertEqual({s["role"] for s in child.sampling}, {"protected_replay"})
@@ -708,6 +724,7 @@ class RoundQualityTest(unittest.TestCase):
         ds = TrajectoryDataset.load(directory)
         ds.verify_images(root)
         self.assertEqual(len(list((directory / "images").glob("*.png"))), 2)
+        self.assertEqual({s['sft_bucket'] for s in ds.sampling}, {'recovery', 'standard'})
         self.assertEqual(ds.episodes[0]["goal"], goal)
         self.assertEqual(ds.episodes[0]["episode_uid"], "ep_test")
         self.assertEqual([s["supervision"]["kind"] for s in ds.steps], ["mistake", "recovery", "demonstration"])
@@ -1053,6 +1070,33 @@ class RoundQualityTest(unittest.TestCase):
         self.assertIn("missing selection", rules[2])
         self.assertEqual(rnd.row["recording"][self.task]["failed_seeds"], [11])
 
+    def test_stale_frame_retries_without_spending_a_seed(self):
+        rnd = self.rnd
+        rnd.seeds_for = lambda *args: [11, 12]
+        with patch.object(rnd, 'bench', return_value={'end': 'stale_frame'}) as bench:
+            with self.assertRaisesRegex(SystemExit, '11: infrastructure'):
+                rnd.record()
+        state = rnd.row['recording'][self.task]
+        self.assertEqual(bench.call_count, 3)
+        self.assertEqual(state['pending']['failures'], 0)
+        self.assertEqual(state['failed_seeds'], [])
+        self.assertTrue(all(a['infra'] for a in state['attempt_log']))
+
+    def test_refund_old_frame_charges_only_where_log_proves_it(self):
+        state = dict(failed_seeds=[1, 2, 3, 4], pending=dict(seed=5, failures=1, lane='recovery'),
+                     solved=[6], skipped='3 seeds failed')
+        for seed, ends in [(1, ['stale_frame']*2), (2, ['done', 'stale_frame']),
+                           (3, ['done']*2), (5, ['stale_frame'])]:
+            for end in ends:
+                self.r.append_attempt(state, dict(seed=seed, end=end))
+        for _ in range(2):
+            self.r.refund_stale_frames(state)
+            self.assertEqual(state['failed_seeds'], [3, 4])
+            self.assertEqual(state['solved'], [6])
+            self.assertEqual(set(state['voided_seeds']), {'1', '2'})
+            self.assertNotIn('skipped', state)
+            self.assertEqual(state['pending'], dict(seed=5, failures=0, lane='recovery'))
+
     def test_sandbox_retry_preserves_real_attempt_and_lane(self):
         self.rnd.seeds_for = lambda *args: [974, 975]
         results = [{"end": "done"}, {"end": "observe_failed"}, {"end": "recorder_failed"},
@@ -1191,6 +1235,8 @@ class RoundQualityTest(unittest.TestCase):
         self.assertIn("schema_version, output_format", sql)
         self.assertEqual(params[2:], ("android-sft-v1", "thought-action-v1", len(rows)))
         self.assertEqual({row["output_format"] for row in rows}, {"thought-action-v1"})
+        self.assertEqual(qc['skill_buckets_by_role'], {'new_demo': {'hard': 3, 'standard': 3}})
+        self.assertTrue(all('curriculum' not in row for row in rows))
         self.assertEqual(qc["dropped"], [])
         self.assertEqual({e["seed"] for e in qc["added"]}, {1, 2, 3})
         self.assertEqual({r["source"] for r in rows}, {"gpt-teacher", "opus-teacher"})

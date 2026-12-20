@@ -14,6 +14,19 @@ MARKOR_RULES = r"""- Read the three source notes in the requested order. Preserv
 # Shared, versioned exceptions to generic UI heuristics. Never include evaluation values.
 METHODS = {
     "MarkorMergeNotes": MARKOR_RULES,
+    "MarkorTranscribeVideo": (
+        "- Aim for 20 actions including terminate. Open the requested video via VLC > Browse > Download. "
+        "Dismiss the fullscreen prompt and player tips.\n"
+        "- Playback may advance on resume. For each visible word, state the sequence so far in your thought, "
+        "then wait 1000 ms. Do not count repeats on successive observations. Avoid tapping the player.\n"
+        "- When playback ends use Recents to return directly to Markor. Create a Plain Text file, "
+        "checking the separate .txt extension. Type the observed sequence directly in the new editor "
+        "on one line, comma-separated; save and finish. Never copy the example."),
+    "CameraTakeVideo": (
+        "- On the photo viewfinder swipe right from about 15% of the width at mid-height, not the edge. "
+        "Select Video only once the mode menu is visible.\n"
+        "- Wait for the camcorder shutter before tapping. Confirm the recording timer or stop control, "
+        "then stop and finish once the idle video controls return. Do not open the gallery or share."),
     "NotesTodoItemCount": (
         "One upward boundary probe after a successful scroll, followed by the answer on the unchanged "
         "last screen, can be necessary to establish the end of the list. Never repeat it. Do not describe "

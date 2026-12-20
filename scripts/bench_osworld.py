@@ -13,6 +13,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -22,6 +23,7 @@ from alvarezgui.config import Settings
 from alvarezgui.node_agent import osworld_tasks as ow
 from alvarezgui.node_agent.factory import runtime_from_settings
 from alvarezgui.node_agent.osworld import OsworldRuntime
+from alvarezgui.node_agent.osworld_template import OVERLAY_TMPFS_MIB
 
 if __package__:
     from .osworld_hotset import OFFICE, load_hotset, warm_base
@@ -173,7 +175,25 @@ def thp_status(proc: Path) -> tuple[int | None, str]:
     return None, 'unavailable'
 
 
-def sample(pid: int) -> dict:
+def overlay_stats(proc: Path, tmpfs: bool) -> dict:
+    root = proc / 'root'
+    stats = {}
+    if tmpfs:
+        root /= 'volatile'
+        if not any(line.split()[4] == '/volatile' and ' - tmpfs ' in line
+                   for line in (proc / 'mountinfo').read_text().splitlines()):
+            raise RuntimeError('clone is missing the requested tmpfs overlay')
+        fs = os.statvfs(root)
+        if fs.f_blocks * fs.f_frsize != OVERLAY_TMPFS_MIB * MIB:
+            raise RuntimeError('unexpected overlay tmpfs capacity')
+        stats['overlay_free_mib'] = round(fs.f_bavail * fs.f_frsize / MIB, 2)
+        if fs.f_bavail * 10 < fs.f_blocks:
+            raise RuntimeError('less than 10% free on clone tmpfs; rejecting timings')
+    stats['cow_mib'] = (root / 'boot.qcow2').stat().st_blocks / 2048
+    return stats
+
+
+def sample(pid: int, *, tmpfs: bool = False) -> dict:
     # The template entrypoint execs QEMU as PID 1. No docker exec or guest process is needed.
     proc = Path('/proc') / str(pid)
     if not (proc / 'comm').read_text().startswith('qemu-system'):
@@ -184,17 +204,18 @@ def sample(pid: int) -> dict:
     io = {k.rstrip(':'): int(v) for k, v in (line.split() for line in (proc / 'io').read_text().splitlines())}
     ticks = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
     cpu_s = (int(ticks[11]) + int(ticks[12])) / os.sysconf('SC_CLK_TCK')
-    return dict(pss_mib=round(memory['Pss:'] / 1024, 2), cow_mib=(proc / 'root/boot.qcow2').stat().st_blocks / 2048,
+    return dict(pss_mib=round(memory['Pss:'] / 1024, 2), **overlay_stats(proc, tmpfs),
                 thp_enabled=thp, thp_source=thp_source, huge_mib=memory['AnonHugePages:'] / 1024,
                 cpu_s=cpu_s, read_mib=round(io['read_bytes'] / MIB, 2), write_mib=round(io['write_bytes'] / MIB, 2),
                 logical_read_mib=round(io['rchar'] / MIB, 2))
 
 
-def preflight(base: int, count: int, memory: str) -> None:
+def preflight(base: int, count: int, memory: str, *, tmpfs_overlay: bool = False) -> None:
     if not 1024 <= base <= 65536 - 3 * count:
         raise ValueError('invalid port range')
     ram_mib = int(memory[:-1]) * (1024 if memory[-1].lower() == 'g' else 1)
-    if host()['available_mib'] < (ram_mib + 512) * count + 32768:
+    overlay_mib = OVERLAY_TMPFS_MIB if tmpfs_overlay else 0
+    if host()['available_mib'] < (ram_mib + overlay_mib + 512) * count + 32768:
         raise RuntimeError('insufficient memory to preserve 32 GiB of host headroom')
     for port in range(base, base + 3 * count):
         with socket.socket() as sock:
@@ -299,11 +320,15 @@ def fixture_prefixes(count, office):
 
 def batch(config, count: int, steps: int, no_thp: bool, *, mixed: bool = False, editor: bool = False,
           office: bool = False, scroll: bool = False, hotset=None, sample_agents: bool = False,
-          check_stop=None) -> dict:
+          check_stop=None, boot_batch_size: int | None = None) -> dict:
+    if boot_batch_size is not None and boot_batch_size < 1:
+        raise ValueError('boot batch size must be positive')
+    wave_size = min(boot_batch_size or count, count)
     actions = SCROLL_ACTIONS if scroll else EDITOR_ACTIONS if editor else None
     if sum((editor, scroll, mixed, office)) > 1 or (actions and steps != len(actions)):
         raise ValueError('choose one workload and use its prescribed step count')
-    preflight(config.port_base, count, config.memory)
+    preflight(config.port_base, count, config.memory, tmpfs_overlay=config.tmpfs_overlay)
+    sample_clone = partial(sample, tmpfs=config.tmpfs_overlay)
     tag = 'bench-' + uuid.uuid4().hex[:12]
     ids = [f'{tag}-{i}' for i in range(count)]
     tasks = dict.fromkeys(ids, 'gedit-scroll' if scroll else 'gedit' if editor else TASK)
@@ -404,11 +429,11 @@ def batch(config, count: int, steps: int, no_thp: bool, *, mixed: bool = False, 
                 raise RuntimeError(f'unexpected smoke score on {tasks[sid]}: {score}')
             return score
 
-        def parallel(fn):
+        def parallel(fn, targets=ids):
             if check_stop and fn is not cleanup:
                 check_stop()
             # Drain every future before teardown, even if another sandbox failed.
-            futures = [pool.submit(fn, sid) for sid in ids]
+            futures = [pool.submit(fn, sid) for sid in targets]
             try:
                 return [f.result() for f in futures]
             finally:
@@ -424,11 +449,18 @@ def batch(config, count: int, steps: int, no_thp: bool, *, mixed: bool = False, 
         volumes = set()
         before = host()
         try:
-            boot = parallel(create)
+            # Only create in waves. Keep one setup/interaction barrier and the
+            # original sandbox order so both modes measure the same workload.
+            boot, wave_times = [], []
+            for offset in range(0, count, wave_size):
+                wave = ids[offset:offset + wave_size]
+                started = time.monotonic()
+                boot.extend(parallel(create, wave))
+                wave_times.append(round(time.monotonic() - started, 3))
+                fallback = [sid for sid in wave if sid not in runtime.restored]
+                if fallback:
+                    raise RuntimeError(f'{len(fallback)}/{len(wave)} used cold fallback; rejecting mixed timings: {fallback}')
             ready = host()
-            fallback = [sid for sid in ids if sid not in runtime.restored]
-            if fallback:
-                raise RuntimeError(f'{len(fallback)}/{count} used cold fallback; rejecting mixed timings: {fallback}')
             if config.qmp_pause and set(runtime._qmp_controls) != set(ids):
                 raise RuntimeError('missing QMP control; rejecting mixed pause timings')
             agents = check_agent_slots(runtime, ids, 'startup') if config.desktop_agent else [False] * count
@@ -441,21 +473,21 @@ def batch(config, count: int, steps: int, no_thp: bool, *, mixed: bool = False, 
                 volumes.update(mounted)
             if len(set(pids)) != count:
                 raise RuntimeError('missing or duplicate QEMU processes')
-            initial = list(pool.map(sample, pids))
+            initial = list(pool.map(sample_clone, pids))
             if no_thp and any(s['thp_enabled'] != 0 for s in initial):
                 raise RuntimeError('could not verify THP disabled in QEMU')
             warm_s = warm_base(config.vm_image, hotset) if hotset else 0
             app_start = host()
             setup_times = parallel(setup)
             app_ready = host()
-            setup_io = list(pool.map(sample, pids)) if office or mixed else []
+            setup_io = list(pool.map(sample_clone, pids)) if office or mixed else []
             agent_before = parallel(sample_agent) if sample_agents else []
             step_start = host() if setup_io or sample_agents else app_ready
             timings, step_phases = zip(*parallel(exercise))
             finished = host()
             if config.desktop_agent:
                 check_agent_slots(runtime, ids, 'capture')
-            active = list(pool.map(sample, pids))
+            active = list(pool.map(sample_clone, pids))
             if no_thp and any(s['thp_enabled'] != 0 for s in active):
                 raise RuntimeError('could not verify THP disabled after exercise')
             agent_after = parallel(sample_agent) if sample_agents else []
@@ -475,7 +507,9 @@ def batch(config, count: int, steps: int, no_thp: bool, *, mixed: bool = False, 
             check_volumes_removed(runtime, volumes)
         workload = 'office' if office else 'mixed' if mixed else tasks[ids[0]]
         return dict(tag=tag, concurrency=count, steps=steps, task=workload, boot_s=boot,
+                    boot_batch_size=wave_size, boot_waves_s=wave_times,
                     pause_backend='qmp' if config.qmp_pause else 'docker',
+                    overlay_tmpfs_mib=OVERLAY_TMPFS_MIB if config.tmpfs_overlay else 0,
                     fixture_source='manifest' if config.fixture_dir is not None else 'network',
                     guest_proxy_enabled=bool(config.guest_proxy),
                     keep_base_cache=config.keep_base_cache, hotset_s=warm_s,
@@ -523,9 +557,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--env-file', type=Path, default=Path('var/osworld.env'))
     parser.add_argument('--levels', type=int, nargs='+', default=[1, 2, 4, 8, 16], choices=range(1, 33))
+    parser.add_argument('--boot-batch-size', type=int, choices=range(1, 33), metavar='N',
+                        help='wait for every N clones to boot before starting the next wave (default: all at once)')
     parser.add_argument('--steps', type=int)
     parser.add_argument('--rounds', type=int, default=1)
     parser.add_argument('--no-thp', action='store_true', help='disable THP for benchmark QEMUs only (Linux x86_64)')
+    parser.add_argument('--tmpfs-overlay', action='store_true',
+                        help=f'use a private {OVERLAY_TMPFS_MIB} MiB tmpfs per clone for disposable disk and UEFI writes')
     parser.add_argument('--qmp-pause', action='store_true', help='pause restored guests via QMP stop/cont instead of Docker')
     parser.add_argument('--desktop-agent', action='store_true', help='require resident X11 capture and actions')
     parser.add_argument('--desktop-agent-slots', type=int, help='limit --desktop-agent to the first N port slots')
@@ -564,7 +602,7 @@ def main() -> None:
         parser.error('requires an OSWorld worker with a template')
     config = replace(runtime.config, port_base=args.port_base, desktop_agent=args.desktop_agent,
                      desktop_agent_slots=args.desktop_agent_slots, adaptive_settle=args.adaptive_settle,
-                     keep_base_cache=args.keep_base_cache, qmp_pause=args.qmp_pause)
+                     keep_base_cache=args.keep_base_cache, qmp_pause=args.qmp_pause, tmpfs_overlay=args.tmpfs_overlay)
     hotset = load_hotset(args.hotset, runtime) if args.hotset else None
     if set(range(config.port_base, config.port_base + 3 * max(args.levels))).intersection(
             range(runtime.config.port_base, runtime.config.port_base + 3 * runtime.config.capacity)):
@@ -585,7 +623,7 @@ def main() -> None:
             for n in args.levels:
                 row = batch(config, n, args.steps, args.no_thp, mixed=args.mixed, editor=args.editor,
                             office=args.office, scroll=args.scroll, hotset=hotset, sample_agents=args.sample_agents,
-                            check_stop=check_stop)
+                            check_stop=check_stop, boot_batch_size=args.boot_batch_size)
                 check_stop()
                 row.update(prefetch_attempt_s=warm_s, no_thp=args.no_thp, round=index + 1, cpus=config.cpus, memory=config.memory,
                            template=str(config.template_dir))

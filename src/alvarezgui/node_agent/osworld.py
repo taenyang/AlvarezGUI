@@ -153,6 +153,7 @@ class OsworldConfig:
     adaptive_settle: bool = False
     fixture_dir: Path | None = None
     qmp_pause: bool = False
+    tmpfs_overlay: bool = False
 
     def __post_init__(self) -> None:
         # Visible to guest processes and upstream command logs. Never accept credentials.
@@ -1190,7 +1191,8 @@ print(json.dumps([persisted, bool(re.search(r'auto repeat:\\s*off\\b', run('xset
             self._docker(*args, *osworld_template.launch(template, image_id, control=control,
                                                         cpus=self.config.cpus, memory=self.config.memory,
                                                         disable_thp=self.config.disable_thp, desktop_agent=desktop_agent,
-                                                        keep_base_cache=self.config.keep_base_cache))
+                                                        keep_base_cache=self.config.keep_base_cache,
+                                                        tmpfs_overlay=self.config.tmpfs_overlay))
 
     def _remove_container(self, name_or_id: str, *, check: bool = True) -> None:
         # Explicit forced removal bypasses --rm's anonymous-volume cleanup.

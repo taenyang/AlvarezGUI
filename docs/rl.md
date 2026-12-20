@@ -27,7 +27,7 @@
 - **后端是 run 级的**：`android_world-train`（95 题）配 `firecracker`，`android_world-docker-emulator-train`（14 题）配 `docker_emulator`。两个训练池都以题面 seed 0 登记；不要把 116 题混合评测集当成训练池。自动评测另用 `eval_set` / `eval_tasks`，不沿用 rollout 后端。
 - **训练后成对评测**：上例 `eval_trials=0` 关闭评测。要与训练前的底座同场比较，在 `config` 中指定评测集和正数 `eval_trials`，将 `eval_baseline` 设为底座的完整模型版本。`eval_seed` 留空沿用训练 `seed`；设为 `0` 可从 trial 0 开始，不影响 rollout 采样。在线 RL 选固定预算时沿用 `max_steps`，正式 AndroidWorld 对比选 `eval_step_budget="official"`。
 - **预算**：`tasks_per_round` 为 1–16，池超过 16 题必填；`group_size` 为 2–16，`rounds` 为 1–100，`max_steps` 为 1–50。API 默认分别为全池、4、1、3，与控制台预填值可能不同。上例初始 8 个 episode，最多 400 个动作步，未计重试和补采。每轮最多再追加 `mixed_group_resamples` 倍的整组采样，默认 0。
-- **对齐**：`output_format` 应与起始策略匹配。重建训练行时优先取采样 checkpoint 的 `policy_config.json`，按 `history_steps` 和 `history_outcomes` 重建该时刻真实可见的历史；没有下一步证据的最近动作不提前加前台包名。RL 不用提示重问，以免训练输入与实际采样不一致。
+- **对齐**：`output_format` 应与起始策略匹配。重建训练行时优先取采样 checkpoint 的 `policy_config.json`，按 `history_steps` 和 `history_outcomes` 重建该时刻真实可见的历史；没有下一步证据的最近动作不提前加前台包名。使用 `thought-memory-action-v2` 时，每个 episode 首步从 `{}` 开始，此后读取上一步的 `model_output.memory_after`。即使某一步因优势为零未参与损失计算，仍要保留它对后续历史和记忆的影响。RL 不用提示重问，以免训练输入与实际采样不一致。
 
 ## 1. 一轮训练长什么样
 
@@ -43,7 +43,7 @@ sequenceDiagram
     L->>CP: 排 rollout 组（同题面，组内采样 seed 递增）
     CP->>W: 派发 episode
     loop 每一步
-        W->>R: 截图 + 指令 + history
+        W->>R: 截图 + 指令 + history + memory（仅记忆版）
         R-->>W: 原始输出、动作、延迟与可用的熵
     end
     W->>CP: 落盘终局得分与 outcome

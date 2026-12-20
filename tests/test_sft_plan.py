@@ -94,6 +94,73 @@ def test_registry_and_pod_options_are_sft_only():
     assert 'sft_plan' not in train_options({**config, 'sft_plan': None}, 'sft')
 
 
+def adaptive():
+    return dict(sampling='adaptive', stages=[
+        dict(percent=50, multipliers={'basic': 4, 'hard': .5, 'recovery': 10}),
+        dict(percent=50, multipliers={'hard': 4, 'correction': 2})])
+
+
+def test_adaptive_single_pass_reorders_without_repeating_or_inventing_samples():
+    cfg = adaptive()
+    result = plan(cfg, epochs=1, batch_size=1, gradient_accumulation=1)
+    assert sorted(result.order) == list(range(10))
+    early, late = result.summary['stages']
+    assert early['counts']['basic'] > late['counts'].get('basic', 0)
+    assert early['counts']['hard'] < late['counts']['hard']
+    assert not any(s['counts'].get('recovery') for s in (early, late))
+    hard = [dict(r, sft_bucket='hard') for r in rows()]
+    solo = plan(cfg, hard, epochs=1)
+    assert [s['counts'] for s in solo.summary['stages']] == [{'hard': 8}, {'hard': 2}]
+    assert sorted(solo.order) == list(range(10))
+    with pytest.raises(ValueError, match='空类别'):
+        plan(course(), hard)
+
+
+def test_adaptive_multi_epoch_caps_and_recipe_roundtrip():
+    data = rows()
+    data[0].update(sft_bucket='recovery')
+    data[1].update(sft_bucket='correction', sft_weight=2)
+    cfg = dict(adaptive(), max_exposure=4, schedule='cosine', warmup_ratio=.1)
+    request = TrainingRunRequest(algorithm='sft', base_model='base', dataset_version='data',
+                                 environment_version='env', reward_version='reward',
+                                 config=dict(sft_plan=cfg, epochs=3))
+    pod = train_options(request.config.model_dump(), 'sft')['sft_plan']
+    assert pod['stages'][0]['multipliers']['hard'] == .5
+    result = plan(cfg, data)
+    assert result == plan(json.loads(json.dumps(pod)), data)
+    assert [s['samples'] for s in result.summary['stages']] == [18, 12]
+    assert result.summary['missed'] == 0 and result.summary['weighted_rows'] == 1
+    assert Counter(result.order)[0] == result.summary['max_exposure'] == 4
+    exact = plan(dict(cfg, max_exposure=3), data)
+    assert set(Counter(exact.order).values()) == {3}
+    skew = dict(sampling='adaptive', cover_all=False, stages=[dict(percent=100, multipliers={'recovery': 100})])
+    assert plan(skew, data, epochs=1).summary['missed'] > 0
+    assert plan(dict(skew, cover_all=True), data, epochs=1).summary['missed'] == 0
+    assert result.summary['sha256'] != plan(cfg, data, seed=0).summary['sha256']
+
+
+@pytest.mark.parametrize('bad', [{}, {'hard': 0}, {'hard': -1}, {'hard': True}, {'hard': float('nan')},
+                                  {'hard': float('inf')}, {'other': 1}, {'basic': 101}])
+def test_invalid_adaptive_multipliers(bad):
+    with pytest.raises(ValueError):
+        plan(dict(sampling='adaptive', stages=[dict(percent=100, multipliers=bad)]))
+
+
+def test_adaptive_keeps_fixed_plan_and_training_constraints_separate():
+    with pytest.raises(ValueError):
+        plan(dict(course(), sampling='adaptive'))
+    with pytest.raises(ValueError):
+        plan(dict(adaptive(), sampling='curriculum'))
+    with pytest.raises(ValueError):
+        plan(dict(sampling='adaptive', stages=[dict(percent=100, multipliers={'hard': 1}, mix={'hard': 100})]))
+    with pytest.raises(ValueError, match='打乱'):
+        plan(adaptive(), shuffle=False)
+    with pytest.raises(ValueError, match='更新'):
+        plan(adaptive(), epochs=1, gradient_accumulation=10)
+    with pytest.raises(ValueError, match='correction'):
+        plan(dict(adaptive(), correction_weight=2))
+
+
 def test_actual_cpu_mid_epoch_resume(tmp_path):
     torch = pytest.importorskip('torch')
     accelerator = pytest.importorskip('accelerate')

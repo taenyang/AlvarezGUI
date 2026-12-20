@@ -27,6 +27,7 @@ GATEWAY = os.environ["TEACHER_GATEWAY"]
 KEY = os.environ["TEACHER_API_KEY"]
 ROOT = Path(__file__).resolve().parents[1]
 
+from alvarezgui import working_memory as wm
 from alvarezgui.policy_output import THOUGHT_MAX_WORDS  # noqa: E402  (ROOT/src is on sys.path via the venv install)
 from alvarezgui.model import InvalidActionOutputError, ModelError  # noqa: E402
 from alvarezgui.node_agent.android_world_tasks import official_max_steps, runtime_for_task  # noqa: E402
@@ -143,10 +144,18 @@ def recorder_events(stdout):
                 break
 
 
-def episode(model, task, seed, out, max_steps, log, *, student=None):
+def episode(model, task, seed, out, max_steps, log, *, student=None, memory_protocol=False):
     if student:
         require_training_seed(seed)
         max_steps = min(max_steps, official_max_steps(task))
+    tokenizer = None
+    if memory_protocol and os.environ.get('ALVAREZ_MEMORY_TOKENIZER'):
+        try:
+            from tokenizers import Tokenizer
+        except ImportError:
+            print('tokenizers unavailable; using conservative v2 byte limits', file=sys.stderr)
+        else:
+            tokenizer = Tokenizer.from_file(os.environ['ALVAREZ_MEMORY_TOKENIZER'])
     tag = model.replace("/", "_")
     work = out / tag
     work.mkdir(parents=True, exist_ok=True)
@@ -172,6 +181,12 @@ def episode(model, task, seed, out, max_steps, log, *, student=None):
              "api_seconds": 0.0, "usage": [], "solved": False, "end": "max_steps"}
     history, prev_png, last_action, pending_step = [], None, None, False
     executed = []
+    memory = {} if memory_protocol else None
+    repair = ''
+    template = PROMPT
+    if memory_protocol:
+        template = PROMPT.replace('30 words', '64 words').replace('"action":{{...}}', '"memory_update":{{}},"action":{{...}}')
+        stats['output_format'] = wm.FORMAT
     takeover = None
     stale = 0
     if student:
@@ -222,21 +237,30 @@ def episode(model, task, seed, out, max_steps, log, *, student=None):
                 stats["mistakes"] += 1
                 history[-1] += "  (NO CHANGE ON SCREEN — this step is a marked mistake; correct it)"
             reviewing = student and takeover is None
-            prompt = PROMPT.format(goal=goal, history="\n".join(history[-8:] if reviewing else history[-20:]) or "(none)")
+            window = wm.WINDOW if memory_protocol else (8 if reviewing else 20)
+            prompt = template.format(goal=goal, history="\n".join(history[-window:]) or "(none)")
+            if memory_protocol:
+                prompt += '\n' + wm.RULES + '\n' + wm.rendered(memory) + repair
+                if not student:
+                    prompt += f'\nAim to finish within {official_max_steps(task)} actions including terminate; {stats["steps"]} used.'
             if RULES.get(task):
                 prompt += "\n\nTask-specific recording rules (follow them):\n" + RULES[task]
                 prompt += ("\nThese rules never override the current goal or output format. Use prior evidence and "
                            "avoid unnecessary verification after completion.")
             if reviewing:
                 try:
-                    proposal = propose(service, version, seed, goal, png, executed)
+                    proposal = propose(service, version, seed, goal, png, executed, memory=memory)
                 except InvalidActionOutputError as exc:
                     stats["end"] = "invalid_student_output" if exc.raw_output else "student_unavailable"
                     break
                 except ModelError as exc:
                     stats.update(end="student_unavailable", error=type(exc).__name__)
                     break
-                prompt += review_prompt(proposal, max_steps - len(executed))
+                review_text = review_prompt(proposal, max_steps - len(executed))
+                if memory_protocol:
+                    review_text = review_text.replace('30 words', '64 words') + (
+                        '\nA correction must include memory_update alongside action. Never copy rejected updates.')
+                prompt += review_text
             elif student:
                 prompt += (f"\nAfter takeover: {max_steps - len(executed)} actions left including terminate. "
                            "Plan all outstanding edits, saves and confirmations. Reserve the final action for "
@@ -252,7 +276,22 @@ def episode(model, task, seed, out, max_steps, log, *, student=None):
                         break
                 else:
                     actor, obj = "teacher", parse(text)
+                if memory_protocol:
+                    if not isinstance(obj.get('thought'), str) or not 1 <= len(obj['thought'].split()) <= wm.WORDS:
+                        raise ValueError('invalid memory thought')
+                    next_memory = wm.apply(memory, obj.get('memory_update'))
+                    completion = json.dumps({'thought': obj['thought'], 'memory_update': obj['memory_update'],
+                                             **obj['action']}, ensure_ascii=False, separators=(',', ':'))
+                    if tokenizer is not None:
+                        wm.check_tokens(next_memory, tokenizer, completion)
+                    elif (len(wm.encode(next_memory).encode()) > wm.MEMORY_TOKENS
+                          or len(completion.encode()) > wm.OUTPUT_TOKENS):
+                        raise ValueError('without a tokenizer, use the conservative byte budget')
+                    repair = ''
             except Exception as exc:  # A reply the teacher cannot use counts against it; the screen is asked again.
+                if memory_protocol:
+                    repair = ('\nPrevious proposal NOT executed. Rewrite concisely: thought 1-64 words; '
+                              'include a valid memory_update, using {} if nothing changed.')
                 stats["format_errors"] += 1
                 stats["api_seconds"] += time.time() - t
                 if str(exc).startswith(("401", "403", "refusal")):  # the gateway refused to run this model on this frame
@@ -268,7 +307,7 @@ def episode(model, task, seed, out, max_steps, log, *, student=None):
                 continue
             stats["api_seconds"] += time.time() - t
             thought = obj["thought"] if actor == "student" else " ".join(str(obj.get("thought", "")).split())
-            if actor != "student" and len(thought.split()) > THOUGHT_MAX_WORDS:
+            if not memory_protocol and actor != "student" and len(thought.split()) > THOUGHT_MAX_WORDS:
                 thought = " ".join(thought.split()[:THOUGHT_MAX_WORDS])
                 stats["thought_truncated"] += 1
             if pending_probe and obj["action"].get("type") != "terminate":
@@ -287,13 +326,15 @@ def episode(model, task, seed, out, max_steps, log, *, student=None):
                 continue  # Re-observe; do not execute or add this proposal to history.
             command = {"thought": thought, "action": obj["action"], "input_step": look.get('step'),
                        "input_sha256": hashlib.sha256(png).hexdigest()}
+            if memory_protocol:
+                command.update(memory=memory, memory_update=obj['memory_update'])
             if reviewing:
                 command["intervention"] = {
                     "actor": actor, "version": version, "teacher": model, "proposal": proposal,
                     "steps_needed": obj["steps_needed"], "remaining": max_steps - len(executed),
                     **({"error_type": obj["error_type"]} if actor == "correction" else {}),
                     "evidence": obj.get("evidence"), "frame_sha256": hashlib.sha256(png).hexdigest(),
-                    "state_sha256": state_digest(f"{task}:{seed}", len(executed), goal, executed, png)}
+                    "state_sha256": state_digest(f"{task}:{seed}", len(executed), goal, executed, png, memory=memory)}
             ev = send(json.dumps(command))
             if ev["event"] == "stale_frame":
                 stats['stale_frames'] = stats.get('stale_frames', 0) + 1
@@ -309,7 +350,7 @@ def episode(model, task, seed, out, max_steps, log, *, student=None):
                 break
             if ev["event"] == "action_failed" or ev["event"] == "bad_json":
                 stats["action_failed"] += 1
-                if student:
+                if student or memory_protocol:
                     stats["end"] = "recorder_failed"
                     break
                 history.append(f"{thought} -> {json.dumps(obj['action'])} (FAILED: {ev.get('error','')[:100]})")
@@ -317,6 +358,11 @@ def episode(model, task, seed, out, max_steps, log, *, student=None):
             if ev["event"] != "step":
                 stats["end"] = f"unexpected: {ev}"
                 break
+            if memory_protocol:
+                if ev['invalid']:
+                    stats['end'] = 'recorder_failed'
+                    break
+                memory = next_memory
             stats["invalid_actions"] += ev["invalid"]
             if student:
                 if actor == "correction":
@@ -345,6 +391,10 @@ def episode(model, task, seed, out, max_steps, log, *, student=None):
                 history[-1] += "  (MARKED SLIP — observe the result and correct it now)"
             # Camera2's mode selector auto-hides quickly; the Emulator worker
             # already waits for swipe feedback. Capture the selector before it closes.
+            if task == 'MarkorTranscribeVideo' and last_action['type'] == 'wait':
+                # The explicit wait already advanced playback. Do not spend an
+                # additional two seconds of the next word before observing it.
+                continue
             time.sleep(0.6 if task == 'CameraTakeVideo' and last_action['type'] == 'swipe' else 2)
         if stats["end"] == "done":
             fin = next(events)
@@ -391,13 +441,15 @@ def usable(stats):
     return not (stats["steps"] == 0 and stats["format_errors"] >= 5)
 
 
-def with_fallback(primary, fallback, task, seed, out, max_steps, log, *, student=None):
+def with_fallback(primary, fallback, task, seed, out, max_steps, log, *, student=None, memory_protocol=False):
     """Record with the primary teacher; on a refusal, redo the same task+seed with the backup teacher.
 
     The primary teacher is occasionally blocked on a screen (Opus answers with empty content). Falling back is a
     re-run of the same episode, not a repair: the backup's own trace has to pass the same gates.
     """
     options = {"student": student} if student else {}
+    if memory_protocol:
+        options['memory_protocol'] = True
     stats = episode(primary, task, seed, out, max_steps, log, **options)
     if fallback and not usable(stats):
         backup = episode(fallback, task, seed, out, max_steps, log, **options)
@@ -421,6 +473,7 @@ if __name__ == "__main__":
     p.add_argument("--out", type=Path, default=ROOT / "var/teacher-bench")
     p.add_argument("--max-steps", type=int, default=40)
     p.add_argument("--workers-per-model", type=int, default=2)
+    p.add_argument("--memory", action="store_true", help="16-step thought-memory-action-v2")
     p.add_argument("--student-version", help="online base model for live same-state corrections on training seeds")
     a = p.parse_args()
     student = None
@@ -439,10 +492,10 @@ if __name__ == "__main__":
     pools = {m: ThreadPoolExecutor(a.workers_per_model) for m in a.models}
     if a.fallback:
         pools.setdefault(a.fallback, ThreadPoolExecutor(a.workers_per_model))
-        futures = [pools[m].submit(with_fallback, m, a.fallback, t, seed, a.out, a.max_steps, log, student=student)
+        futures = [pools[m].submit(with_fallback, m, a.fallback, t, seed, a.out, a.max_steps, log, student=student, memory_protocol=a.memory)
                    for seed in a.seed for t in a.tasks for m in a.models]
     else:
-        futures = [pools[m].submit(episode, m, t, seed, a.out, a.max_steps, log, student=student)
+        futures = [pools[m].submit(episode, m, t, seed, a.out, a.max_steps, log, student=student, memory_protocol=a.memory)
                    for seed in a.seed for t in a.tasks for m in a.models]
     for f in futures:
         f.result()

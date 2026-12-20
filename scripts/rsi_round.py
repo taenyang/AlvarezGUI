@@ -38,6 +38,8 @@ from psycopg.rows import dict_row  # noqa: E402
 import psycopg  # noqa: E402
 
 from build_teacher_dataset import load  # noqa: E402
+from alvarezgui import working_memory as wm
+from alvarezgui.skill_buckets import annotate_round  # noqa: E402
 from alvarezgui.trajectory import TrajectoryDataset, assemble  # noqa: E402
 from alvarezgui.node_agent.android_world_tasks import TRAIN_SEEDS, NOOP_EVAL_TASKS, official_max_steps, runtime_for_task  # noqa: E402
 from alvarezgui.policy_training import validate_rows  # noqa: E402
@@ -49,7 +51,7 @@ from alvarezgui.rsi import (EVAL_NAMES, GATE3, RECORD, STAGE_VERSIONS, RsiStore,
                             EVAL_TASKS, outdated_champion, validate_recording)
 from alvarezgui.rsi_policy import ASSEMBLE, POLICY  # noqa: E402
 from rsi_replay import excluded_seed, load_pool  # noqa: E402
-from alvarezgui.h800_launcher import CFS_ROOT  # noqa: E402
+from alvarezgui.h800_launcher import CFS_ROOT, cfs_checkpoint  # noqa: E402
 from alvarezgui.training_agent import ControlPlane  # noqa: E402
 
 DATA = Path("/home/alvarez-datasets")
@@ -68,7 +70,7 @@ MAX_TEACHER_STEPS = 150
 STEPS = ("diagnose", "record", "build", "train", "follow")
 ENDED = {"PROMOTED", "ROLLED_BACK", "CANCELED"}
 RECIPE = {
-    "finetuning_method": "lora", "train_merger_mlp": True, "output_format": "thought-action-v1",
+    "finetuning_method": "lora", "train_merger_mlp": True, "output_format": wm.FORMAT,
     "learning_rate": ASSEMBLE["learning_rate"], "epochs": ASSEMBLE["epochs"], "gradient_accumulation": 32, "batch_size": 1,
     "cache_preprocessed": True, "gradient_checkpointing": True, "resume_every_updates": 10,
     "eval_set": "android_world-eval", "eval_trials": GATE3["eval_trials"], "temperature": 0.0, "seed": 0,
@@ -296,7 +298,7 @@ def run_bench(cmd: list[str], env: dict) -> str | None:
     return f"bench_failed: exit {code}" if code else None
 
 
-RETRYABLE_INFRA = ('observe_failed', 'recorder_failed', 'bench_timeout', 'device_frame_drift')
+RETRYABLE_INFRA = ('observe_failed', 'recorder_failed', 'bench_timeout', 'device_frame_drift', 'stale_frame')
 INFRA = RETRYABLE_INFRA + ("student_unavailable", "start_failed", "gateway_failed", "bench_failed", "no result", "unexpected:")
 
 
@@ -308,6 +310,25 @@ def append_attempt(state, entry):
         "correction_step": entry.get("correction_step"),
         "screen_503": entry.get("end") == "observe_failed" and entry.get("error") == "screen bridge GET /screen returned 503",
     })
+
+
+def refund_stale_frames(state):
+    """Repair pre-v9 quota charges using the original append-only attempt log."""
+    attempts = state.get('attempt_log', [])
+    stale = Counter(a['seed'] for a in attempts if a['end'] == 'stale_frame')
+    if not stale:
+        return
+    charged = Counter(a['seed'] for a in attempts if not a['infra'])
+    for seed in list(state['failed_seeds']):
+        if stale[seed] and charged[seed] < ATTEMPTS_PER_SEED <= stale[seed] + charged[seed]:
+            state['failed_seeds'].remove(seed)
+            state.setdefault('voided_seeds', {})[str(seed)] = (
+                f'画面失配 {stale[seed]} 次不扣教师配额，保留 {charged[seed]} 次真实尝试记录')
+            if state.get('skipped', '').endswith(' seeds failed'):
+                state.pop('skipped')
+    pending = state.get('pending')
+    if pending and stale[pending['seed']]:
+        pending['failures'] = min(pending['failures'], charged[pending['seed']])
 
 
 def replace_wedged_seed(state, seeds):
@@ -345,6 +366,12 @@ class Round:
         self.row = self.store.get(round_id)
         if self.row is None:
             raise SystemExit(f"round {round_id} not found")
+
+    @property
+    def output_format(self):
+        # Old rounds lack the pin. Never reinterpret an in-progress v1 recording.
+        diagnosis = self.row.get('diagnosis') or {}
+        return diagnosis.get('output_format', 'thought-action-v1')
 
     def refresh(self) -> dict:
         if self.dry_run:
@@ -525,6 +552,8 @@ class Round:
         cmd = [str(ROOT / ".venv/bin/python"), str(ROOT / "scripts/teacher_bench.py"), "--models", PRIMARY,
                "--fallback", self.fallback, "--tasks", task, "--seed", str(seed), "--out", str(out),
                "--max-steps", str(self.teacher_steps(task)), "--workers-per-model", "1"]
+        if self.output_format == wm.FORMAT:
+            cmd += ['--memory']
         if student:
             cmd += ["--student-version", self.row["base_version"]]
         if rules and not self.dry_run:  # the diagnosis, method only: teacher_bench appends it to every step's prompt for this task
@@ -540,7 +569,10 @@ class Round:
         attempts.mkdir(parents=True, exist_ok=True)
         attempt = Path(tempfile.mkdtemp(prefix=f"{task}-{seed}-", dir=attempts))
         cmd[cmd.index("--out") + 1] = str(attempt)
-        error = run_bench(cmd, {**os.environ, "TEACHER_API_KEY": self.teacher_key, "TEACHER_GATEWAY": self.teacher_gateway})
+        env = {**os.environ, 'TEACHER_API_KEY': self.teacher_key, 'TEACHER_GATEWAY': self.teacher_gateway}
+        if self.output_format == wm.FORMAT and getattr(self, 'memory_tokenizer', None):
+            env['ALVAREZ_MEMORY_TOKENIZER'] = str(self.memory_tokenizer)
+        error = run_bench(cmd, env)
         if error:
             return {"task": task, "seed": seed, "solved": False, "end": error, "attempt": attempt.name}
         log = attempt / "results.jsonl"
@@ -628,6 +660,9 @@ class Round:
                 checkpoint(task, state)
                 return
             rules = base_rules
+            if task in ('VlcCreatePlaylist', 'VlcCreateTwoPlaylists'):
+                rules += ('\nIf the Video library keeps loading, use Browse > Internal memory to locate the '
+                          'requested folder. Select files in order; do not wait repeatedly for the library.')
             if task not in METHODS and state.get("history_hint"):
                 rules += "\n" + state["history_hint"]
             for key in ("reflection", "compression"):
@@ -749,6 +784,11 @@ class Round:
                 entry = json.loads(line)
                 if entry["task"] in progress:
                     append_attempt(progress[entry["task"]], entry)
+        if not self.dry_run and self.output_format == wm.FORMAT:
+            model = RegistryStore(self.connection).get_model_version(self.row['base_version'])
+            checkpoint = cfs_checkpoint(model.get('checkpoint_uri')) if model else None
+            if checkpoint and (checkpoint / 'tokenizer.json').is_file():
+                self.memory_tokenizer = checkpoint / 'tokenizer.json'
         history_pool = self.replay_pool()  # Workers never query the replay DB.
         coverage = Counter(eid.rsplit(':', 1)[0] for eid in history_pool.episodes)
         self.seed_previews = {}
@@ -765,6 +805,7 @@ class Round:
             state.update(failed_seed_limit=SEED_TRIES_PER_TASK, attempt_limit=ATTEMPTS_PER_SEED)
             recovery_count = target.get("recovery_count", int(bool(target.get("recovery"))))
             clean_count = target["seeds"] - recovery_count
+            refund_stale_frames(state)
             if state.get("pending"):
                 want = max(want, len(state["solved"]) + 1)
             if len(state["solved"]) >= want:
@@ -917,12 +958,14 @@ class Round:
             self.fail("no eligible historical replay episodes")
         rng = random.Random(0)
         combined = new_rows + replay
-        validate_rows(combined, RECIPE["output_format"], algorithm="sft")
+        if any(row['output_format'] != self.output_format for row in new_rows):
+            self.fail('录制与本轮输出协议不一致，不能混合组装')
+        validate_rows(new_rows, self.output_format, algorithm='sft')
         assert len({row["id"] for row in combined}) == len(combined)
         rng.shuffle(combined)
         first_rows = {row["episode_id"]: row for row in reversed(new_rows)}
         qc = {"dataset_version": version, "policy_version": POLICY["version"], "round_id": self.round_id,
-              "schema_version": ANDROID_SFT_SCHEMA, "output_format": RECIPE["output_format"],
+              "schema_version": ANDROID_SFT_SCHEMA, "output_format": self.output_format,
               "episodes": len(chosen), "stage_versions": STAGE_VERSIONS, "replay_pool": replay_report,
               "selection": "raw-v1", "source_round": source_round, "corrections": corrections,
               "source_dataset": source["dataset_version"] if source_round else None,
@@ -949,11 +992,26 @@ class Round:
               "gates": {stage["key"]: {"title": stage["title"], "owner": stage["owner"]} for stage in POLICY["stages"] if stage["key"] != "gate1"},
               "gate3": None}
         dataset = assemble(raw, chosen, combined, qc, pool.origins, DATA, dry_run=self.dry_run, replay_root=CFS)
+        qc["skill_buckets_by_role"] = annotate_round(dataset, combined)
         exported = dataset.export(DATA)
         # Fail closed on prompt, target, history or sampling drift, including imported legacy rows.
         for before, after in zip(combined, exported, strict=True):
-            if any(before.get(k) != after.get(k) for k in ("id", "conversations", "history", "runtime_backend", "sft_weight", "sft_bucket", "sft_supervision", "reward", "done")):
+            keys = ('id', 'runtime_backend', 'sft_weight', 'sft_bucket', 'sft_supervision', 'reward', 'done')
+            if before['output_format'] == self.output_format:
+                keys += ('conversations', 'history', 'memory')
+            else:
+                # Only historical replay may be upgraded, from its original decisions.
+                if self.output_format != wm.FORMAT or before['episode_id'] in chosen:
+                    raise ValueError('cannot downgrade or reinterpret recording protocol')
+                target = json.loads(after['conversations'][-1]['content'])
+                target.pop('memory_update')
+                if (target != json.loads(before['conversations'][-1]['content'])
+                        or after['history'][-8:] != before['history']):
+                    raise ValueError('memory migration changed replay action or history')
+            if any(before.get(k) != after.get(k) for k in keys):
                 raise ValueError(f"trajectory export changed {before['id']}")
+        if self.output_format == wm.FORMAT:
+            qc['memory_visibility'] = wm.visibility_report(exported)
         files = dataset.files(qc, exported)
         if any(previous != qc["trajectory"]["manifest_sha256"] for previous in existing):
             self.fail("dataset version already contains different trajectories; create a new round")
@@ -971,7 +1029,7 @@ class Round:
         self.connection.execute(
             "INSERT INTO datasets (dataset_version, source, schema_version, output_format, sample_count) "
             "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (dataset_version) DO NOTHING",
-            (version, f"file://{DATA / version / 'train.jsonl'}", ANDROID_SFT_SCHEMA, RECIPE["output_format"], len(combined)))
+            (version, f"file://{DATA / version / 'train.jsonl'}", ANDROID_SFT_SCHEMA, self.output_format, len(combined)))
         self.set(status="BUILT", dataset_version=version, note=None)
 
     # ---------------------------------------------------------------- train
@@ -989,17 +1047,18 @@ class Round:
         if not self.dry_run:
             qc = json.loads((CFS / self.row["dataset_version"] / "qc.json").read_text())
             if (qc.get("round_id") != self.round_id or qc["base"]["model"] != base or
-                    qc.get("selection") != "raw-v1" or not compatible_stage(qc, "assemble")):
+                    qc.get("selection") != "raw-v1" or qc.get("output_format") != self.output_format
+                    or not compatible_stage(qc, "assemble")):
                 self.fail("stale or mismatched dataset QC; rebuild before training")
             TrajectoryDataset.load(CFS / self.row["dataset_version"]).verify_images(CFS)
         body = {"algorithm": "sft", "base_model": base, "dataset_version": self.row["dataset_version"],
                 "environment_version": "android-firecracker-v1", "reward_version": "android-task-v1",
                 "runtime_backend": "firecracker",
-                "config": {**RECIPE, "model_name": f"sft-rsi-{self.round_id[4:12]}", "eval_baseline": base}}
+                "config": {**RECIPE, "output_format": self.output_format, "model_name": f"sft-rsi-{self.round_id[4:12]}", "eval_baseline": base}}
         diagnosis = self.row.get("diagnosis", {})
         if snapshot := diagnosis.get("recipe"):
             config = SFTRecipeConfig.model_validate(snapshot["config"])
-            if not config.rsi_compatible:
+            if not config.rsi_compatible or config.output_format != self.output_format:
                 self.fail("incompatible RSI training recipe")
             # Evaluation policy stays with RSI; the recipe's seed only controls training.
             body["config"].update(config.model_dump(), eval_seed=0,

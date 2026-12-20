@@ -248,13 +248,17 @@ class ConsoleApiTest(unittest.TestCase):
                     db.execute("UPDATE tasks SET status = 'CANCELED' WHERE eval_id = %s AND app_image = %s AND seed = 0",
                                (rerun["eval_id"], EVAL_TASKS[0]["app_image"]))
                 self.assertTrue(json.loads(call(self.app, "GET", url, headers=bearer())[2])["evaluation_finished"])
-                with patch.dict(GATE3, infra_batch_trials=2):
-                    status, suspended = post("verdict")
-                    self.assertTrue(suspended["decision"]["infra_warning"])
-                    self.assertEqual(suspended["status"], "EVALUATING")
-                    status, final = post("verdict?infra_checked=true")
+                status, suspended = post('verdict')
+                self.assertTrue(suspended['decision']['invalid'])
+                self.assertEqual(suspended['status'], 'EVALUATING')
+                self.assertEqual(post('verdict?infra_checked=true')[0], 409)
+                # Only a complete pair can advance, even after operator review.
+                with connect(self.settings) as db:
+                    db.execute('UPDATE tasks t SET status = e.status FROM episodes e '
+                               'WHERE t.task_id = e.task_id AND t.eval_id = %s', (rerun['eval_id'],))
+                status, final = post('verdict')
                 self.assertEqual((status, final["status"]), (200, "PROMOTED"), final["decision"]["reasons"])
-                self.assertEqual(final["decision"]["tasks"]["compared"], len(EVAL_TASKS) - 1)
+                self.assertEqual(final["decision"]["tasks"]["compared"], len(EVAL_TASKS))
                 self.assertEqual(post("verdict")[0], 409)
                 champion = json.loads(call(self.app, "GET", "/api/v1/rsi/champion", headers=bearer())[2])
                 self.assertEqual(champion["version"], "grpo-v1")
@@ -268,7 +272,8 @@ class ConsoleApiTest(unittest.TestCase):
                 call(self.app, "POST", endpoint, dict(name=name, config={}), bearer())
                 self.assertEqual(call(self.app, "POST", "/api/v1/rsi/rounds", body, bearer())[0], 422)
                 config = dict(finetuning_method="lora", train_merger_mlp=True, output_format="thought-action-v1",
-                              sft_plan=dict(schedule="linear"), seed=42)
+                              sft_plan=dict(schedule="linear", sampling="adaptive",
+                                            stages=[dict(percent=100, multipliers={"hard": 1.4})]), seed=42)
                 call(self.app, "POST", endpoint, dict(name=name, config=config), bearer())
                 body["recipe"]["version"] = 2
                 status, _, payload = call(self.app, "POST", "/api/v1/rsi/rounds", body, bearer())
@@ -277,6 +282,7 @@ class ConsoleApiTest(unittest.TestCase):
                 snapshot = json.loads(payload)["diagnosis"]["recipe"]
                 self.assertEqual(snapshot["version"], 2)
                 self.assertEqual(snapshot["config"]["sft_plan"]["schedule"], "linear")
+                self.assertEqual(snapshot["config"]["sft_plan"]["stages"][0]["multipliers"], {"hard": 1.4})
                 extra = json.loads(payload)["round_id"]
                 with connect(self.settings) as db:
                     db.execute("DELETE FROM rsi_rounds WHERE round_id = %s", (extra,))
@@ -873,6 +879,7 @@ class ConsoleApiTest(unittest.TestCase):
     def test_catalog_exposes_configured_docker_runtime_for_training(self) -> None:
         settings = self.settings.model_copy(update={"runtime_backend": "docker_emulator"})
         catalog = json.loads(call(create_app(settings), "GET", "/api/v1/catalog", headers=bearer())[2])
+        self.assertIn("adaptive", catalog["sft_sampling_modes"])
         self.assertEqual(catalog["runtime_backend"], "docker_emulator")
         self.assertEqual(catalog["runtime_backends"], ["docker_emulator"])
 
@@ -1850,6 +1857,11 @@ class ConsolePureTest(unittest.TestCase):
             status, _, raw = call(app, 'POST', '/api/v1/training/preview', body, bearer())
             self.assertEqual(status, 200, raw)
             self.assertEqual(json.loads(raw)['updates'], 4)
+            body['config']['sft_plan'].update(sampling='adaptive', stages=[
+                dict(percent=50, multipliers={'basic': 1.5}), dict(percent=50, multipliers={'hard': 2})])
+            status, _, raw = call(app, 'POST', '/api/v1/training/preview', body, bearer())
+            self.assertEqual(status, 200, raw)
+            self.assertEqual([s['counts'] for s in json.loads(raw)['stages']], [{'basic': 7}, {'basic': 7}])
             body['config']['sft_plan']['correction_weight'] = 2
             for path in ('preview', 'runs'):
                 status, _, raw = call(app, 'POST', '/api/v1/training/' + path, body, bearer(**{'Idempotency-Key': 'test'}))
@@ -2412,6 +2424,33 @@ assert.deepEqual(screenToAction(img, 10, 20, 80, 180, 1000),
 """
         subprocess.run([shutil.which("node"), "-e", javascript], check=True, capture_output=True, text=True)
 
+    @unittest.skipUnless(shutil.which("node"), "Node is required to check RSI recipe presets")
+    def test_rsi_recommended_recipe_is_complete_and_separate_from_default(self):
+        from alvarezgui.registry import SFTRecipeConfig
+        from scripts.rsi_round import RECIPE
+
+        source = Path(__file__, "../../src/alvarezgui/console/app.js").resolve().read_text()
+        script = source[source.index("const RSI_DEFAULT_TRAINING"):source.index("function settingsGroup")]
+        script += "console.log(JSON.stringify([RSI_DEFAULT_TRAINING, rsiAdaptiveConfig()]));"
+        default, recommended = json.loads(subprocess.check_output(["node", "-e", script], text=True))
+        self.assertEqual(default, TrainingConfig(**RECIPE).model_dump(include=set(SFTRecipeConfig.model_fields)))
+        self.assertEqual(set(recommended), set(SFTRecipeConfig.model_fields))
+        config = SFTRecipeConfig.model_validate(recommended)
+        self.assertTrue(config.rsi_compatible)
+        self.assertEqual((config.learning_rate, config.epochs, config.batch_size, config.gradient_accumulation),
+                         (2e-5, 1, 1, 32))
+        self.assertEqual(config.max_grad_norm, 1)
+        self.assertIsNone(config.checkpoint_every)
+        self.assertTrue(config.shuffle and config.gradient_checkpointing and config.cache_preprocessed)
+        self.assertEqual((config.seed, config.resume_every_updates), (0, 10))
+        plan = config.sft_plan
+        self.assertEqual((plan.sampling, plan.schedule, plan.warmup_ratio, plan.min_lr_ratio),
+                         ("adaptive", "cosine", .05, .1))
+        self.assertTrue(plan.cover_all)
+        self.assertIsNone(plan.max_exposure)
+        self.assertIsNone(plan.correction_weight)
+        self.assertEqual([s.percent for s in plan.stages], [40, 40, 20])
+
     @unittest.skipUnless(shutil.which("node"), "Node is required to check the console form wiring")
     def test_training_form_optimizer_and_protocol_knob_wiring(self) -> None:
         source = Path(__file__, "../../src/alvarezgui/console/app.js").resolve().read_text()
@@ -2424,6 +2463,8 @@ for (const [algorithm, keys] of Object.entries(ALGORITHM_KNOBS))
 assert(ALGORITHM_KNOBS.sft.includes('output_format'));
 assert(ALGORITHM_KNOBS.sft.includes('shuffle'));
 assert(ALGORITHM_KNOBS.sft.includes('resume_every_updates'));
+assert(!ALGORITHM_KNOBS.sft.includes('max_steps'));
+assert(ALGORITHM_KNOBS.grpo.includes('max_steps'));
 for (const algorithm of ['grpo', 'dapo', 'dr_grpo', 'gigpo']) {
   assert(!ALGORITHM_KNOBS[algorithm].includes('output_format'));  // Inherited from the rollout checkpoint.
   assert(!ALGORITHM_KNOBS[algorithm].includes('shuffle'));       // Rollout order is intentional.
@@ -2452,18 +2493,18 @@ for (const algorithm of ['grpo', 'dapo', 'dr_grpo', 'gigpo']) {
 
     def test_guide_serves_readme_articles_only_after_login(self) -> None:
         import re
-        from alvarezgui.app import REPO_DIR
+        from alvarezgui.app import GUIDE_ARTICLES, REPO_DIR
         from alvarezgui.config import Settings
 
         app = create_app(Settings(_env_file=None, postgres_password="test", minio_root_password="test-only",
                                   console_password=PASSWORD))
         readme = call(app, "GET", "/console/readme", headers=bearer())[2].decode()
-        for excluded in ("历史分析", "工程与实验记录", "legacy-trajectory-audit.md", "rsi-failure-analysis.md",
-                         "WORKLOG.md", "IMPLEMENTATION_PLAN.md"):
+        for excluded in ("历史分析", "工程与实验记录", "WORKLOG.md", "IMPLEMENTATION_PLAN.md"):
             self.assertNotIn(excluded, readme)
         entries = re.findall(r"\]\((docs/[^)#]+\.md)\)", readme.split("## 相关文档")[1])
         self.assertCountEqual(entries, ["docs/sandbox.md", "docs/osworld.md", "docs/sft.md", "docs/rl.md", "docs/rsi.md"])
-        for name in [*entries, "android-agent/README.md"]:
+        self.assertEqual(GUIDE_ARTICLES, {*entries, "android-agent/README.md"})
+        for name in sorted(GUIDE_ARTICLES):
             with self.subTest(name=name):
                 url = f"/console/guide/{name}"
                 self.assertEqual(call(app, "GET", url)[0], 303)

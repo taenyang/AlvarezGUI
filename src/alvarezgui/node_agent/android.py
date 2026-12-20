@@ -8,6 +8,7 @@ import sqlite3
 import struct
 import subprocess
 import time
+import unicodedata
 import xml.etree.ElementTree as ET
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -133,7 +134,8 @@ class AndroidRuntime:
             reconnect=lambda: self._adb_reconnect(sandbox_id),
         )
         env.reset(go_home=True)
-        task_eval = android_world_tasks.instantiate(*task.android_world, env=env)
+        with android_world_env.fixture_directory():
+            task_eval = android_world_tasks.instantiate(*task.android_world, env=env)
         # Start inside the task's (first) app, as the public traces in the SFT data do, not on the home screen.
         # ponytail: departs from AndroidWorld's home-screen start; make it a per-task flag if that matters.
         if task_eval.app_names:
@@ -308,13 +310,7 @@ class AndroidRuntime:
                 str(action["duration_ms"]),
             )
         elif action_type == "text":
-            # adb shell re-joins argv into one remote command line: unquoted, "a b" types only "a".
-            # `input text` reads %s as a space. Long strings lose their tail in the IME, so send
-            # at most 50 characters per call.
-            text = action["text"]
-            for start in range(0, len(text), 50):
-                chunk = text[start:start + 50]
-                self._adb(sandbox_id, "shell", "input", "text", shlex.quote(chunk.replace(" ", "%s")))
+            self._type_text(sandbox_id, action['text'])
         elif action_type == "back":
             self._adb(sandbox_id, "shell", "input", "keyevent", "4")
         elif action_type == "home":
@@ -481,6 +477,26 @@ class AndroidRuntime:
         if remaining <= 0:
             raise RuntimeOperationError("ADB call exceeded readiness timeout")
         return min(self.config.api_timeout, remaining)
+
+    def _type_text(self, sandbox_id: str, text: str) -> None:
+        # Android's virtual keyboard cannot map e.g. é via `input text` (exit 255).
+        # Use its native dead keys instead; never substitute text or change the clipboard.
+        accents = {0x301: 'E', 0x300: 'GRAVE', 0x302: 'I', 0x303: 'N', 0x308: 'U'}
+        text = unicodedata.normalize('NFC', text)
+        for chunk in re.findall(r'[\x00-\x7f]{1,50}|[^\x00-\x7f]', text):
+            if not chunk.isascii():
+                parts = unicodedata.normalize('NFD', chunk)
+                if len(parts) == 2 and parts[0].isascii() and parts[0].isalpha() and ord(parts[1]) in accents:
+                    self._adb(sandbox_id, 'shell', 'input', 'keycombination', 'KEYCODE_ALT_LEFT',
+                              'KEYCODE_' + accents[ord(parts[1])])
+                    key = 'KEYCODE_' + parts[0].upper()
+                    if parts[0].isupper():
+                        self._adb(sandbox_id, 'shell', 'input', 'keycombination', 'KEYCODE_SHIFT_LEFT', key)
+                    else:
+                        self._adb(sandbox_id, 'shell', 'input', 'keyevent', key)
+                    continue
+            # adb re-joins argv into a shell command. The IME loses long strings.
+            self._adb(sandbox_id, 'shell', 'input', 'text', shlex.quote(chunk.replace(' ', '%s')))
 
     def _adb(
         self,

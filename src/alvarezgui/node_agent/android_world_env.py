@@ -13,6 +13,9 @@ import dataclasses
 import logging
 import os
 import subprocess
+import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 import time
 import xml.etree.ElementTree as ET
 from typing import Any, Callable
@@ -26,11 +29,35 @@ from android_world.task_evals.single import browser as browser_tasks
 from android_world.task_evals.single import clock as clock_tasks
 from android_world.task_evals.single import contacts as contacts_tasks
 from android_world.task_evals.single import system as system_tasks
+from android_world.task_evals.utils import user_data_generation
 import imageio_ffmpeg
 import pydub
 
 # Retro Music tasks write MP3s through pydub; worker hosts have no system ffmpeg, so use the static one.
 pydub.AudioSegment.converter = imageio_ffmpeg.get_ffmpeg_exe()
+
+# Upstream joins _TMP with a deterministic filename, then deletes it. Concurrent
+# initializations of the same task must not overwrite or unlink each other's files.
+_fixture_root = ContextVar('android_world_fixture_root', default=tempfile.gettempdir())
+
+
+class _FixtureRoot(os.PathLike):
+    def __fspath__(self) -> str:
+        return _fixture_root.get()
+
+
+user_data_generation._TMP = _FixtureRoot()
+
+
+@contextmanager
+def fixture_directory():
+    with tempfile.TemporaryDirectory(prefix='aw-fixtures-') as directory:
+        token = _fixture_root.set(directory)
+        try:
+            yield
+        finally:
+            _fixture_root.reset(token)
+
 
 # Markor keeps its notebook in Documents/markor, while upstream seeds and grades Documents/Markor.
 # On an emulator /sdcard is case-insensitive, so those are one directory; our sandbox storage is

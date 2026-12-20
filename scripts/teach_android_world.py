@@ -38,14 +38,15 @@ import warnings
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from alvarezgui import working_memory as wm
 from alvarezgui.config import Settings
-from alvarezgui.teacher_capture import matches_review, match_capture, note_flags
+from alvarezgui.teacher_capture import caret_change, matches_review, match_capture, note_flags, transcription_frame
 from alvarezgui.node_agent.android_tasks import default_instruction
 from alvarezgui.node_agent.android_world_tasks import runtime_for_task, validate_teacher_action
 from alvarezgui.node_agent.teacher_broker import TeacherLease
 from alvarezgui.node_agent.factory import runtime_from_settings
 from alvarezgui.node_agent.firecracker import FirecrackerAndroidRuntime
-from alvarezgui.node_agent.runtime import RuntimeOperationError
+from alvarezgui.node_agent.runtime import RuntimeOperationError, SandboxState
 
 
 def emit(**payload) -> None:
@@ -70,6 +71,36 @@ def observe(runtime, sandbox: str, attempts: int = 4, *, optional: bool = False)
                 return None
             time.sleep(2 * (attempt + 1))
     return None
+
+
+def _is_video_wait(line: str) -> bool:
+    try:
+        proposed = json.loads(line)
+    except json.JSONDecodeError:
+        return False
+    return (isinstance(proposed, dict) and 'intervention' not in proposed
+            and isinstance(proposed.get('action'), dict) and proposed['action'].get('type') == 'wait')
+
+
+def _freeze_video(runtime, sandbox, observation):
+    """Collect a fresh confirmation before freezing; VLC can jump on thaw."""
+    if observation.get('foreground_package') != 'org.videolan.vlc':
+        runtime.pause(sandbox)
+        return observation, None
+    first = Path(unquote(urlsplit(observation['image_uri']).path)).read_bytes()
+    if not transcription_frame(first):
+        runtime.pause(sandbox)
+        return observation, None
+    second = observe(runtime, sandbox, attempts=1)
+    if second is None:
+        return None, None
+    runtime.pause(sandbox)
+    current = Path(unquote(urlsplit(second['image_uri']).path)).read_bytes()
+    if (second.get('foreground_package') == 'org.videolan.vlc'
+            and match_capture('MarkorTranscribeVideo', first, current, {'type': 'wait'}, intervention=False,
+                              foreground_package='org.videolan.vlc') in ('exact', 'vlc_transcription')):
+        return observation, second
+    return second, None  # A changed word must be shown to the teacher.
 
 
 def _rewrite_log(log: Path, rows: list[dict]) -> None:
@@ -136,7 +167,11 @@ def main(args) -> int:
             ([json.dumps({"thought": r.get("thought", ""), "action": json.loads(r["conversations"][1]["content"])})]
              + (["mistake"] if r.get("mistake") else []))
             for r in replay)
+        memory = {}
         looked = None
+        video_paused = False
+        frozen_pair = None
+        freeze_video = args.task == 'MarkorTranscribeVideo' and getattr(args, 'require_capture', False)
         for line in itertools.chain(replayed, commands):
             line = line.strip()
             if not line or line.startswith("#"):
@@ -159,10 +194,27 @@ def main(args) -> int:
                 time.sleep(3)  # Live steps had seconds between them; back-to-back replay taps land mid-transition.
             # Firecracker already retries each screen request four times. A wedged
             # guest needs a fresh sandbox, not another queue of screencap processes.
-            if emulator and line == 'look':
+            # Only a passive wait can start directly from a frozen, double-observed
+            # video. Resuming *before* committing the wait lets VLC catch up to
+            # wall time and drops the word the teacher has just read.
+            frozen_wait = _is_video_wait(line) if video_paused and frozen_pair else False
+            if video_paused and not frozen_wait:
+                runtime.resume(sandbox)
+                video_paused = False
+            if frozen_wait:
+                health = runtime.health(sandbox)
+                if not health.healthy or health.sandbox_id != sandbox or health.state != SandboxState.PAUSED:
+                    raise RuntimeOperationError('video sandbox no longer frozen')
+                observation = frozen_pair
+            elif emulator and line == 'look':
                 observation = runtime.look()  # Freeze guest while the teacher considers the proposal.
             else:
                 observation = observe(runtime, sandbox, attempts=2 if args.commands == Path('-') else 4)
+                if (freeze_video and line == 'look' and observation is not None
+                        and observation.get('foreground_package') in (None, 'org.videolan.vlc')):
+                    # Android's immersive-mode prompt can temporarily hide the resumed package.
+                    observation, frozen_pair = _freeze_video(runtime, sandbox, observation)
+                    video_paused = observation is not None
             if observation is None:
                 continue  # No screenshot, so no row to record; the teacher can look again.
             source = urlsplit(observation["image_uri"])
@@ -177,6 +229,7 @@ def main(args) -> int:
             except json.JSONDecodeError as exc:
                 emit(event="bad_json", error=str(exc), frame=str(frame))
                 continue
+            update = None
             thought = ""
             intervention = capture = None
             viewed, looked = looked, None  # A look authorizes at most one proposal.
@@ -185,11 +238,18 @@ def main(args) -> int:
                 emit(event='stale_frame', step=len(rows))
                 continue
             if isinstance(action, dict) and "action" in action:
+                if 'memory' in action or 'memory_update' in action:
+                    if not bound or action.get('memory') != memory or not isinstance(action.get('memory_update'), dict):
+                        emit(event='stale_frame', step=len(rows))
+                        continue
+                    update = action['memory_update']
                 intervention = action.get("intervention")
                 expected = action.get('input_sha256')
                 thought, action = action.get("thought", ""), action["action"]
             try:
                 action = validate_teacher_action(action, instruction)
+                if update is not None:
+                    next_memory = wm.apply(memory, update)
                 if bound or intervention is not None:
                     original = (out / 'look.png').read_bytes() if viewed else b''
                     digest = hashlib.sha256(original).hexdigest()
@@ -202,10 +262,14 @@ def main(args) -> int:
                     current = frame.read_bytes()
                     # A text caret may blink during inference. Retry observations only;
                     # never resend the proposed input or ignore changed text pixels.
-                    retry_caret = args.task in {'MarkorAddNoteHeader', 'MarkorChangeNoteContent', 'SystemCopyToClipboard',
-                                                 'SimpleSmsSend', 'SimpleSmsReply', 'SimpleSmsReplyMostRecent',
-                                                 'SimpleSmsResend', 'SimpleSmsSendClipboardContent',
-                                                 'SimpleSmsSendReceivedAddress', 'MarkorCreateNoteAndSms'}
+                    # For ordinary Firecracker demonstrations retry a changing frame
+                    # (including blinking carets) without relaxing the pixel comparison.
+                    retry_caret = (not emulator and intervention is None and current != original
+                                   and caret_change(original, current)) or args.task in {
+                        'MarkorAddNoteHeader', 'MarkorChangeNoteContent', 'SystemCopyToClipboard',
+                        'SimpleSmsSend', 'SimpleSmsReply', 'SimpleSmsReplyMostRecent', 'SimpleSmsResend',
+                        'SimpleSmsSendClipboardContent', 'SimpleSmsSendReceivedAddress', 'MarkorCreateNoteAndSms',
+                    }
                     retries = 3 if retry_caret else 0
                     match = None
                     for attempt in range(retries + 1):
@@ -217,7 +281,8 @@ def main(args) -> int:
                             current = Path(unquote(urlsplit(observation['image_uri']).path)).read_bytes()
                         if observation.get('foreground_package') != viewed[2]:
                             break
-                        match = match_capture(args.task, original, current, action, intervention=intervention is not None)
+                        match = match_capture(args.task, original, current, action, intervention=intervention is not None,
+                                              foreground_package=observation.get('foreground_package'))
                         if match:
                             break
                     if not match:
@@ -226,6 +291,8 @@ def main(args) -> int:
                     execution_hash = hashlib.sha256(current).hexdigest()
                     capture = dict(step_id=len(rows), input_sha256=digest, execution_sha256=execution_hash,
                                    match=match, flags=note_flags(thought, action))
+                    if frozen_wait:
+                        capture['frozen_wait'] = True
                     if current != original:
                         frame.with_suffix('.execution.png').write_bytes(current)
                         if intervention is not None:
@@ -233,6 +300,10 @@ def main(args) -> int:
                     # The numbered file initially holds the FIRST execution capture.
                     # A retry may match the original exactly even when that file does not.
                     frame.write_bytes(original)
+                if frozen_wait:
+                    runtime.resume(sandbox)
+                    video_paused = False
+                    frozen_pair = None
                 result = runtime.execute(sandbox, action)
             except (RuntimeOperationError, ValueError) as exc:
                 # A transient adb failure, or an action the schema rejects (a coordinate outside 0..999),
@@ -254,11 +325,14 @@ def main(args) -> int:
                     {"role": "assistant", "content": json.dumps(action, separators=(",", ":"))},
                 ],
                 "reward": reward, "done": result["done"], "app_image": image, "thought": thought,
+                **({'memory': memory, 'memory_update': update} if update is not None else {}),
                 **({'capture': capture} if capture is not None else {}),
                 **({"intervention": intervention} if intervention is not None else {}),
                 # A correction: the recovery the teacher chose after marking the previous step wrong.
                 **({"corrects_step": rows[-1]["step_id"]} if rows and rows[-1].get("mistake") else {}),
             })
+            if update is not None and not reward.get('invalid_action'):
+                memory = next_memory
             if not is_replay:
                 with log.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(rows[-1], ensure_ascii=False) + "\n")

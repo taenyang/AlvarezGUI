@@ -20,7 +20,7 @@ from build_teacher_dataset import load
 from review_replay import inspect_steps, route_key
 from rsi_quality import _validate, raw_examples
 from rsi_replay import ReplayPool, load_pool
-from skill_curriculum import family, bucket
+from alvarezgui.skill_buckets import family, bucket
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = Path('/home/alvarez-datasets/teacher-clean-skills-v1')

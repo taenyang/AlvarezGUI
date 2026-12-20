@@ -36,7 +36,7 @@ final class ApiClient {
     }
 
     static JSONObject infer(String baseUrl, String token, String model, String instruction,
-                            String imageUri, List<JSONObject> history, int step) throws Exception {
+                            String imageUri, List<JSONObject> history, JSONObject memory, int step) throws Exception {
         String endpoint = validateBaseUrl(baseUrl) + "/api/v1/phone/infer";
         JSONObject payload = new JSONObject();
         payload.put("request_id", "phone-" + UUID.randomUUID());
@@ -44,12 +44,13 @@ final class ApiClient {
         payload.put("instruction", instruction);
         payload.put("image_uri", imageUri);
         payload.put("history", new JSONArray(history));
+        if (memory.length() > 0) payload.put("memory", memory);
         payload.put("temperature", 0);
         payload.put("seed", step - 1);
         payload.put("timeout_ms", TIMEOUT_MS);
-        JSONObject action = post(endpoint, token, payload).getJSONObject("action");
-        ActionParser.validate(action);
-        return action;
+        JSONObject result = post(endpoint, token, payload);
+        ActionParser.validate(result.getJSONObject("action"));
+        return result;
     }
 
     static void executeAction(String endpoint, String token, JSONObject action) throws Exception {

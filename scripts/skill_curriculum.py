@@ -15,6 +15,7 @@ from alvarezgui.policy_training import load_dataset
 from alvarezgui.rsi_policy import palette_selection
 from alvarezgui.trajectory import WINDOW, TrajectoryDataset, jsonl
 from alvarezgui.sft_plan import BUCKETS, make_plan
+from alvarezgui.skill_buckets import FAMILIES, bucket, family
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / 'var/candidate-v16-local-20261219'
@@ -25,68 +26,6 @@ HASHES = {
     'supervision.jsonl': 'fe32e1c7bba1ac02bdd618c9ed05903b8ffdccd85eb31627975f93f010b47438',
     'skills.jsonl': 'f9ca08e399bcb6047672f2af96f3917574b6e84eed770f36a179947c963c7057',
 }
-
-# Task families describe what a demonstration exercises, not empirical success rates.
-FAMILIES = {
-    'cross_app': {'ExpenseAddMultipleFromGallery', 'ExpenseAddMultipleFromMarkor', 'MarkorTranscribeReceipt',
-                  'MarkorCreateNoteAndSms', 'TurnOnWifiAndOpenApp'},
-    'messaging': {'SimpleSmsSend', 'SimpleSmsReply', 'SimpleSmsReplyMostRecent'},
-    'message_transfer': {'SimpleSmsResend', 'SimpleSmsSendClipboardContent', 'SimpleSmsSendReceivedAddress'},
-    'radio_sequence': {'TurnOffWifiAndTurnOnBluetooth'},
-    'ordered_objects': {'VlcCreateTwoPlaylists', 'VlcCreatePlaylist', 'MarkorMergeNotes', 'OsmAndTrack',
-                        'RetroCreatePlaylist', 'RetroPlayingQueue', 'RetroSavePlaylist'},
-    'multi_object': {'ExpenseAddMultiple', 'ExpenseDeleteMultiple', 'ExpenseDeleteMultiple2',
-                     'RecipeDeleteMultipleRecipes', 'RecipeDeleteMultipleRecipesWithNoise', 'MarkorDeleteAllNotes'},
-    'constraint_filter': {'RecipeDeleteMultipleRecipesWithConstraint', 'ExpenseDeleteDuplicates',
-                          'ExpenseDeleteDuplicates2', 'RecipeDeleteDuplicateRecipes', 'RecipeDeleteDuplicateRecipes2',
-                          'MarkorDeleteNewestNote', 'RetroPlaylistDuration'},
-    'aggregate': {'SportsTrackerLongestDistanceActivity', 'SportsTrackerTotalDistanceForCategoryOverInterval',
-                  'SportsTrackerTotalDurationForCategoryThisWeek', 'SportsTrackerActivitiesCountForWeek',
-                  'NotesMeetingAttendeeCount', 'NotesRecipeIngredientCount', 'NotesTodoItemCount'},
-    'spatial': {'BrowserDraw', 'BrowserMaze', 'SimpleDrawProCreateDrawing', 'OsmAndFavorite', 'OsmAndMarker'},
-    'file_editing': {'FilesDeleteFile', 'MarkorCreateFolder', 'MarkorCreateNote', 'MarkorDeleteNote',
-                     'MarkorEditNote', 'MarkorMoveNote', 'MarkorChangeNoteContent', 'SaveCopyOfReceiptTaskEval'},
-    'form_entry': {'ContactsNewContactDraft', 'ExpenseAddSingle', 'RecipeAddSingleRecipe', 'ClockTimerEntry'},
-    'single_delete': {'ExpenseDeleteSingle', 'RecipeDeleteSingleRecipe', 'RecipeDeleteSingleWithRecipeWithNoise'},
-    'device_control': {'SystemBluetoothTurnOn', 'SystemBrightnessMax', 'SystemBrightnessMin', 'SystemWifiTurnOn',
-                       'SystemWifiTurnOff', 'SystemBluetoothTurnOff', 'CameraTakePhoto', 'CameraTakeVideo', 'OpenAppTaskEval',
-                       'AudioRecorderRecordAudio', 'AudioRecorderRecordAudioWithFileName', 'SystemCopyToClipboard'},
-    'lookup': {'NotesIsTodo', 'SportsTrackerActivityDuration', 'SportsTrackerActivitiesOnDate'},
-}
-COMPOSITE = {'cross_app', 'ordered_objects', 'multi_object', 'constraint_filter', 'aggregate',
-             'message_transfer', 'radio_sequence'}
-
-
-def family(task):
-    for name, members in FAMILIES.items():
-        if task in members:
-            return name
-    if task.startswith(('SimpleCalendar', 'Tasks')):
-        return 'calendar_and_tasks'
-    raise ValueError(f'unclassified task: {task}')
-
-
-def bucket(task, action, tags, recovery):
-    """Exactly one sampling bucket, with separate non-exclusive skill tags."""
-    if recovery:
-        return 'recovery', 'anchored_recovery'
-    kind = action['type']
-    if kind in ('home', 'wait', 'enter', 'back'):
-        return 'basic', 'navigation_or_key'
-    if 'answer' in action:
-        return 'hard', 'grounded_answer'
-    if kind == 'terminate':
-        return 'standard', 'completion_check'
-    if kind == 'swipe' and 'spatial' not in tags:
-        return 'basic', 'list_gesture'
-    if COMPOSITE.intersection(tags):
-        return 'hard', 'composite_task'
-    if task in {'MarkorChangeNoteContent', 'SimpleCalendarAddRepeatingEvent', 'BrowserDraw', 'BrowserMaze'}:
-        return 'hard', 'precision_or_sequence'
-    if kind == 'tap' and 'device_control' in tags:
-        return 'basic', 'device_control'
-    return 'standard', 'business_operation'
-
 
 def visible_effect(root, task, step, following):
     """A change is corroboration, not proof. Ignore clock-only differences."""

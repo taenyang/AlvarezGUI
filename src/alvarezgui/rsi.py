@@ -22,6 +22,7 @@ from psycopg.types.json import Json
 from alvarezgui.node_agent.android_world_tasks import (
     DOCKER_TASKS, NOOP_EVAL_TASKS, TASK_SETS, official_max_steps, parse_app_image, runtime_for_task,
 )
+from alvarezgui import working_memory as wm
 from alvarezgui.policy_output import invalid_policy_output
 from alvarezgui.registry import RecipeRef, RegistryStore
 from alvarezgui.rsi_policy import ASSEMBLE, POLICY, STAGES
@@ -57,6 +58,12 @@ def compatible_stage(report: dict, stage: str) -> bool:
     versions = report.get("stage_versions")
     if versions is None and (report.get("policy") or report.get("policy_version")) in {"teacher-data-policy-v7", "teacher-data-policy-v8"}:
         versions = {"record": 7}
+    # v8 logs include the evidence required to refund stale frames on resume.
+    if report.get('output_format', 'thought-action-v1') == 'thought-action-v1':
+        if stage == 'record' and (versions or {}).get(stage) in (8, 9):
+            return True
+        if stage == 'assemble' and (versions or {}).get(stage) == 19:
+            return True
     return (versions or {}).get(stage) == STAGE_VERSIONS[stage]
 
 
@@ -207,9 +214,10 @@ def compare(base: list[dict], new: list[dict], targets: list[str] | None = None,
     collapses = sorted(t for t in old_tasks if base_tasks[t]["ok"] == len(slots) and not new_tasks[t]["ok"])
     reasons = list(errors)
     protection = []
-    invalid = bool(errors) or dropped_rate > GATE3["max_dropped_task_rate"] or not full
-    if dropped_rate > GATE3["max_dropped_task_rate"] or not full:
-        reasons.append(f"剔除率 {dropped_rate:.0%} > {GATE3['max_dropped_task_rate']:.0%}，本次评测无效，需重跑")
+    limit = GATE3['daily_max_dropped_task_rate' if daily else 'max_dropped_task_rate']
+    invalid = bool(errors) or dropped_rate > limit or not full
+    if dropped_rate > limit or not full:
+        reasons.append(f"{len(dropped)}/{len(names)} 题缺少完整判分（允许剔除 {limit:.0%}），本次评测无效，需补评或整对重跑")
     elif not invalid:
         if down - up >= GATE3["regression_task_margin"]:
             reasons.append(f"退化：掉 {down} 题 − 涨 {up} 题 ≥ {GATE3['regression_task_margin']}")
@@ -329,6 +337,10 @@ def validate_recording(connection, row: dict) -> None:
     diagnosis = row.get("diagnosis", {})
     if diagnosis.get("policy_version") and not compatible_stage(diagnosis, "record"):
         raise ValueError("录制规程已变化，需要按当前策略重新诊断")
+    fmt = diagnosis.get('output_format', 'thought-action-v1')
+    if (fmt not in ('thought-action-v1', wm.FORMAT) or
+            (diagnosis.get('recipe') and diagnosis['recipe']['config']['output_format'] != fmt)):
+        raise ValueError('本轮录制与训练协议不一致')
     if diagnosis.get("same_state"):
         from alvarezgui.rsi_correction import deployment
         deployment(connection, row["base_version"])
@@ -383,7 +395,7 @@ class RsiStore:
         if recipe is not None:
             config = RegistryStore(self.connection).recipe_config(recipe)
             if not config.rsi_compatible:
-                raise ValueError("RSI 配方必须使用 LoRA、开启视觉 merger 并选择 thought-action-v1")
+                raise ValueError("RSI 配方必须使用 LoRA、开启视觉 merger 并选择 Android thought 或 memory 协议")
             snapshot = {**recipe.model_dump(), "config": config.model_dump(mode="json")}
         # Any base may be chosen; a non-champion base is an experiment round and the verdict never promotes it.
         parent = self.champion(lock=True)
@@ -394,6 +406,12 @@ class RsiStore:
         diagnosis = {"policy_version": POLICY["version"], "stage_versions": STAGE_VERSIONS, "champion": parent, "buckets": buckets, "trials": len(trials),
                      "same_state": same_state, "protection_history": self.protection_history(base_version),
                      "infra": sum(t["state"] == "infra" for t in trials)}
+        diagnosis['output_format'] = snapshot['config']['output_format'] if snapshot else wm.FORMAT
+        if same_state:
+            row = self.connection.execute("SELECT metrics->>'output_format' AS fmt FROM model_versions WHERE version = %s",
+                                          (base_version,)).fetchone()
+            if row and row.get('fmt') and row['fmt'] != diagnosis['output_format']:
+                raise ValueError('同状态纠错要求底座和录制协议一致；请选择对应配方或关闭同状态纠错')
         if snapshot:
             diagnosis["recipe"] = snapshot
         round_id = f"rsi_{uuid.uuid4().hex[:16]}"

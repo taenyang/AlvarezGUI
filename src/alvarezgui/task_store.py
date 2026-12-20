@@ -366,6 +366,8 @@ class TaskStore:
                 SELECT t.task_id, t.task_type, t.instruction, t.app_image, t.policy_version,
                        t.max_steps, t.current_step, t.status, t.temperature, t.seed,
                        t.eval_id, t.run_id,
+                       (SELECT s.model_output->'memory_after' FROM steps s
+                        WHERE s.episode_id = e.episode_id AND s.step_id = t.current_step - 1) AS memory,
                        t.runtime_backend, e.episode_id, e.status AS episode_status,
                        e.actual_runtime_backend,
                        COALESCE(me.endpoint, ev.model_endpoint, r.model_endpoint, d.endpoint) AS model_endpoint,

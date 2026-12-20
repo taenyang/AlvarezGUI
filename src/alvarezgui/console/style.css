@@ -306,8 +306,43 @@ textarea { width: 100%; min-height: 70px; resize: vertical; }
 .form label { display: flex; flex-direction: column; gap: 5px; color: var(--text-secondary); font-size: 13px; }
 .form label[hidden] { display: none; }
 .form .wide { grid-column: 1 / -1; }
-.form .recipe-controls label { min-width: 0; max-width: 100%; }
-.form .recipe-controls .hint { overflow-wrap: anywhere; }
+/* Separate run-only choices from the reusable SFT configuration. */
+.training-form, .rsi-setup { min-width: 0; overflow-wrap: anywhere; }
+.training-form [hidden] { display: none !important; }
+.training-form > section, .training-form > details, .rsi-setup > section {
+  padding: 15px 0; border-top: 1px solid var(--border);
+}
+.rsi-setup > section:first-child { border-top: none; padding-top: 0; }
+.settings-group > h3 { margin: 0 0 12px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.settings-group > h3 .hint { color: var(--series-1); font-weight: 500; }
+.settings-group > .form, .training-form .sft-plan > .form {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); align-items: start;
+}
+.rsi-setup > .settings-group > .form, .training-form > section:first-child > .form {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr));
+}
+.settings-group .form > *, .training-form .form > *, .recipe-controls .row > * { min-width: 0; }
+.settings-group .form :is(input,select), .training-form :is(input,select) { min-width: 0; width: 100%; }
+.training-form .recipe-controls { padding: 14px; border-radius: 8px; background: var(--page-raised); border: 1px solid var(--border); }
+.recipe-controls .row { align-items: end; gap: 9px; }
+.recipe-controls label { display: grid; gap: 5px; font-size: 13px; color: var(--text-secondary); flex: 1 1 300px; }
+.recipe-controls button { min-height: 34px; }
+.recipe-controls .hint:not(:empty), .recipe-overview p { display: block; margin: 6px 0 0; }
+.training-form > .run-submit { justify-content: flex-end; border-top: 1px solid var(--border); padding-top: 14px; }
+.sft-plan > summary, .recipe-only > summary { font-weight: 600; color: var(--series-1); }
+.sft-plan .plan-presets { margin-top: 12px; }
+.sft-plan .stage-row + button { margin-top: 10px; }
+.recipe-only { margin-top: 12px; }
+.recipe-overview { background: var(--surface-2); border-radius: 8px; padding: 12px 14px; }
+.recipe-overview dl { margin: 0; display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); }
+.recipe-overview dt { color: var(--text-muted); font-size: 12px; }
+.recipe-overview dd { margin: 3px 0 0; color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.recipe-overview details, .recipe-overview details dl { margin-top: 10px; }
+.recipe-overview summary { font-size: 12px; }
+@media (min-width: 1120px) {
+  .training-form > .settings-group > .form { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .training-form > .settings-group:first-child > .form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .sft-plan { min-width: 0; }
 .sft-plan > .form, .sft-plan > button, .sft-plan .stage-row { margin-top: 12px; }
 .sft-plan .stage-row { display: grid; grid-template-columns: repeat(auto-fit,minmax(94px,1fr)); gap: 10px; align-items: end; padding: 12px; border: 1px solid var(--border); border-radius: 8px; }

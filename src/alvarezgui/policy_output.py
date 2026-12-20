@@ -6,18 +6,19 @@ import json
 import re
 from typing import Any
 
+from alvarezgui import working_memory as wm
 from alvarezgui.action import COORDINATE_SCALE, validate_action
 
 
-OUTPUT_FORMATS = ("action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1")
+OUTPUT_FORMATS = ("action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1", wm.FORMAT)
 # Each format fixes the prompt, the action space and the token budget. The desktop pair is the osworld
 # protocol: same JSON shape, but a Linux desktop's actions. Keeping them separate formats (not a flag)
 # means a checkpoint, its training rows and serving can never mix the two action spaces.
 FORMAT_ACTION_SPACES = {
-    "action-v1": "android", "thought-action-v1": "android",
+    "action-v1": "android", "thought-action-v1": "android", wm.FORMAT: "android",
     "desktop-action-v1": "desktop", "desktop-thought-action-v1": "desktop",
 }
-THOUGHT_FORMATS = frozenset({"thought-action-v1", "desktop-thought-action-v1"})
+THOUGHT_FORMATS = frozenset({"thought-action-v1", "desktop-thought-action-v1", wm.FORMAT})
 # A base model learns its format from the prompt, so serving picks one from the task's action space
 # and the checkpoint's family (thought or not).
 _FORMAT_FOR = {("android", False): "action-v1", ("android", True): "thought-action-v1",
@@ -90,8 +91,16 @@ POLICY_SUFFIXES = {
         "Never output a key named action, an action list, parentheses, Markdown, or text outside the JSON."
     ),
 }
+POLICY_SUFFIXES[wm.FORMAT] = (
+    'Coordinates are normalized integers 0..999 over the screenshot. Return exactly one JSON object, '
+    'starting with "thought" (at most 64 words describing observations and intended action), '
+    'then "memory_update", then one flat Android action. Example: '
+    '{"thought":"Open the folder.","memory_update":{},"type":"tap","x":300,"y":400}. '
+    'Actions: tap(x,y), long_press(x,y,duration_ms), swipe(x1,y1,x2,y2,duration_ms), text(text), '
+    'back, home, enter, wait(duration_ms), terminate(reason,optional answer). ' + wm.RULES
+)
 # A thought costs tokens before the action; action-v1 keeps its 128 so existing checkpoints are untouched.
-MAX_TOKENS = {"action-v1": 128, "thought-action-v1": 256,
+MAX_TOKENS = {wm.FORMAT: wm.OUTPUT_TOKENS, "action-v1": 128, "thought-action-v1": 256,
               "desktop-action-v1": 128, "desktop-thought-action-v1": 256}
 
 
@@ -169,7 +178,7 @@ def retry_hint(raw_output: str, output_format: str = "action-v1") -> str:
 
 def policy_instruction(instruction: str, output_format: str = "action-v1",
                        history: list[dict[str, Any]] | None = None, hint: str | None = None,
-                       history_outcomes: bool = False, *, base_model: bool = False) -> str:
+                       history_outcomes: bool = False, *, base_model: bool = False, memory: dict | None = None) -> str:
     """The exact user prompt: the task, then (if any) this episode's previous actions, then the schema.
 
     Without history and hint the prompt is unchanged, so checkpoints trained before them keep their prompts.
@@ -182,6 +191,8 @@ def policy_instruction(instruction: str, output_format: str = "action-v1",
         past = "Previous actions in this task, oldest first:\n" + "".join(
             f"{format_history_action(action, history_outcomes, FORMAT_ACTION_SPACES[output_format])}\n"
             for action in history)
+    if output_format == wm.FORMAT:
+        past += wm.rendered({} if memory is None else memory)
     suffix = POLICY_SUFFIXES[output_format]
     if base_model and FORMAT_ACTION_SPACES[output_format] == 'desktop':
         # Preserve the byte-exact protocol of training rows and existing checkpoints.
@@ -205,6 +216,11 @@ def policy_history_outcomes(policy: dict[str, Any]) -> bool:
 
 def history_steps(policy: dict[str, Any]) -> int:
     """How many previous actions a checkpoint was trained to see (0 for checkpoints that predate history)."""
+    if policy.get('output_format') == wm.FORMAT:
+        if (policy.get('history_steps') != wm.WINDOW or policy.get('max_tokens', wm.OUTPUT_TOKENS) != wm.OUTPUT_TOKENS
+                or policy.get('memory_tokens', wm.MEMORY_TOKENS) != wm.MEMORY_TOKENS
+                or policy.get('thought_max_words', wm.WORDS) != wm.WORDS or policy.get('history_outcomes')):
+            raise ValueError('incompatible memory policy configuration')
     steps = policy.get("history_steps", 0)
     if type(steps) is not int or not 0 <= steps <= MAX_HISTORY:
         raise ValueError("invalid checkpoint history_steps")
@@ -246,6 +262,11 @@ def parse_policy_output(raw_output: str, output_format: str = "action-v1") -> di
         action_value = {key: item for key, item in action_value.items() if key != "thought"}
     elif "thought" in action_value:
         raise ValueError(f"{output_format} does not allow a thought key")
+    if output_format == wm.FORMAT:
+        if len(thought.split()) > wm.WORDS:
+            raise ValueError('thought exceeds 64 words')
+        update = action_value.pop('memory_update', None)
+        wm.apply({}, update)
     action = validate_action(action_value, FORMAT_ACTION_SPACES[output_format])
     for key in ("x", "y", "x1", "y1", "x2", "y2", "duration_ms"):
         if key in action_value and type(action_value[key]) is not int:
@@ -254,4 +275,6 @@ def parse_policy_output(raw_output: str, output_format: str = "action-v1") -> di
             if not 0 <= action[key] < COORDINATE_SCALE:
                 raise ValueError(f"{key} is outside the normalized screen")
     # The thought rides along so the consumer can record it; the runtime ignores unknown keys.
+    if output_format == wm.FORMAT:
+        return {'thought': thought, 'memory_update': update, **action}
     return {**action, "thought": thought} if thought else action

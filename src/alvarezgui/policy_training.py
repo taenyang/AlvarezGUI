@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from alvarezgui import working_memory as wm
 from alvarezgui.action import COORDINATE_SPACE
 from alvarezgui.sft_plan import make_plan
 from alvarezgui.model_service import _read_image, token_entropies
@@ -36,8 +37,11 @@ def _action_boundary(content: str) -> int:
     if not content.startswith(prefix):
         raise DatasetValidationError('action_only requires compact thought-first JSON')
     thought, end = json.JSONDecoder().raw_decode(content, len(prefix))
+    memory_key = ',"memory_update":'
+    if content.startswith(memory_key, end):
+        _, end = json.JSONDecoder().raw_decode(content, end + len(memory_key))
     if not isinstance(thought, str) or not content.startswith(',"type":', end):
-        raise DatasetValidationError('action_only requires type immediately after thought')
+        raise DatasetValidationError('action_only requires type immediately after the thought/memory prefix')
     return end
 
 
@@ -53,10 +57,21 @@ def _validate_protocol(row: dict[str, Any], output_format: str, history_outcomes
     if not isinstance(prompt, str) or not prompt.strip():
         raise DatasetValidationError("final user prompt must be non-empty text")
     instruction = row.get("instruction")
+    if output_format == wm.FORMAT:
+        if (not instruction or len(turns) != 2 or not isinstance(row.get('memory'), dict) or history_outcomes
+                or row.get('history_steps') != wm.WINDOW or not isinstance(row.get('history'), list)
+                or not isinstance(row.get('episode_id'), str) or not row['episode_id']
+                or type(row.get('step_id')) is not int or row['step_id'] < 0
+                or len(row['history']) != min(wm.WINDOW, row['step_id'])
+                or (not row['step_id'] and row['memory'])):
+            raise DatasetValidationError('invalid v2 memory or history window')
+    elif 'memory' in row or 'memory_update' in row:
+        raise DatasetValidationError('memory fields require thought-memory-action-v2')
     if "instruction" in row:
         history = row.get("history", [])
         try:
-            expected = (policy_instruction(instruction, output_format, history, history_outcomes=history_outcomes)
+            expected = (policy_instruction(instruction, output_format, history, history_outcomes=history_outcomes,
+                                           memory=row.get("memory"))
                         if isinstance(instruction, str) and isinstance(history, list) else None)
         except ValueError:
             expected = None
@@ -67,13 +82,19 @@ def _validate_protocol(row: dict[str, Any], output_format: str, history_outcomes
     supervision = row.get('sft_supervision', 'full')
     if supervision not in ('full', 'action_only'):
         raise DatasetValidationError('sft_supervision must be full or action_only; never export pending/history_only')
-    if supervision == 'action_only' and (output_format != 'thought-action-v1' or row.get('invalid_output')):
-        raise DatasetValidationError('action_only requires valid thought-action-v1')
+    if supervision == 'action_only' and (output_format not in ('thought-action-v1', wm.FORMAT) or row.get('invalid_output')):
+        raise DatasetValidationError('action_only requires a valid Android thought protocol')
     if row.get("invalid_output") is True and isinstance(turns[-1].get("content"), str):
         return  # A rejected rollout output, trained only with its (negative) policy advantage.
     try:
-        parse_policy_output(turns[-1].get("content"), output_format)
+        parsed = parse_policy_output(turns[-1].get("content"), output_format)
+        if output_format == wm.FORMAT:
+            wm.apply(row['memory'], parsed['memory_update'])
+            if 'memory_update' in row and row['memory_update'] != parsed['memory_update']:
+                raise ValueError('inconsistent memory_update')
         if supervision == 'action_only':
+            if output_format == wm.FORMAT and list(json.loads(turns[-1]['content']))[:3] != ['thought', 'memory_update', 'type']:
+                raise ValueError('action_only requires thought and memory_update before type')
             _action_boundary(turns[-1]['content'])
     except (TypeError, ValueError) as exc:
         raise DatasetValidationError(f"assistant completion is not valid {output_format}: {exc}") from exc
@@ -163,8 +184,26 @@ def validate_rows(rows: list[dict[str, Any]], output_format: str,
         # their logprob must be trained as sampled, so a long thought is the reward's business, not a reject.
         if algorithm is not None and output_format in THOUGHT_FORMATS and algorithm not in POLICY_ALGORITHMS:
             thought = str(json.loads(row["conversations"][-1]["content"]).get("thought", ""))
-            if len(thought.split()) > THOUGHT_MAX_WORDS:
-                raise DatasetValidationError(f"row {row.get('id')!r} thought exceeds {THOUGHT_MAX_WORDS} words")
+            limit = wm.WORDS if output_format == wm.FORMAT else THOUGHT_MAX_WORDS
+            if len(thought.split()) > limit:
+                raise DatasetValidationError(f"row {row.get('id')!r} thought exceeds {limit} words")
+    if output_format == wm.FORMAT and algorithm not in POLICY_ALGORITHMS:
+        # Sampling order is independent of execution order. History-only steps
+        # may separate targets; their updates are checked by canonical export.
+        observed = {}
+        for row in rows:
+            key = row['episode_id'], row['step_id']
+            if key in observed:
+                raise DatasetValidationError('duplicate memory step')
+            observed[key] = row
+        for (eid, sid), row in observed.items():
+            previous = observed.get((eid, sid - 1))
+            if previous:
+                target = json.loads(previous['conversations'][-1]['content'])
+                if wm.apply(previous['memory'], target.pop('memory_update')) != row['memory']:
+                    raise DatasetValidationError('inconsistent episode memory transition')
+                if row['history'] != (previous['history'] + [target])[-wm.WINDOW:]:
+                    raise DatasetValidationError('inconsistent episode history transition')
     # The previous-action window the rows were built with; serving reads it back from policy_config.
     windows = {row.get("history_steps", 0) for row in rows}
     if len(windows) != 1:
@@ -380,6 +419,15 @@ def _masked_batch(
     if not torch.equal(batch.input_ids[:, :prompt_length], prompt.input_ids):
         # Loss masking assumes the chat template renders the prompt identically with and without the answer.
         raise ValueError(f"{family.name} chat template: the prompt is not a prefix of the full conversation")
+    if row.get('output_format') == wm.FORMAT and not row.get('invalid_output'):
+        try:
+            delta = json.loads(row['conversations'][-1]['content'])['memory_update']
+            wm.check_tokens(row['memory'], processor.tokenizer)
+            wm.check_tokens(wm.apply(row['memory'], delta), processor.tokenizer)
+        except ValueError as exc:
+            raise DatasetValidationError(str(exc)) from exc
+        if batch.input_ids.shape[-1] - prompt_length > wm.OUTPUT_TOKENS:
+            raise DatasetValidationError('memory completion exceeds 384 tokens')
     labels = batch.input_ids.clone()
     if row.get('sft_supervision') == 'action_only':
         prompt_length += _action_start(getattr(processor, 'tokenizer', None), row['conversations'][-1]['content'],
@@ -720,6 +768,7 @@ def train(
         "output_format": output_format,
         "coordinate_space": COORDINATE_SPACE,
         "max_tokens": POLICY_MAX_TOKENS[output_format],
+        **({'memory_tokens': wm.MEMORY_TOKENS, 'thought_max_words': wm.WORDS} if output_format == wm.FORMAT else {}),
         "finetuning_method": finetuning_method,
         "train_merger_mlp": train_merger_mlp,
         **top_layer_options,

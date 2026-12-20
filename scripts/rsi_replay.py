@@ -12,6 +12,7 @@ from audit_teacher_episodes import MAX_MISTAKES, NON_VISUAL, action
 from alvarezgui.h800_launcher import to_cfs
 from alvarezgui.node_agent.android_world_tasks import DOCKER_TASKS, EVAL_SEEDS, NOOP_EVAL_TASKS
 from alvarezgui.node_agent.android_world_tasks import official_max_steps, parse_app_image, runtime_for_task, TRAIN_SEEDS
+from alvarezgui import working_memory as wm
 from alvarezgui.policy_training import validate_rows
 from alvarezgui.rsi_policy import ASSEMBLE as CONFIG, excluded_seed
 
@@ -70,20 +71,24 @@ def _check(eid: str, rows: list[dict], mistakes: list[int] | None = None) -> str
             return "invalid raw history"
     elif last["step_id"] + 1 - len(rows) > MAX_MISTAKES or rows[0]["step_id"] < 0:
         return "missing steps"
+    fmt = rows[0].get('output_format')
+    if fmt not in ('thought-action-v1', wm.FORMAT):
+        return 'unsupported replay protocol'
+    window = wm.WINDOW if fmt == wm.FORMAT else 8
     seen = {}
     for row in rows:
         sid = row["step_id"]
         history = row.get("history", [])
-        if row.get("history_steps") != 8 or len(history) != min(8, sid):
+        if row.get("history_steps") != window or len(history) != min(window, sid):
             return "incomplete history"
         for i, prior in enumerate(history, sid - len(history)):
             if i in seen and prior != seen[i]:
                 return "inconsistent history"
         target = json.loads(row["conversations"][-1]["content"])
-        seen[sid] = target
+        seen[sid] = {k:v for k,v in target.items() if k != "memory_update"}
         if not row.get("source") or not target.get("thought") or (mistakes is None and NON_VISUAL.search(target["thought"])):
             return "missing source or non-visual thought"
-    validate_rows(rows, "thought-action-v1", algorithm="sft")
+    validate_rows(rows, fmt, algorithm="sft")
     if any(not image_path(r).is_file() for r in rows):
         return "missing image"
     return None
@@ -214,6 +219,7 @@ class ReplayPool:
 CLEAN_ROOTS = {
     'teacher-clean-skills-v1': '7313d7bf0f62cc53509285728936d818cb59dc53473e82322b71456119bd8854',
     'teacher-clean-skills-v2': '3c89e80a94021820a8a802a10f5f696882708a81477840f46d0a841d99a09fb9',
+    'teacher-clean-skills-memory-v1': '3b537609ec3b53c1f610c233ff1e5312743c7c0acb70f7115eb26de7e759159c',
 }
 
 

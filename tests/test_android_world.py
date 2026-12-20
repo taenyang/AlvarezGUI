@@ -385,6 +385,24 @@ class AndroidWorldTest(unittest.TestCase):
             android_world_env.AdbCommand(offline, 5, reconnect=lambda: reconnects.append(1)).execute_command(["root"])
         self.assertGreaterEqual(len(reconnects), 10)  # ~60 s of retries, not a fixed handful
 
+    def test_concurrent_fixture_writes_are_private_and_cleaned_up(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from alvarezgui.node_agent import android_world_env as aw
+        from android_world.task_evals.utils import user_data_generation as data
+        barrier = threading.Barrier(2)
+        def write(value):
+            with aw.fixture_directory():
+                path = Path(data.file_utils.convert_to_posix_path(data._TMP, 'same.mp3'))
+                path.write_text(value)
+                barrier.wait(timeout=5)
+                self.assertEqual(path.read_text(), value)
+                return path
+        with ThreadPoolExecutor(2) as pool:
+            paths = list(pool.map(write, ('a', 'b')))
+        self.assertNotEqual(*paths)
+        self.assertFalse(any(p.parent.exists() for p in paths))
+
     def test_runtime_grades_only_on_terminate_with_answer(self) -> None:
         from alvarezgui.node_agent.android import AndroidRuntime
         from alvarezgui.node_agent.android_tasks import resolve_android_task
@@ -407,6 +425,11 @@ class AndroidWorldTest(unittest.TestCase):
         runtime._adb.assert_called_with("s", "shell", "input", "keyevent", "3")
         runtime.execute("s", {"type": "text", "text": "Sleepytime Songs 865's"})
         runtime._adb.assert_called_with("s", "shell", "input", "text", "'Sleepytime%sSongs%s865'\"'\"'s'")
+        runtime._adb.reset_mock()
+        runtime.execute('s', {'type': 'text', 'text': 'Sauté onions'})
+        self.assertEqual([c.args[3:] for c in runtime._adb.call_args_list], [
+            ('text', 'Saut'), ('keycombination', 'KEYCODE_ALT_LEFT', 'KEYCODE_E'),
+            ('keyevent', 'KEYCODE_E'), ('text', '%sonions')])
         runtime._adb.reset_mock()
         runtime.execute("s", {"type": "text", "text": "x" * 120})
         self.assertEqual([c.args[4] for c in runtime._adb.call_args_list], ["x" * 50, "x" * 50, "x" * 20])

@@ -86,7 +86,7 @@ for sql in migrations/*.sql; do
 done
 ```
 
-确认所有文件执行成功再继续。现有数据库先备份并对照部署记录，**不要重放早期限制后端的 SQL**。仓库最新迁移为 [027_training_recipes.sql](migrations/027_training_recipes.sql)。`026` 是截图 GC 执行删除的前置条件；`027` 增加训练配方表和评测对照模型保护字段，**即使不使用配方，也要先迁移再启用新版训练 API**。迁移后同步更新控制面、Console、RSI 脚本与 H800 Launcher。
+确认所有文件执行成功再继续。现有数据库先备份并对照部署记录，**不要重放早期限制后端的 SQL**。仓库最新迁移为 [028_android_memory_protocol.sql](migrations/028_android_memory_protocol.sql)，扩展数据集和评测的输出协议；已有库只执行尚未应用的迁移。`026` 是截图 GC 执行删除的前置条件；`027` 增加训练配方表和评测对照模型保护字段，**即使不使用配方，也要先迁移再启用新版训练 API**。启用记忆协议前，同步更新控制面、Console、RSI 脚本、两种 Android Worker、H800 Launcher 和模型服务。
 
 ### 3. 启动并验收控制面
 
@@ -150,7 +150,7 @@ done
 
 ### RSI 迭代
 
-新建轮次时可选已保存的 SFT 配方（LoRA + 视觉 merger、`thought-action-v1`），不选则沿用 RSI 默认策略。建轮后固定所选版本；配方只影响训练，不改变底座对照和验收规则。
+新建轮次默认使用 `thought-memory-action-v2`，教师与学生都能看到最近 16 步和本任务的工作记忆。要沿用 `thought-action-v1`，选择对应的 LoRA + 视觉 merger 配方。建轮时固定录制和训练协议，恢复旧轮不会自动升级。配方不改变底座对照和验收规则。
 
 从完整模型的已结束评测中诊断 0/4 的操作题，核对缺失技能、录制条数和恢复要求。**点击开始录制后会自动构建数据集、提交训练、合并并评测**，不是只采集样本。教师在训练 seed 的新沙箱里操作，不直接拿评测轨迹当示范。默认 Firecracker 4 题、Emulator 2 题并发，同题串行。
 
@@ -162,7 +162,7 @@ done
 - **预算**：评测 API 缺省 `step_budget=fixed, max_steps=5`；控制台默认官方步数。`official` 仅对 AndroidWorld 使用 `int(10 × complexity)`（10–120 步），其他任务仍用请求中的 `max_steps`。不要混比旧固定 50 步和官方预算。
 - **分母**：`finished` 包括取消和基础设施 `error`，`scored` 排除两者，但包括 `invalid_output`、`max_steps` 和 `unsuccessful`。成功率是成功 trial / `scored`。`pass@k` 是有有效 trial 的题中至少成功一次的题占比；若有缺测要同时报覆盖，不能当作完整 k 次配对。
 - **终止**：AndroidWorld 通常在 `terminate` 时读任务分数，`total` 可有部分分，满分才成功。OSWorld 在最后一个合法动作耗尽预算时也判分。`graded`、`grading_coverage`、`mean_graded_reward` 与平台 `scored` 不是同一口径。
-- **两类重试**：队列评测的格式错误最多带提示重问 2 次，不执行猜测动作；RL 不带提示。基础设施错误按原槽位退避补跑，自动最多 6 次总尝试。修复后可手动重跑出错 trial，通用评测汇总按槽位取最后一次；RSI 另按完整可比题裁决。
+- **两类重试**：队列评测的格式错误最多带提示重问 2 次，不执行猜测动作；RL 不带提示。基础设施错误按原槽位退避补跑，自动最多 6 次总尝试。修复后可手动重跑出错 trial，通用评测汇总按槽位取最后一次；RSI 双模型正式验收必须补齐全部 928 个可计分 trial，缺一不可。
 
 ## API 示例
 
@@ -221,9 +221,11 @@ flowchart LR
     D --> G["SFT 续训与同场成对评测"]
 ```
 
-教师源文件、训练行和模型输出是三份不同的契约。`gui-trajectory-v2` 按 episode、步骤、同状态纠错和采样四张表保存证据；`android-sft-v1` 是导出的训练行；`thought-action-v1` 是模型输出格式。`mistake` 和学生前缀保留在历史中，不作为监督目标。原文录制不由另一个模型改写；历史视觉复核是独立的数据治理流程。
+教师源文件、训练行和模型输出是三份不同的契约。`gui-trajectory-v2` 按 episode、步骤、同状态纠错和采样四张表保存证据；`android-sft-v1` 是导出的训练行；`thought-action-v1` 和 `thought-memory-action-v2` 是不同的模型输出格式。`mistake` 和学生前缀保留在历史中，不作为监督目标。原文录制不由另一个模型改写；历史视觉复核是独立的数据治理流程。
 
-`teacher-clean-skills-v2` 是一个已发布示例，包含 97 题、461 条轨迹、4,754 个训练目标，其中 56 个只监督动作。它在 v1 上增加 14 道设备题的 222 个目标，**不是** 116 题评测集，也不是每轮 RSI 都会自动使用的数据。见 [SFT 计划](docs/sft.md#sft-训练计划与课程采样)。
+`teacher-clean-skills-v2` 是一个已发布示例，包含 97 题、461 条轨迹、4,754 个训练目标，其中 56 个只监督动作。它在 v1 上增加 14 道设备题的 222 个目标，**不是** 116 题评测集，也不是每轮 RSI 都会自动使用的数据。
+
+`teacher-clean-skills-memory-v1` 是同一批轨迹的[记忆版训练集](docs/sft.md#android-增量记忆协议)，不是新增的 4,754 条样本。训练时选择 `thought-memory-action-v2`，不要把两版拼接。要复现独立对照，见 [Memory 版与原版的同场对照](docs/sft.md#memory-版与原版的同场对照)。
 
 ## 策略优化算法
 

@@ -30,6 +30,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from alvarezgui.node_agent.android_world_tasks import validate_teacher_action
+from alvarezgui import working_memory as wm
 from alvarezgui.teacher_capture import verify_captures
 from alvarezgui.policy_output import MAX_HISTORY, THOUGHT_MAX_WORDS, parse_policy_output, policy_instruction
 
@@ -61,7 +62,7 @@ def load(teacher_dir: Path) -> dict[str, list[dict]]:
 
 
 def build(episodes: dict[str, list[dict]], steps: int, allow_unfinished: bool,
-          max_episode_steps: int | None = None, max_task_rows: int | None = None, *, preserve_thought: bool = False
+          max_episode_steps: int | None = None, max_task_rows: int | None = None, *, preserve_thought: bool = False, memory_protocol: bool = False
           ) -> tuple[list[dict], list[dict], dict]:
     if not 1 <= steps <= MAX_HISTORY:
         raise ValueError(f"--steps must be in 1..{MAX_HISTORY}")
@@ -69,7 +70,11 @@ def build(episodes: dict[str, list[dict]], steps: int, allow_unfinished: bool,
         raise ValueError("--max-episode-steps must be positive")
     if max_task_rows is not None and max_task_rows < 1:
         raise ValueError("--max-task-rows must be positive")
-    normalize = str if preserve_thought else fold
+    if memory_protocol and steps != wm.WINDOW:
+        raise ValueError('memory protocol requires 16 history steps')
+    fmt_thought = wm.FORMAT if memory_protocol else 'thought-action-v1'
+    word_limit = wm.WORDS if memory_protocol else THOUGHT_MAX_WORDS
+    normalize = str if preserve_thought or memory_protocol else fold
     action_rows: list[dict] = []
     thought_rows: list[dict] = []
     task_rows: defaultdict[str, int] = defaultdict(int)
@@ -107,7 +112,15 @@ def build(episodes: dict[str, list[dict]], steps: int, allow_unfinished: bool,
         # History spans every step that really happened, mistakes included: that is the screen state a
         # policy lands in after a wrong tap, and the reason the correction row is worth training on.
         actions = [json.loads(row["conversations"][-1]["content"]) for row in members]
+        memory = {}
         for index, row in enumerate(members):
+            before = memory
+            if memory_protocol:
+                if row.get('step_id') != index or row.get('memory') != before or not row.get('thought', '').strip():
+                    raise ValueError('missing or inconsistent recorded memory')
+                memory = wm.apply(before, row.get('memory_update'))
+            elif 'memory_update' in row or 'memory' in row:
+                raise ValueError('memory rows cannot be exported as v1')
             if not supervised(row):
                 continue
             if row.get("corrects_step") is not None:
@@ -122,22 +135,25 @@ def build(episodes: dict[str, list[dict]], steps: int, allow_unfinished: bool,
             rich = [{**actions[i], **({"thought": normalize(members[i]["thought"].strip())}
                                       if (members[i].get("thought") or "").strip() else {})} for i in window]
             thought = normalize((row.get("thought") or "").strip())
-            if len(thought.split()) > THOUGHT_MAX_WORDS:  # The prompt promises a short thought; so must the targets.
-                raise ValueError(f"{row['id']}: thought exceeds {THOUGHT_MAX_WORDS} words")
+            if len(thought.split()) > word_limit:  # The prompt promises a short thought; so must the targets.
+                raise ValueError(f"{row['id']}: thought exceeds {word_limit} words")
             for out, fmt, history, content in (
                 (action_rows, "action-v1", plain, actions[index]),
-                (thought_rows, "thought-action-v1", rich, {"thought": thought, **actions[index]} if thought else None),
+                (thought_rows, fmt_thought, rich, {"thought": thought,
+                    **({'memory_update': row['memory_update']} if memory_protocol else {}),
+                    **actions[index]} if thought else None),
             ):
                 if content is None:
                     continue
                 text = json.dumps(content, separators=(",", ":"), ensure_ascii=False)
                 parse_policy_output(text, fmt)  # Never write a row serving would reject.
-                out.append({key: value for key, value in row.items() if key not in ("mistake", "corrects_step", "intervention", "capture", "sft_weight", "foreground_package", "episode_uid")}
+                out.append({key: value for key, value in row.items() if key not in ("mistake", "corrects_step", "intervention", "capture", "sft_weight", "foreground_package", "episode_uid", "memory", "memory_update")}
                            | {"output_format": fmt, "instruction": instruction, "history": history,
-                              **({"thought": thought} if fmt == "thought-action-v1" else {}),
+                              **({"thought": thought} if fmt == fmt_thought else {}),
+                              **({'memory': before} if fmt == wm.FORMAT else {}),
                               "history_steps": steps,
                               "conversations": [
-                                  {"role": "user", "content": policy_instruction(instruction, fmt, history)},
+                                  {"role": "user", "content": policy_instruction(instruction, fmt, history, memory=before)},
                                   {"role": "assistant", "content": text}]})
 
     report["target_rows"] = len(action_rows)
@@ -176,7 +192,8 @@ def main() -> None:
     parser.add_argument("teacher_dir", type=Path)
     parser.add_argument("out_dir", type=Path)
     parser.add_argument("--name", default="teacher-v2")
-    parser.add_argument("--steps", type=int, default=8)
+    parser.add_argument("--steps", type=int)
+    parser.add_argument('--memory', action='store_true', help='export recorded v2 memory with 16 steps')
     parser.add_argument("--allow-unfinished", action="store_true",
                         help="keep episodes that do not end in terminate (they teach stopping halfway)")
     parser.add_argument("--max-episode-steps", type=int,
@@ -189,9 +206,12 @@ def main() -> None:
     parser.add_argument("--source", required=True, help="teacher that recorded these traces, e.g. opus-teacher")
     args = parser.parse_args()
     action_rows, thought_rows, report = build(
-        load(args.teacher_dir), args.steps, args.allow_unfinished,
+        load(args.teacher_dir), args.steps if args.steps is not None else (wm.WINDOW if args.memory else 8),
+        args.allow_unfinished, memory_protocol=args.memory,
         max_episode_steps=args.max_episode_steps, max_task_rows=args.max_task_rows,
     )
+    if args.memory:
+        action_rows = []
     publish(action_rows + thought_rows, args.images, args.source)
     for suffix, out in (("action", action_rows), ("thought", thought_rows)):
         if not out:

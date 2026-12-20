@@ -78,7 +78,7 @@ class ModelVersionRequest(BaseModel):
 
 
 ANDROID_SFT_SCHEMA = "android-sft-v1"
-OutputFormat = Literal["action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1"]
+OutputFormat = Literal["action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1", "thought-memory-action-v2"]
 
 
 class DatasetRequest(BaseModel):
@@ -137,7 +137,7 @@ class SFTRecipeConfig(BaseModel):
 
     @property
     def rsi_compatible(self) -> bool:
-        return self.finetuning_method == "lora" and self.train_merger_mlp and self.output_format == "thought-action-v1"
+        return self.finetuning_method == "lora" and self.train_merger_mlp and self.output_format in ("thought-action-v1", "thought-memory-action-v2")
 
 
 RecipeName = Annotated[str, Field(min_length=1, max_length=80, pattern=r"^[\p{L}\p{N}][\p{L}\p{N} ._-]*$")]
@@ -461,11 +461,15 @@ class RegistryStore:
             self.require_full_weights(versions)
             if request.algorithm == "sft" and request.config.finetuning_method == "lora":
                 self.continuation_adapter(request.base_model)  # Reject broken lineage before queuing.
-            if request.dataset_version is not None and self.connection.execute(
-                "SELECT 1 FROM datasets WHERE dataset_version = %s",
-                (request.dataset_version,),
-            ).fetchone() is None:
-                raise VersionNotFoundError("dataset version not found")
+            if request.dataset_version is not None:
+                dataset = self.connection.execute(
+                    "SELECT output_format FROM datasets WHERE dataset_version = %s", (request.dataset_version,),
+                ).fetchone()
+                if dataset is None:
+                    raise VersionNotFoundError("dataset version not found")
+                if (request.algorithm == 'sft' and dataset['output_format']
+                        and dataset['output_format'] != request.config.output_format):
+                    raise RegistryConflictError('dataset output_format does not match the training recipe')
             run_id = self._new_run_id(request)
             inserted = self.connection.execute(
                 """

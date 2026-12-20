@@ -119,7 +119,11 @@ class EmulatorPool:
                             self.active.add(slot)
                             return slot
                         if not self.starting and self.error and time.monotonic() < self.retry_at:
-                            raise RuntimeOperationError(self.error)
+                            # A single transient port allocation failure used to fail every
+                            # queued trial during cooldown. Wait for a fresh container instead.
+                            if ('driver failed programming external connectivity' not in self.error
+                                    or time.monotonic() >= deadline):
+                                raise RuntimeOperationError(self.error)
                     self.condition.wait(timeout=5)
             finally:
                 self.waiting -= 1

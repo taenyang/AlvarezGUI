@@ -7,12 +7,21 @@ import json
 import re
 from pathlib import Path
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageFilter
 
 # RGB fingerprint of the VLC Video toolbar (excluding status bar) in the
 # 1080x2400 pilot. A layout/theme change must fall back to strict matching.
 _VLC_TOOLBAR = '21ab632c235674623b6cb8222bcb61c71908d0bc5136b83765d08b6bc60d348e'
 _VLC_RING = (513, 299, 567, 352)
+_VLC_LOADING = (400, 1140, 680, 1260)
+# Four observed phases of the centered Loading... label, not arbitrary text.
+_VLC_LABELS = {
+    'afc782fdef72b874024da12e6d2af7174b4b12333a0d61cba03c97155b9b5b15',
+    'c3c24dfd406c62864701f0ed0d7271e7c8cf8e2cd14977926e5dcf2c20c4a0b3',
+    '566f4862113a2bfcc53cb172f9a040d7ef924f0343f5963e2349611b8879de2c',
+    '35bdddc0efa574486dc70fd6a68b47c09c006903c845bcccaaef86a724ec69c0',
+}
+_VLC_TASKS = {'VlcCreatePlaylist', 'VlcCreateTwoPlaylists'}
 
 
 def _loading_ring(image) -> bool:
@@ -34,12 +43,25 @@ def _loading_ring(image) -> bool:
     return orange >= 32
 
 
-def matches_review(task, original: bytes, current: bytes) -> bool:
+def caret_change(original: bytes, current: bytes) -> bool:
+    """A reason to re-observe, never permission to accept a changed frame."""
+    with Image.open(io.BytesIO(original)) as a, Image.open(io.BytesIO(current)) as b:
+        if a.size != (1080, 2400) or a.size != b.size or a.mode != b.mode:
+            return False
+        diff = ImageChops.difference(a, b)
+        diff.paste(0, (30, 14, 119, 49))
+        box = diff.getbbox(alpha_only=False)
+        return bool(box and box[2] - box[0] <= 6 and 20 <= box[3] - box[1] <= 180)
+
+
+def matches_review(task, original: bytes, current: bytes, *, ordinary=False) -> bool:
     """Only ignore verified display noise, never global pixel differences."""
     if original == current:
         return True
     if task not in {"MarkorChangeNoteContent", "MarkorAddNoteHeader", "SystemCopyToClipboard", "VlcCreateTwoPlaylists"}:
-        return False
+        if not ordinary or not task.startswith(('Markor', 'Recipe', 'Expense', 'SimpleCalendar', 'OsmAnd',
+                                                'Retro', 'Browser', 'VlcCreate')) or task == 'MarkorCreateNoteAndSms':
+            return False
     with Image.open(io.BytesIO(original)) as a, Image.open(io.BytesIO(current)) as b:
         if a.size != (1080, 2400) or b.size != a.size or a.mode != b.mode or a.mode not in ("RGB", "RGBA"):
             return False
@@ -49,9 +71,18 @@ def matches_review(task, original: bytes, current: bytes) -> bool:
         rect = diff.getbbox(alpha_only=False)
         if not rect:
             return True
-        if task != 'VlcCreateTwoPlaylists':
+        if task not in _VLC_TASKS:
             return False
         diff.paste(0, _VLC_RING)
+        if ordinary:
+            for box in ((539, 298, 542, 299), (539, 352, 542, 353)):
+                # Only the antialiased edge at the vertical extremes of the ring.
+                if all(im.getpixel((x, 0))[:3] in {(255, 255, 255), (255, 215, 194)}
+                       for im in (a.crop(box), b.crop(box)) for x in range(3)):
+                    diff.paste(0, box)
+            if all(hashlib.sha256(im.crop(_VLC_LOADING).convert('RGB').tobytes()).hexdigest() in _VLC_LABELS
+                   for im in (a, b)):
+                diff.paste(0, _VLC_LOADING)
         if diff.getbbox(alpha_only=False):
             return False
         # The toolbar is outside both masks and has already compared equal.
@@ -163,11 +194,123 @@ def _video_preview_only(original, current, action):
         return not diff.getbbox(alpha_only=False)
 
 
-def match_capture(task, original: bytes, current: bytes, action: dict, *, intervention: bool) -> str | None:
+_VLC_BROWSE_TOOLBAR = '09ef57c850267dd12fda32de5ac183e3ca9eabf2fdc8ef272eb563706d413442'
+_VLC_BROWSE_LABELS = {
+    'a01b6c6eb0d097e7fb2ef97570ea64af99e18b455a6f086b1b05432f47ab2e29',
+    'b577961813987a0eec4db35c9c2b066267917ec712292de13d158c2ada107ef7',
+    'c8811ddb25f8b256c19875fbfd4e4c16d09626ffad5a6dea9c3997dadf9694e8',
+    '51650a2e1df2d367e05ff2092b9e9ac3931b1b1dbe6ad7183e70d9eec5c7e6d8',
+}
+
+
+def _vlc_loading_dots(original, current, action):
+    # Only the known dots may change. Never mask a filename or a tap target.
+    x, y = action.get('x', -1), action.get('y', -1)
+    with Image.open(io.BytesIO(original)) as a, Image.open(io.BytesIO(current)) as b:
+        if a.size != (1080, 2400) or a.size != b.size or a.mode != b.mode or a.mode not in ('RGB', 'RGBA'):
+            return False
+        toolbar = hashlib.sha256(a.crop((0, 72, 1080, 280)).convert('RGB').tobytes()).hexdigest()
+        if toolbar == _VLC_BROWSE_TOOLBAR:
+            if action.get('type') != 'tap' or not (50 <= x <= 320 and 140 <= y <= 475):
+                return False
+            for top in (1380, 1364):  # Two measured toolbar insets.
+                if all(hashlib.sha256(im.crop((0, top, 1080, top + 95)).convert('RGB').tobytes()).hexdigest()
+                       in _VLC_BROWSE_LABELS for im in (a, b)):
+                    dots = (863, top + 55, 898, top + 62)
+                    break
+            else:
+                return False
+        elif toolbar == 'dff39de2addb778c30af11b5489018adc7333c55755aefad31e23133ab5eb61a':
+            if action.get('type') != 'wait' and not (action.get('type') == 'tap' and 875 <= y <= 950):
+                return False
+            if not all(hashlib.sha256(im.crop(_VLC_LOADING).convert('RGB').tobytes()).hexdigest() in _VLC_LABELS
+                       for im in (a, b)):
+                return False
+            dots = (617, 1214, 652, 1221)
+        else:
+            return False
+        diff = ImageChops.difference(a, b)
+        diff.paste(0, dots)
+        diff.paste(0, (30, 14, 119, 49))
+        return not diff.getbbox(alpha_only=False)
+
+
+def _transcription_prompt(original, current, action, package):
+    # VLC's first-play tips animate the bottom icons under the system prompt.
+    # Only allow dismissal, never a seek or a tap in the changing icon strip.
+    x, y = action.get('x', -1), action.get('y', -1)
+    with Image.open(io.BytesIO(original)) as a, Image.open(io.BytesIO(current)) as b:
+        if a.size != (1080, 2400) or a.size != b.size or a.mode != b.mode or a.mode not in ('RGB', 'RGBA'):
+            return False
+        if package in (None, 'org.videolan.vlc') and 800 <= x <= 920 and 185 <= y <= 235:
+            control = a.crop((0, 0, 1080, 551)).convert('RGB')
+            expected = 'c33a6f40e83aba7e07fa54312c07bde7cf85b4909a7957f9181ca57fba9b5fd0'
+        elif package == 'org.videolan.vlc' and 55 <= x <= 118 and 20 <= y <= 65:
+            # The white X is drawn on a translucent layer over the video.
+            control = a.crop((50, 50, 140, 140)).convert('L').point(lambda v: 255 if v >= 200 else 0)
+            expected = '696f653cfc00bd16878c2a413804c6d80c57e3da0a123a36d0e47e7318b3a591'
+        else:
+            return False
+        if hashlib.sha256(control.tobytes()).hexdigest() != expected:
+            return False
+        diff = ImageChops.difference(a, b)
+        diff.paste(0, (78, 2228, 1002, 2369))
+        return not diff.getbbox(alpha_only=False)
+
+
+def _transcription_mask(image):
+    # AndroidWorld renders yellow letters on fresh random noise in each 320x240
+    # video frame. Do not accept any player chrome, subtitles or changed black bars.
+    if image.size != (1080, 2400) or image.mode not in ('RGB', 'RGBA'):
+        return None
+    if image.mode == 'RGBA' and image.getextrema()[3] != (255, 255):
+        return None
+    rgb = image.convert('RGB')
+    if rgb.getbbox() != (0, 795, 1080, 1605):
+        return None
+    video = rgb.crop((0, 795, 1080, 1605)).resize((320, 240))
+    red, green, blue = video.split()
+    yellow = ImageChops.subtract(ImageChops.darker(red, green), blue)
+    core = yellow.point(lambda v: 255 if v > 155 else 0)
+    box = core.getbbox()
+    if not box or not (48 <= box[0] <= 58 and 93 <= box[1] <= 110 and 118 <= box[3] <= 131):
+        return None
+    if core.histogram()[255] < 100:
+        return None
+    # Allow one source pixel of compression noise along the stroke edges.
+    support = yellow.point(lambda v: 255 if v > 85 else 0).filter(ImageFilter.MaxFilter(3))
+    return core, support
+
+
+def transcription_frame(data: bytes) -> bool:
+    with Image.open(io.BytesIO(data)) as image:
+        return _transcription_mask(image) is not None
+
+
+def _same_transcription(original, current):
+    with Image.open(io.BytesIO(original)) as a, Image.open(io.BytesIO(current)) as b:
+        first, second = _transcription_mask(a), _transcription_mask(b)
+        return bool(first and second and a.mode == b.mode
+                    and not ImageChops.subtract(first[0], second[1]).getbbox()
+                    and not ImageChops.subtract(second[0], first[1]).getbbox())
+
+
+def match_capture(task, original: bytes, current: bytes, action: dict, *, intervention: bool,
+                  foreground_package: str | None = None) -> str | None:
     if original == current:
         return 'exact'
-    if matches_review(task, original, current):
+    if matches_review(task, original, current, ordinary=not intervention):
         return 'review_match'
+    if (not intervention and foreground_package == 'org.videolan.vlc'
+            and (task in _VLC_TASKS or task == 'MarkorTranscribeVideo')
+            and action.get('type') in ('tap', 'wait') and _vlc_loading_dots(original, current, action)):
+        return 'vlc_prompt' if task == 'MarkorTranscribeVideo' else 'vlc_loading_dots'
+    if not intervention and task == 'MarkorTranscribeVideo':
+        if (foreground_package == 'org.videolan.vlc' and action.get('type') == 'wait'
+                and _same_transcription(original, current)):
+            return 'vlc_transcription'
+        if action.get('type') == 'tap' and _transcription_prompt(original, current, action, foreground_package):
+            return 'vlc_prompt'
     if not intervention and task in ('SimpleSmsSend', 'MarkorCreateNoteAndSms', 'SimpleSmsReply',
                                      'SimpleSmsReplyMostRecent', 'SimpleSmsResend',
                                      'SimpleSmsSendClipboardContent', 'SimpleSmsSendReceivedAddress'):
@@ -241,9 +384,16 @@ def verify_captures(rows: list[dict]) -> None:
         task = row['episode_id'].rsplit(':', 1)[0]
         if 'wait_action_conflict' in note_flags(row.get('thought', ''), action) and (row.get('intervention') or {}).get('actor') != 'student':
             raise ValueError('teacher wait action conflicts with note')
-        match = match_capture(task, original, current, action, intervention='intervention' in row)
+        match = match_capture(task, original, current, action, intervention='intervention' in row,
+                              foreground_package=row.get('foreground_package'))
         if not match or match != meta.get('match'):
             raise ValueError('unverified execution frame change')
+        if meta.get('frozen_wait') and not (
+                task == 'MarkorTranscribeVideo' and row.get('runtime_backend') == 'firecracker'
+                and row.get('foreground_package') == 'org.videolan.vlc' and 'intervention' not in row
+                and action.get('type') == 'wait' and match in ('vlc_transcription', 'exact')
+                and transcription_frame(original)):
+            raise ValueError('unverified frozen video wait')
         if 'intervention' in row:
             review = row['intervention']
             if (review.get('frame_sha256') != meta['input_sha256'] or

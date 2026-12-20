@@ -103,6 +103,7 @@ public final class AgentAccessibilityService extends AccessibilityService {
     private void runAgent(int id, String baseUrl, String token, String model, String instruction, int maxSteps,
                           String actionUrl) {
         List<JSONObject> history = new ArrayList<>();
+        JSONObject memory = new JSONObject();
         try {
             sendStatus("任务将在 3 秒后开始，请切到目标应用");
             if (!sleep(3000, id)) return;
@@ -115,8 +116,9 @@ public final class AgentAccessibilityService extends AccessibilityService {
                 int width = frame.getWidth();
                 int height = frame.getHeight();
                 String imageUri = jpegDataUri(frame);
-                JSONObject action = ApiClient.infer(
-                        baseUrl, token, model, instruction, imageUri, history, step);
+                JSONObject result = ApiClient.infer(
+                        baseUrl, token, model, instruction, imageUri, history, memory, step);
+                JSONObject action = result.getJSONObject("action");
                 if (!active(id)) return;
                 String type = ActionParser.validate(action);
                 Log.i(TAG, "step " + step + " action=" + logSummary(action));
@@ -127,6 +129,7 @@ public final class AgentAccessibilityService extends AccessibilityService {
                     return;
                 }
                 execute(action, type, width, height, id, actionUrl, token);
+                if (result.has("memory_after")) memory = result.getJSONObject("memory_after");
                 history.add(new JSONObject(action.toString()));
                 if (history.size() > 16) history.remove(0);
                 if (!sleep(500, id)) return;

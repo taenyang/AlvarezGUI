@@ -19,6 +19,8 @@ Authorization: Bearer <ALVAREZ_PHONE_API_TOKEN>
 
 它只接受内联 PNG/JPEG，按模型版本查询已有 H800 endpoint；H800 内部 token 不下发到手机。未配置手机 token 时接口返回 503。
 
+使用 `thought-memory-action-v2` 模型时，需重新构建并安装支持记忆的 APK。每个任务从空记忆开始。服务端把更新后的 `memory_after` 与 `action` 分开返回，客户端在执行动作后将其作为下一步请求的 `memory`，不将记忆当作设备指令。旧模型仍按原协议工作。
+
 ## 2. 编译
 
 需要 JDK 17+ 和 Android SDK 33：
@@ -58,7 +60,7 @@ debug 包允许内网 HTTP；`assembleRelease` 生成的 release 包只允许 HT
 
 Firecracker 使用现有 guest NAT，将控制面端口转发到各 sandbox 的宿主地址，APK 访问 `192.168.250.1:<console_port>`。目前该入口只支持 Firecracker Device Lab，不支持 Docker Emulator。APK 模式的 Console 轮询会自动刷新画面。
 
-Redroid 对无障碍手势注入支持不完整，因此 sandbox 内 APK 的动作通过带手机 token 的 `/phone-agent/action` 接口委托现有 ADB runtime 执行，且不计入手动执行记录；物理手机仍使用本地无障碍手势。
+Firecracker 沙箱内 APK 的动作通过带手机 token 的 `/phone-agent/action` 接口委托现有 ADB runtime 执行，且不计入手动执行记录；物理手机仍使用本地无障碍手势。
 
 ## 当前边界
 

@@ -407,6 +407,34 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(step["reward"]["success"], True)
         self.assertTrue(step["done"])
 
+    def test_memory_commits_per_episode_and_never_reaches_the_device(self):
+        from alvarezgui import working_memory as wm
+        from alvarezgui.model import InferenceResponse
+        requests = []
+        def infer(request):
+            requests.append(request)
+            if request.history:
+                action = dict(type='terminate', reason='done', thought='Done.', memory_update={})
+            else:
+                action = dict(type='back', thought='Back.', memory_update={'set': {'count': '1'}})
+            return InferenceResponse(request_id=request.request_id, model_version=request.model_version,
+                                     raw_output=json.dumps(action), action=action, output_format=wm.FORMAT, latency_ms=1)
+        class Device(StubRuntime):
+            def execute(inner, sandbox_id, action):
+                self.assertNotIn('memory_update', action)
+                if action['type'] == 'back':
+                    return {'done': False, 'reward': {'total': 0, 'success': False}}
+                return super().execute(sandbox_id, action)
+        worker = self.consumer(Device(), Mock(infer=infer))
+        self.addCleanup(worker.close)
+        for _ in range(2):
+            created = self.create()
+            self.scheduler().run_once()
+            worker.run_once()
+            self.assertEqual(self.status(created['task_id'])['status'], 'SUCCEEDED')
+        self.assertEqual([r.memory for r in requests], [{}, {'count': '1'}, {}, {'count': '1'}])
+        self.assertNotIn('memory_update', requests[1].history[0])
+
     def test_model_wait_snapshot_restore_completes_episode(self) -> None:
         created = self.create()
         self.scheduler().run_once()

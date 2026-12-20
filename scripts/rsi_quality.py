@@ -10,6 +10,7 @@ from pathlib import Path
 from PIL import Image
 
 from alvarezgui.node_agent.android_world_tasks import DOCKER_TASKS, TRAIN_SEEDS, official_max_steps, validate_teacher_action
+from alvarezgui import working_memory as wm
 from alvarezgui.policy_training import validate_rows
 from alvarezgui.rsi import EVAL_NAMES
 from alvarezgui.rsi_correction import check_replacement, correction_type, state_digest
@@ -33,6 +34,8 @@ def _validate(eid: str, rows: list[dict], expected: tuple[str, str] | None = Non
             raise ValueError('missing Emulator capture or official device grade')
     if len(rows) > official_max_steps(task):
         raise ValueError(f"over budget: {len(rows)} > {official_max_steps(task)}")
+    memory_protocol = 'memory_update' in rows[0]
+    window = wm.WINDOW if memory_protocol else 8
     digest = hashlib.sha256()
     history = []
     correction = None
@@ -61,12 +64,12 @@ def _validate(eid: str, rows: list[dict], expected: tuple[str, str] | None = Non
         if expected and correction is None:
             if (not isinstance(meta, dict) or (meta.get("version"), meta.get("teacher")) != expected or
                     meta.get("frame_sha256") != frame_hash.hexdigest() or
-                    meta.get("state_sha256") != state_digest(eid, i, goal, history, data) or
+                    meta.get("state_sha256") != state_digest(eid, i, goal, history, data, memory=row.get("memory")) or
                     row.get("mistake")):
                 raise ValueError("missing or inconsistent same-state intervention")
             proposal = meta["proposal"]
             if meta["actor"] == "student":
-                if proposal != {**act, "thought": row["thought"]}:
+                if proposal != {**act, "thought": row["thought"], **({"memory_update": row["memory_update"]} if memory_protocol else {})}:
                     raise ValueError("student prefix does not match executed action")
             elif meta["actor"] == "correction" and isinstance(meta.get("evidence"), str) and meta["evidence"].strip():
                 check_replacement(proposal, act)
@@ -78,19 +81,21 @@ def _validate(eid: str, rows: list[dict], expected: tuple[str, str] | None = Non
             raise ValueError("unexpected intervention outside student prefix")
         history.append({**act, "thought": row["thought"]})
         digest.update(json.dumps([goal, act, row["thought"], bool(row.get("mistake"))], sort_keys=True).encode())
+        if memory_protocol:
+            digest.update(wm.encode(row['memory_update']).encode())
     if expected and correction is None:
         raise ValueError("no teacher intervention")
-    _, targets, _ = build({eid: rows}, 8, False, preserve_thought=True)
+    _, targets, _ = build({eid: rows}, window, False, preserve_thought=True, memory_protocol=memory_protocol)
     for target in targets:
         target.pop('sft_bucket', None)
         if rows[target['step_id']].get('corrects_step') is not None:
             target['sft_bucket'] = 'recovery'
     if correction is not None:
-        if not targets or targets[0]["step_id"] != correction or targets[0]["history"] != history[max(0, correction-8):correction]:
+        if not targets or targets[0]["step_id"] != correction or targets[0]["history"] != history[max(0, correction-window):correction]:
             raise ValueError("correction state not preserved in training input")
         targets[0]['sft_bucket'] = 'correction'
         targets[0]["sft_weight"] = ASSEMBLE["correction_weight"]
-    validate_rows(targets, "thought-action-v1", algorithm="sft")
+    validate_rows(targets, wm.FORMAT if memory_protocol else "thought-action-v1", algorithm="sft")
     return targets, digest.digest()
 
 

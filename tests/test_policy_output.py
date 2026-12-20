@@ -19,7 +19,7 @@ class PolicyOutputTest(unittest.TestCase):
         )
         self.assertEqual(policy_instruction("task"), expected)
         self.assertEqual(OUTPUT_FORMATS, ("action-v1", "thought-action-v1",
-                                          "desktop-action-v1", "desktop-thought-action-v1"))
+                                          "desktop-action-v1", "desktop-thought-action-v1", "thought-memory-action-v2"))
         with self.assertRaises(ValueError):
             policy_instruction("task", "unknown")
 

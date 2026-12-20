@@ -44,6 +44,7 @@ from alvarezgui.model import (
 )
 from alvarezgui.node_agent.android import AndroidRuntime
 from alvarezgui.node_agent.runtime import InvalidStateError, Runtime, RuntimeOperationError
+from alvarezgui import working_memory as wm
 from alvarezgui.policy_output import MAX_HISTORY, retry_hint
 
 # Same path-safe shape the android runtimes require (node_agent/android.py _validate_id).
@@ -596,6 +597,7 @@ class DeviceLab:
             if not image_uri:
                 raise RuntimeOperationError("no screenshot for this sandbox")
             history = list(session.history[-MAX_HISTORY:])
+            memory = next((s['memory_after'] for s in reversed(session.steps) if 'memory_after' in s), {})
             instruction = session.instruction
             model_version = session.model_version or ""
             temperature = session.temperature
@@ -604,7 +606,7 @@ class DeviceLab:
             model_version=model_version,
             instruction=instruction,
             image_uri=_data_uri(image_uri or ""),
-            history=history,
+            history=history, memory=memory,
             temperature=temperature,
             timeout_ms=int(self.settings.model_request_timeout_seconds * 1000),
         )
@@ -617,9 +619,13 @@ class DeviceLab:
                 request = request.model_copy(update={"hint": retry_hint(exc.raw_output, "action-v1")})
                 continue
             action = dict(response.action)
+            state = {}
+            if response.output_format == wm.FORMAT:
+                delta = action.pop('memory_update')
+                state = dict(memory_update=delta, memory_after=wm.apply(memory, delta))
             # A thought-action-v1 reply carries its reasoning; act() records it on the history (the
             # serving prompt a trained checkpoint expects) but never hands it to the runtime.
-            return action, {"raw_output": response.raw_output[:2000],
+            return action, {**state, "raw_output": response.raw_output[:2000],
                             "model_version": response.model_version, "latency_ms": response.latency_ms}
         raise AssertionError("unreachable")
 

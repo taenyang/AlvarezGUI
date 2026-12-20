@@ -1,0 +1,9 @@
+-- Schema and action space remain unchanged; the memory-capable protocol is opt-in per checkpoint.
+ALTER TABLE datasets DROP CONSTRAINT IF EXISTS datasets_output_format_check;
+ALTER TABLE datasets ADD CONSTRAINT datasets_output_format_check
+    CHECK (output_format IS NULL OR output_format IN
+           ('action-v1', 'thought-action-v1', 'desktop-action-v1', 'desktop-thought-action-v1', 'thought-memory-action-v2'));
+ALTER TABLE evaluations DROP CONSTRAINT IF EXISTS evaluations_output_format_check;
+ALTER TABLE evaluations ADD CONSTRAINT evaluations_output_format_check
+    CHECK (output_format IS NULL OR output_format IN
+           ('action-v1', 'thought-action-v1', 'desktop-action-v1', 'desktop-thought-action-v1', 'thought-memory-action-v2'));
