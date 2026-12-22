@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import time
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Annotated, Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
@@ -27,6 +28,30 @@ class InferenceRequest(BaseModel):
     # Which device the screenshot is from. A base model is prompted in that space's format; a fine-tuned
     # checkpoint must have been trained on it (serving refuses the mismatch instead of mis-acting).
     action_space: Literal["android", "desktop"] = "android"
+    trace_rollout: bool = False
+
+
+def rollout_input_digest(prompt: str, image: Any) -> str:
+    """Fingerprint the rendered user message and decoded RGB pixels before model-specific preprocessing."""
+    digest = hashlib.sha256(f'{image.size}:{prompt}'.encode())
+    digest.update(image.tobytes())
+    return digest.hexdigest()
+
+
+class RolloutTrace(BaseModel):
+    route_key: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+    input_digest: str = Field(pattern=r'^[0-9a-f]{64}$')
+    token_ids: list[Annotated[int, Field(strict=True, ge=0)]] = Field(min_length=1, max_length=4096)
+    logprobs: list[Annotated[float, Field(strict=True, le=0, allow_inf_nan=False)]] = Field(min_length=1, max_length=4096)
+
+    @classmethod
+    def parse_optional(cls, data: Any) -> RolloutTrace | None:
+        # Unavailable or malformed sampling metadata must not invalidate a usable action.
+        try:
+            trace = cls.model_validate(data)
+        except ValueError:
+            return None
+        return trace if len(trace.token_ids) == len(trace.logprobs) else None
 
 
 class InferenceResponse(BaseModel):
@@ -38,6 +63,8 @@ class InferenceResponse(BaseModel):
     output_format: Literal["action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1", "thought-memory-action-v2"] = "action-v1"
     # Mean per-token entropy (nats) of the distribution each output token was sampled from.
     entropy: float | None = Field(default=None, ge=0)
+    rollout_trace: RolloutTrace | None = None
+    memory_normalized: bool = False
 
 
 class ModelError(Exception):
@@ -58,8 +85,9 @@ class InferenceTimeoutError(ModelError):
 
 class InvalidActionOutputError(ModelError):
     def __init__(self, message: str, *, raw_output: str | None = None,
-                 output_format: str | None = None) -> None:
+                 output_format: str | None = None, rollout_trace: RolloutTrace | None = None) -> None:
         super().__init__(message)
+        self.rollout_trace = rollout_trace
         self.raw_output = raw_output
         self.output_format = output_format
 

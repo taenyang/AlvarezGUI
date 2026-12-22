@@ -86,7 +86,7 @@ for sql in migrations/*.sql; do
 done
 ```
 
-确认所有文件执行成功再继续。现有数据库先备份并对照部署记录，**不要重放早期限制后端的 SQL**。仓库最新迁移为 [028_android_memory_protocol.sql](migrations/028_android_memory_protocol.sql)，扩展数据集和评测的输出协议；已有库只执行尚未应用的迁移。`026` 是截图 GC 执行删除的前置条件；`027` 增加训练配方表和评测对照模型保护字段，**即使不使用配方，也要先迁移再启用新版训练 API**。启用记忆协议前，同步更新控制面、Console、RSI 脚本、两种 Android Worker、H800 Launcher 和模型服务。
+确认所有文件执行成功再继续。现有数据库先备份并对照部署记录，**不要重放早期限制后端的 SQL**。[028](migrations/028_android_memory_protocol.sql) 扩展数据集和评测的输出协议，最新迁移 [029](migrations/029_rsi_strategies.sql) 增加 RSI 策略版本表；已有库只执行尚未应用的迁移。`026` 是截图 GC 执行删除的前置条件；`027` 增加训练配方表和评测对照模型保护字段，**即使不使用配方，也要先迁移再启用新版训练 API**。启用记忆协议前，同步更新控制面、Console、RSI 脚本、两种 Android Worker、H800 Launcher 和模型服务。
 
 ### 3. 启动并验收控制面
 
@@ -140,6 +140,8 @@ done
 
 `RUNNING` 表示任务已认领，不代表已完成首个 batch。先看日志区分等待 GPU、拉镜像、加载权重、预处理和训练。SFT 看 loss、学习率、梯度与更新次数，RL 还要看有判分的组、熵、重复率和跳过轮数。点击 rollout 或 trial 查看轨迹，按 `run_id`、`eval_id`、`episode_id` 关联日志。详见 [SFT 监控排障](docs/sft.md#训练进度与指标排障) 和 [RL 失败模式](docs/rl.md#5-失败模式与排查)。
 
+**在线 RL 的 k3 监控**：在「训练实验 → 实验详情 → 指标监控」查看每轮 SGLang 采样与训练器复算的 logprob 偏差。支持的 Qwen MoE 模型可选「完整 MoE 路由回放（R³）」，默认关闭，要求专属 SGLang 服务、温度 1、微批量 1。k3 下降表示两端更一致，不能代替 AndroidWorld 成功率评测。见 [诊断与回放配置](docs/rl.md#采样与训练一致性诊断) 和 [Joint v1 配对复算结果](docs/rl.md#joint-v1-配对复算)。
+
 ### 真机实测与手机 Agent
 
 「真机实测」中的 Device Lab 直接在当前服务进程的 Runtime 建会话，不走调度队列。纯控制面不能代替远端 Worker 创建本地设备。可手工点击、拖动、输入，或让已上线模型操作并回看步骤。每个进程最多 4 个会话，重启不恢复，使用后主动销毁；会话不自动进入训练集。
@@ -149,6 +151,8 @@ done
 真实手机可安装 [Android Agent APK](android-agent/README.md)，通过无障碍服务操作，不需要 root 或连接 ADB。真实手机 API 需独立 `ALVAREZ_PHONE_API_TOKEN`（至少 32 字符，默认关闭）。在启用网络的 Firecracker 中还可安装 APK 做内网联调；APK 和 Console 模型控制不能同时接管设备。不要在未脱敏的个人设备上录制。
 
 ### RSI 迭代
+
+Console「06 · RSI 迭代」会自动选择当前基线和可用评测，预览题目数及计划示范数。直接点「新建一轮并诊断」，核对每题的技能与数量。仅在需要调整教师、回放、训练配方或查看验收门槛时展开「高级设置」。预览和保存不调用教师，诊断不启动录制或训练。
 
 新建轮次默认使用 `thought-memory-action-v2`，教师与学生都能看到最近 16 步和本任务的工作记忆。要沿用 `thought-action-v1`，选择对应的 LoRA + 视觉 merger 配方。建轮时固定录制和训练协议，恢复旧轮不会自动升级。配方不改变底座对照和验收规则。
 
@@ -203,7 +207,7 @@ api -H 'Content-Type: application/json' -H 'Idempotency-Key: paired-example-001'
 | 训练 | `/api/v1/training/runs/{run_id}`、其下 `/metrics`、`/rollouts` |
 | 评测 | `/api/v1/evaluations/{eval_id}` |
 | 数据 | `/api/v1/datasets/{version}/rows`、`/api/v1/datasets/{version}/qc` |
-| RSI | `/api/v1/rsi/champion`、`/api/v1/rsi/rounds/{round_id}` |
+| RSI | `/api/v1/rsi/champion`、`/api/v1/rsi/strategies`、`/api/v1/rsi/strategies/preview`、`/api/v1/rsi/rounds/{round_id}` |
 
 接口实现见 [app.py](src/alvarezgui/app.py) 和 [device_lab.py](src/alvarezgui/device_lab.py)。完成后 `unset CONSOLE_PASSWORD`。
 
@@ -280,6 +284,11 @@ flowchart LR
 .venv/bin/python -m pytest -q tests/test_server.py tests/test_firecracker.py \
   tests/test_emulator_pool.py tests/test_emulator_template.py tests/test_teacher_broker.py \
   tests/test_osworld_ready.py tests/test_osworld_settle.py tests/test_sft_plan.py
+
+# 在线 RL 与路由回放；-s 让常驻 worker 的文件描述符重定向测试直接接管输出
+.venv/bin/python -m pytest -qs tests/test_rollout_parity.py tests/test_route_replay.py \
+  tests/test_adaptive_sampling.py tests/test_flaky_pool.py tests/test_h800_pool.py \
+  tests/test_h800_launcher.py tests/test_train_worker.py tests/test_console.py::ConsolePureTest
 ```
 
 ## 相关文档

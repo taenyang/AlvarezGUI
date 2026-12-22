@@ -47,22 +47,19 @@ from rsi_guidance import (METHODS, check_guidance, failed_traces, guidance_promp
                           seed_plan)
 from rsi_quality import raw_examples  # noqa: E402
 from alvarezgui.registry import ANDROID_SFT_SCHEMA, RegistryStore, SFTRecipeConfig  # noqa: E402
-from alvarezgui.rsi import (EVAL_NAMES, GATE3, RECORD, STAGE_VERSIONS, RsiStore, compatible_stage,  # noqa: E402
+from alvarezgui.rsi import (EVAL_NAMES, GATE3, RECORD, STAGE_VERSIONS, RsiStore, check_round_contract, compatible_stage,  # noqa: E402
                             EVAL_TASKS, outdated_champion, validate_recording)
+from alvarezgui.rsi_strategy import DEFAULT_TRAINING, Strategy
 from alvarezgui.rsi_policy import ASSEMBLE, POLICY  # noqa: E402
-from rsi_replay import excluded_seed, load_pool  # noqa: E402
+from alvarezgui.rsi_replay import base_dataset, excluded_seed, load_pool  # noqa: E402
 from alvarezgui.h800_launcher import CFS_ROOT, cfs_checkpoint  # noqa: E402
 from alvarezgui.training_agent import ControlPlane  # noqa: E402
 
 DATA = Path("/home/alvarez-datasets")
 CFS = CFS_ROOT / "alvarez-data"
-PRIMARY = "gpt-6.3-astra"
-FALLBACK = "claude-opus-5-5"
-REPLAY_FRACTION = ASSEMBLE["replay_fraction"]
+PRIMARY, FALLBACK = Strategy().primary, Strategy().fallback
 MAX_BUDGET_RATIO = ASSEMBLE["max_budget_ratio"]
 SOURCE_BY_TEACHER = {"claude": "opus-teacher", "gpt": "gpt-teacher"}  # policy: one source per teacher
-SEED_TRIES_PER_TASK = RECORD["failed_seeds"]  # distinct seeds before a task is skipped
-ATTEMPTS_PER_SEED = RECORD["attempts_per_seed"]
 SANDBOX_RETRIES = 2  # fresh VMs per teacher attempt, not new seeds or model failures
 BENCH_TIMEOUT = 3 * 3600
 MAX_STEPS = 40  # floor for the teacher's budget; long tasks get more (teacher_steps)
@@ -70,9 +67,7 @@ MAX_TEACHER_STEPS = 150
 STEPS = ("diagnose", "record", "build", "train", "follow")
 ENDED = {"PROMOTED", "ROLLED_BACK", "CANCELED"}
 RECIPE = {
-    "finetuning_method": "lora", "train_merger_mlp": True, "output_format": wm.FORMAT,
-    "learning_rate": ASSEMBLE["learning_rate"], "epochs": ASSEMBLE["epochs"], "gradient_accumulation": 32, "batch_size": 1,
-    "cache_preprocessed": True, "gradient_checkpointing": True, "resume_every_updates": 10,
+    **DEFAULT_TRAINING.model_dump(),
     "eval_set": "android_world-eval", "eval_trials": GATE3["eval_trials"], "temperature": 0.0, "seed": 0,
     "eval_step_budget": "official",  # AndroidWorld's per-task budget, int(10 * complexity)
 }
@@ -320,7 +315,7 @@ def refund_stale_frames(state):
         return
     charged = Counter(a['seed'] for a in attempts if not a['infra'])
     for seed in list(state['failed_seeds']):
-        if stale[seed] and charged[seed] < ATTEMPTS_PER_SEED <= stale[seed] + charged[seed]:
+        if stale[seed] and charged[seed] < state.get("attempt_limit", RECORD["attempts_per_seed"]) <= stale[seed] + charged[seed]:
             state['failed_seeds'].remove(seed)
             state.setdefault('voided_seeds', {})[str(seed)] = (
                 f'画面失配 {stale[seed]} 次不扣教师配额，保留 {charged[seed]} 次真实尝试记录')
@@ -368,10 +363,26 @@ class Round:
             raise SystemExit(f"round {round_id} not found")
 
     @property
+    def strategy(self):
+        return (getattr(self, 'row', {}).get('diagnosis') or {}).get('strategy')
+
+    @property
+    def choices(self):
+        return self.strategy['config'] if self.strategy else {}
+
+    @property
+    def teachers(self):
+        return (self.choices.get('primary', PRIMARY), self.choices.get('fallback', getattr(self, 'fallback', FALLBACK)))
+
+    @property
     def output_format(self):
         # Old rounds lack the pin. Never reinterpret an in-progress v1 recording.
         diagnosis = self.row.get('diagnosis') or {}
         return diagnosis.get('output_format', 'thought-action-v1')
+
+    @property
+    def memory_profile(self):
+        return (self.row.get('diagnosis') or {}).get('memory_profile')
 
     def refresh(self) -> dict:
         if self.dry_run:
@@ -439,7 +450,7 @@ class Round:
                         parts = diagnose_parts(target["task"], [segment], lambda uri: artifacts.get(settings, uri))
                     except Exception as exc:
                         return target["task"], None, [f"missing frame: {exc}"]
-                    model, item, errors = ask_models((PRIMARY, FALLBACK), lambda m: to_content(m, parts), parse_gap)
+                    model, item, errors = ask_models(self.teachers, lambda m: to_content(m, parts), parse_gap)
                     if item is None:
                         return target["task"], None, errors
                     notes.append(item)
@@ -450,7 +461,7 @@ class Round:
                            "without seed-specific details, empty if none). Only require recovery for a relevant "
                            "safe reversible error, not slowness or mere malformed output.\n"
                            + json.dumps(notes, ensure_ascii=False))
-                model, item, errors = ask_models((PRIMARY, FALLBACK), lambda m: to_content(m, [("text", summary)]), parse_gap)
+                model, item, errors = ask_models(self.teachers, lambda m: to_content(m, [("text", summary)]), parse_gap)
                 if item is None:
                     return target["task"], None, errors
             # The synthesis chooses whether a slip matters across the attempts, not a union of incidental errors.
@@ -494,7 +505,7 @@ class Round:
         if target.get("rules") and target.get("rules_for") == gap:
             return {}
         model, rules, errors = ask_models(
-            (PRIMARY, FALLBACK),
+            self.teachers,
             lambda m: to_content(m, [("text", RULES_PROMPT.format(task=task, gap=gap + ("\nRecovery: " + target["recovery_skill"] if target.get("recovery_skill") else ""), budget=official_max_steps(task)))]),
             parse_rules)
         if rules is None:
@@ -513,7 +524,7 @@ class Round:
 
     def seeds_for(self, task: str, count: int) -> list[int]:
         """Training seeds for this round, never reused across rounds for the same task."""
-        used = {int(eid.rsplit(":", 1)[1]) for eid in self.replay_pool().sources if eid.startswith(task + ":")}
+        used = {int(eid.rsplit(":", 1)[1]) for eid in self.replay_pool().reserved if eid.startswith(task + ":")}
         for path in self.work.parent.glob("*/recording/results.jsonl"):
             for line in path.read_text().splitlines():
                 item = json.loads(line)
@@ -522,7 +533,7 @@ class Round:
         rng = random.Random(f"{self.round_id}:{task}")
         pool = [s for s in TRAIN_SEEDS if s not in used and not excluded_seed(s)]
         rng.shuffle(pool)
-        size = count + SEED_TRIES_PER_TASK
+        size = count + self.choices.get("failed_seeds", RECORD["failed_seeds"])
         target = next(t for t in self.row["targets"] if t["task"] == task)
         state = (self.row["recording"] or {}).get(task, {})
         seeds, preview = seed_plan(target, pool[:RECORD["seed_preview"]], state.get("solved", []))
@@ -549,11 +560,13 @@ class Round:
         return min(MAX_TEACHER_STEPS, max(MAX_STEPS, int(20 * family[task].complexity)))
 
     def bench(self, task: str, seed: int, out: Path, rules: str = "", *, student: bool = False) -> dict:
-        cmd = [str(ROOT / ".venv/bin/python"), str(ROOT / "scripts/teacher_bench.py"), "--models", PRIMARY,
-               "--fallback", self.fallback, "--tasks", task, "--seed", str(seed), "--out", str(out),
+        cmd = [str(ROOT / ".venv/bin/python"), str(ROOT / "scripts/teacher_bench.py"), "--models", self.teachers[0],
+               "--fallback", self.teachers[1], "--tasks", task, "--seed", str(seed), "--out", str(out),
                "--max-steps", str(self.teacher_steps(task)), "--workers-per-model", "1"]
         if self.output_format == wm.FORMAT:
             cmd += ['--memory']
+            if self.memory_profile:
+                cmd += ['--memory-profile', self.memory_profile]
         if student:
             cmd += ["--student-version", self.row["base_version"]]
         if rules and not self.dry_run:  # the diagnosis, method only: teacher_bench appends it to every step's prompt for this task
@@ -563,7 +576,7 @@ class Round:
             cmd += ["--rules", f"{task}={rules_file}"]
         if self.dry_run:
             print("DRY", " ".join(cmd))
-            return {"task": task, "seed": seed, "solved": True, "model": PRIMARY}
+            return {"task": task, "seed": seed, "solved": True, "model": self.teachers[0]}
         # One physical work tree per attempt, including a fresh steps.jsonl. Keep failed runs for diagnosis.
         attempts = out / "attempts"
         attempts.mkdir(parents=True, exist_ok=True)
@@ -619,7 +632,7 @@ class Round:
         try:
             prompt = guidance_prompt(task, rules, history, failures)
             model, hint, errors = ask_models(
-                (PRIMARY, FALLBACK), lambda m: to_content(m, [("text", prompt)]),
+                self.teachers, lambda m: to_content(m, [("text", prompt)]),
                 lambda text: check_guidance(parse_rules(text), rows), optional=True)
             if hint:
                 state[key] = hint
@@ -634,6 +647,7 @@ class Round:
         task = target["task"]
         if (out / "PAUSE").is_file():
             return
+        attempts_limit = state['attempt_limit']
         replace_wedged_seed(state, seeds)
         state.pop("skipped", None)
         state.pop("infra_error", None)
@@ -651,7 +665,7 @@ class Round:
         for seed in seeds:
             if seed == state.get("replaced_screen_seed", {}).get("seed"):
                 continue
-            if len(state["solved"]) >= want or len(state["failed_seeds"]) >= SEED_TRIES_PER_TASK:
+            if len(state["solved"]) >= want or len(state["failed_seeds"]) >= state["failed_seed_limit"]:
                 break
             if seed in state["solved"] or seed in state["failed_seeds"]:
                 continue
@@ -687,7 +701,7 @@ class Round:
             if state.get("over_budget_streak"):
                 rules += "\nUse the revised plan now. Do not repeat the previous over-budget route."
             used = state.get("pending", {}).get("failures", 0)
-            for attempt in range(used, ATTEMPTS_PER_SEED):
+            for attempt in range(used, attempts_limit):
                 state["pending"] = {"seed": seed, "failures": attempt, "lane": lane}
                 for retry in range(SANDBOX_RETRIES + 1):
                     if (out / "PAUSE").is_file():
@@ -715,7 +729,7 @@ class Round:
                     return
                 if lane == "intervention" and end in ("student_solved", "uncertain", "invalid_student_output"):
                     # No usable live correction. Use any remaining attempt for a clean demo.
-                    if attempt + 1 < ATTEMPTS_PER_SEED:
+                    if attempt + 1 < attempts_limit:
                         lane = "clean"
                         state["pending"].update(lane=lane, failures=attempt + 1)
                         checkpoint(task, state, entry)
@@ -723,13 +737,13 @@ class Round:
                 if result.get("solved"):
                     state["solved"].append(seed)
                     state.setdefault("seed_lane", {})[str(seed)] = lane
-                    teacher = result.get("model") or PRIMARY
+                    teacher = result.get("model") or self.teachers[0]
                     state["teachers"][teacher] = state["teachers"].get(teacher, 0) + 1
                     state.setdefault("seed_teacher", {})[str(seed)] = teacher
                     trace = out / teacher.replace("/", "_") / f"{task}-{seed}" / "trajectory.jsonl"
                     if not self.dry_run and trace.is_file():
                         self.budget_feedback(task, state, [json.loads(line) for line in trace.read_text().splitlines() if line])
-                elif attempt + 1 == ATTEMPTS_PER_SEED:
+                elif attempt + 1 == attempts_limit:
                     state["failed_seeds"].append(seed)
                 else:
                     state["pending"]["failures"] = attempt + 1
@@ -737,11 +751,11 @@ class Round:
                     continue
                 state.pop("pending", None)
                 checkpoint(task, state, entry)
-                if (not result.get("solved") and attempt + 1 == ATTEMPTS_PER_SEED
-                        and len(state["failed_seeds"]) < SEED_TRIES_PER_TASK and not (out / "PAUSE").is_file()):
+                if (not result.get("solved") and attempt + 1 == attempts_limit
+                        and len(state["failed_seeds"]) < state["failed_seed_limit"] and not (out / "PAUSE").is_file()):
                     attempts = [item for item in state["attempt_log"] if item["seed"] == seed and not item["infra"]]
                     failures = failed_traces(out, task, seed, attempts)
-                    if len(failures) >= ATTEMPTS_PER_SEED:
+                    if len(failures) >= attempts_limit:
                         self.recording_hint(task, state, history, base_rules, failures)
                         checkpoint(task, state)
                 break
@@ -762,10 +776,12 @@ class Round:
         out = self.work / "recording"
         if not self.dry_run:
             out.mkdir(parents=True, exist_ok=True)
-        workers = int(os.environ.get("RSI_RECORD_WORKERS") or getattr(self, "cfg", {}).get("RSI_RECORD_WORKERS") or 4)
+        workers = self.choices.get('workers') or int(os.environ.get('RSI_RECORD_WORKERS')
+                                                   or getattr(self, 'cfg', {}).get('RSI_RECORD_WORKERS') or 4)
         if not 1 <= workers <= 8:
             self.fail("RSI_RECORD_WORKERS must be between 1 and 8")
-        emulator_workers = int(os.environ.get('RSI_EMULATOR_WORKERS') or getattr(self, 'cfg', {}).get('RSI_EMULATOR_WORKERS') or 2)
+        emulator_workers = self.choices.get('emulator_workers') or int(os.environ.get('RSI_EMULATOR_WORKERS')
+            or getattr(self, 'cfg', {}).get('RSI_EMULATOR_WORKERS') or 2)
         if not 1 <= emulator_workers <= 2:
             self.fail('RSI_EMULATOR_WORKERS must be 1 or 2')
         progress = deepcopy(self.row["recording"] or {})
@@ -802,7 +818,8 @@ class Round:
             if state.get('runtime_backend', backend) != backend:
                 self.fail(f'{task}: runtime changed since recording')
             state['runtime_backend'] = backend
-            state.update(failed_seed_limit=SEED_TRIES_PER_TASK, attempt_limit=ATTEMPTS_PER_SEED)
+            state.update(failed_seed_limit=self.choices.get('failed_seeds', RECORD['failed_seeds']),
+                         attempt_limit=self.choices.get('attempts_per_seed', RECORD['attempts_per_seed']))
             recovery_count = target.get("recovery_count", int(bool(target.get("recovery"))))
             clean_count = target["seeds"] - recovery_count
             refund_stale_frames(state)
@@ -810,7 +827,7 @@ class Round:
                 want = max(want, len(state["solved"]) + 1)
             if len(state["solved"]) >= want:
                 continue
-            if len(state["failed_seeds"]) >= SEED_TRIES_PER_TASK:
+            if len(state["failed_seeds"]) >= state["failed_seed_limit"]:
                 continue
             if not self.dry_run:
                 target.update(self.teacher_rules(target))
@@ -879,31 +896,18 @@ class Round:
 
     @lru_cache(maxsize=1)
     def replay_pool(self):
-        return load_pool(CFS, *self.base_dataset())
+        name, rows = self.base_dataset()
+        pool = load_pool(CFS, name, rows)
+        if self.strategy and (name != self.strategy['dataset'] or len(pool.episodes) != self.strategy['replay_episodes']
+                              or len(pool.holdout) != self.strategy['holdout']):
+            raise ValueError('回放池已变化，请重新预览并建轮')
+        if any(rows[0].get('memory_profile') != self.memory_profile for rows in pool.episodes.values()):
+            raise ValueError('回放池记忆协议与本轮不一致，请核对底座并重新建轮')
+        return pool
 
     @lru_cache(maxsize=1)
     def base_dataset(self) -> tuple[str, list[dict]]:
-        """The dataset the base model was trained on: its replay is this round's old-task share.
-
-        A merged version may have a custom name. This lookup finds replay data only; the registry
-        resolves the original trainable adapter independently when the launcher claims the run.
-        """
-        version = self.row["base_version"]
-        source = self.connection.execute(
-            "SELECT metrics->>'merged_from' AS merged_from FROM model_versions WHERE version = %s",
-            (version,),
-        ).fetchone()
-        origin = (source and source["merged_from"]) or version.removesuffix("-merged")
-        for candidate in dict.fromkeys((version, origin, origin.removesuffix("-final"))):
-            run = self.connection.execute(
-                """SELECT dataset_version FROM training_runs WHERE run_id = COALESCE(
-                       (SELECT run_id FROM model_versions WHERE version = %s), %s)""", (candidate, candidate),
-            ).fetchone()
-            if run and run["dataset_version"]:
-                name = run["dataset_version"]
-                rows = [json.loads(line) for line in (CFS / name / "train.jsonl").read_text().splitlines() if line.strip()]
-                return name, rows
-        self.fail(f"no training dataset found behind {self.row['base_version']}")
+        return base_dataset(self.connection, self.row['base_version'], CFS)
 
     def build(self) -> None:
         self.refresh()
@@ -916,7 +920,9 @@ class Round:
         interventions = {f"{task}:{seed}": (self.row["base_version"], state["seed_teacher"][seed])
                          for task, state in recording.items() for seed, lane in state.get("seed_lane", {}).items()
                          if lane == "intervention"}
-        chosen, dropped = raw_examples(raw, pool.sources, tasks, plans=self.row["targets"], interventions=interventions)
+        settings = self.choices or ASSEMBLE
+        chosen, dropped = raw_examples(raw, pool.reserved, tasks, plans=self.row["targets"],
+                                       interventions=interventions, settings=settings)
         if not chosen:
             self.fail("没有通过完整性、子型与步数校验的轨迹：" + str(Counter(dropped.values())))
         diagnosis = self.row.get("diagnosis", {})
@@ -939,7 +945,7 @@ class Round:
                                     "state_sha256": raw[eid][step]["intervention"]["state_sha256"]}
         new_rows = [row for rows in chosen.values() for row in rows]
         replay, replay_report = pool.sample(source_round or self.round_id, history=diagnosis.get("protection_history"),
-                                            targets=tasks, new_rows=len(new_rows), reference=reference)
+                                            targets=tasks, new_rows=len(new_rows), reference=reference, settings=settings)
         version = f"teacher-rsi-{self.round_id[4:12]}"
         existing = []
         if not self.dry_run:
@@ -952,13 +958,14 @@ class Round:
                     existing.append(old["trajectory"]["manifest_sha256"])
         for row in new_rows:
             row["source"] = teacher_of(row, recording)
-        if chosen.keys() & pool.sources.keys():
+        if chosen.keys() & pool.reserved:
             self.fail("duplicate of historical episode")
         if not replay and pool.tasks:
             self.fail("no eligible historical replay episodes")
         rng = random.Random(0)
         combined = new_rows + replay
-        if any(row['output_format'] != self.output_format for row in new_rows):
+        if any(row['output_format'] != self.output_format or row.get('memory_profile') != self.memory_profile
+               for row in new_rows):
             self.fail('录制与本轮输出协议不一致，不能混合组装')
         validate_rows(new_rows, self.output_format, algorithm='sft')
         assert len({row["id"] for row in combined}) == len(combined)
@@ -966,15 +973,19 @@ class Round:
         first_rows = {row["episode_id"]: row for row in reversed(new_rows)}
         qc = {"dataset_version": version, "policy_version": POLICY["version"], "round_id": self.round_id,
               "schema_version": ANDROID_SFT_SCHEMA, "output_format": self.output_format,
+              **({'memory_profile': self.memory_profile} if self.memory_profile else {}),
+              **({'eval_memory_compat': diagnosis['eval_memory_compat']} if diagnosis.get('eval_memory_compat') else {}),
               "episodes": len(chosen), "stage_versions": STAGE_VERSIONS, "replay_pool": replay_report,
               "selection": "raw-v1", "source_round": source_round, "corrections": corrections,
               "source_dataset": source["dataset_version"] if source_round else None,
               "uncovered_targets": sorted(tasks - {r["group_id"] for r in new_rows}),
-              "max_new_rows_per_task": ASSEMBLE["max_new_rows_per_task"],
+              "max_new_rows_per_task": settings["max_new_rows_per_task"],
+              "correction_weight": settings["correction_weight"],
+              "strategy": self.strategy,
               'new_rows_by_runtime': dict(Counter(r.get('runtime_backend', 'unknown') for r in new_rows)),
               "new_rows_by_task": dict(Counter(r["group_id"] for r in new_rows)),
               "base": {"dataset_version": base_name, "model": self.row["base_version"], "rows": len(replay),
-                       "use": f"replay {REPLAY_FRACTION:.0%} per task plus protected routes, no oversampling copies, "
+                       "use": f"replay {settings['replay_fraction']:.0%} per task plus protected routes, no oversampling copies, "
                               f"no seed {ASSEMBLE['replay_excluded_seeds']}"},
               "rows": len(combined), "new_rows": len(new_rows), "replay_rows": len(replay), "repeat_new": 1,
               "new_episodes_by_task": dict(Counter(eid.rsplit(":", 1)[0] for eid in chosen)),
@@ -988,7 +999,7 @@ class Round:
                          "student_prefix_steps": corrections.get(eid, {}).get("step_id", 0),
                          "mistakes": [r["step_id"] for r in raw[eid] if r.get("mistake")]} for eid in sorted(chosen)],
               "dropped": [{"episode_id": eid, "reason": why} for eid, why in dropped.items()],
-              "replay_fraction": REPLAY_FRACTION,
+              "replay_fraction": settings["replay_fraction"],
               "gates": {stage["key"]: {"title": stage["title"], "owner": stage["owner"]} for stage in POLICY["stages"] if stage["key"] != "gate1"},
               "gate3": None}
         dataset = assemble(raw, chosen, combined, qc, pool.origins, DATA, dry_run=self.dry_run, replay_root=CFS)
@@ -998,7 +1009,7 @@ class Round:
         for before, after in zip(combined, exported, strict=True):
             keys = ('id', 'runtime_backend', 'sft_weight', 'sft_bucket', 'sft_supervision', 'reward', 'done')
             if before['output_format'] == self.output_format:
-                keys += ('conversations', 'history', 'memory')
+                keys += ('conversations', 'history', 'memory', 'memory_profile')
             else:
                 # Only historical replay may be upgraded, from its original decisions.
                 if self.output_format != wm.FORMAT or before['episode_id'] in chosen:
@@ -1012,6 +1023,11 @@ class Round:
                 raise ValueError(f"trajectory export changed {before['id']}")
         if self.output_format == wm.FORMAT:
             qc['memory_visibility'] = wm.visibility_report(exported)
+        if self.memory_profile == wm.GATED and self.choices.get('memory_rebuild', True):
+            dataset.add_memory_views(exported)
+            exported = dataset.export(DATA)
+            qc['memory_variants'] = dict(Counter(r.get('memory_variant', 'canonical') for r in exported))
+            qc['rows'] = len(exported)
         files = dataset.files(qc, exported)
         if any(previous != qc["trajectory"]["manifest_sha256"] for previous in existing):
             self.fail("dataset version already contains different trajectories; create a new round")
@@ -1029,7 +1045,7 @@ class Round:
         self.connection.execute(
             "INSERT INTO datasets (dataset_version, source, schema_version, output_format, sample_count) "
             "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (dataset_version) DO NOTHING",
-            (version, f"file://{DATA / version / 'train.jsonl'}", ANDROID_SFT_SCHEMA, self.output_format, len(combined)))
+            (version, f"file://{DATA / version / 'train.jsonl'}", ANDROID_SFT_SCHEMA, self.output_format, len(exported)))
         self.set(status="BUILT", dataset_version=version, note=None)
 
     # ---------------------------------------------------------------- train
@@ -1045,9 +1061,13 @@ class Round:
         if outdated_champion(self.row, self.store.champion()["version"]):
             self.fail("champion changed before submission; create a new round")
         if not self.dry_run:
+            check_round_contract(self.connection, self.row)
             qc = json.loads((CFS / self.row["dataset_version"] / "qc.json").read_text())
             if (qc.get("round_id") != self.round_id or qc["base"]["model"] != base or
                     qc.get("selection") != "raw-v1" or qc.get("output_format") != self.output_format
+                    or qc.get('strategy') != self.strategy
+                    or qc.get('memory_profile') != self.memory_profile
+                    or qc.get('eval_memory_compat') != self.row.get('diagnosis', {}).get('eval_memory_compat')
                     or not compatible_stage(qc, "assemble")):
                 self.fail("stale or mismatched dataset QC; rebuild before training")
             TrajectoryDataset.load(CFS / self.row["dataset_version"]).verify_images(CFS)
@@ -1056,6 +1076,8 @@ class Round:
                 "runtime_backend": "firecracker",
                 "config": {**RECIPE, "output_format": self.output_format, "model_name": f"sft-rsi-{self.round_id[4:12]}", "eval_baseline": base}}
         diagnosis = self.row.get("diagnosis", {})
+        if self.strategy:
+            body['config'].update(self.strategy['training'], eval_seed=0)
         if snapshot := diagnosis.get("recipe"):
             config = SFTRecipeConfig.model_validate(snapshot["config"])
             if not config.rsi_compatible or config.output_format != self.output_format:

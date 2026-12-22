@@ -40,7 +40,8 @@ from urllib.parse import unquote, urlsplit
 
 from alvarezgui import working_memory as wm
 from alvarezgui.config import Settings
-from alvarezgui.teacher_capture import caret_change, matches_review, match_capture, note_flags, transcription_frame
+from alvarezgui.teacher_capture import (caret_change, matches_review, match_capture, note_flags,
+                                        retry_vlc_loading, transcription_frame)
 from alvarezgui.node_agent.android_tasks import default_instruction
 from alvarezgui.node_agent.android_world_tasks import runtime_for_task, validate_teacher_action
 from alvarezgui.node_agent.teacher_broker import TeacherLease
@@ -229,7 +230,7 @@ def main(args) -> int:
             except json.JSONDecodeError as exc:
                 emit(event="bad_json", error=str(exc), frame=str(frame))
                 continue
-            update = None
+            update = profile = None
             thought = ""
             intervention = capture = None
             viewed, looked = looked, None  # A look authorizes at most one proposal.
@@ -243,13 +244,15 @@ def main(args) -> int:
                         emit(event='stale_frame', step=len(rows))
                         continue
                     update = action['memory_update']
+                    profile = action.get('memory_profile')
                 intervention = action.get("intervention")
                 expected = action.get('input_sha256')
                 thought, action = action.get("thought", ""), action["action"]
             try:
                 action = validate_teacher_action(action, instruction)
                 if update is not None:
-                    next_memory = wm.apply(memory, update)
+                    wm.validate_profile(wm.FORMAT, profile)
+                    next_memory = wm.apply(memory, update, profile=profile)
                 if bound or intervention is not None:
                     original = (out / 'look.png').read_bytes() if viewed else b''
                     digest = hashlib.sha256(original).hexdigest()
@@ -270,9 +273,8 @@ def main(args) -> int:
                         'SimpleSmsSend', 'SimpleSmsReply', 'SimpleSmsReplyMostRecent', 'SimpleSmsResend',
                         'SimpleSmsSendClipboardContent', 'SimpleSmsSendReceivedAddress', 'MarkorCreateNoteAndSms',
                     }
-                    retries = 3 if retry_caret else 0
                     match = None
-                    for attempt in range(retries + 1):
+                    for attempt in range(4):
                         if attempt:
                             time.sleep(0.25)
                             observation = observe(runtime, sandbox, attempts=1, optional=True)
@@ -283,10 +285,13 @@ def main(args) -> int:
                             break
                         match = match_capture(args.task, original, current, action, intervention=intervention is not None,
                                               foreground_package=observation.get('foreground_package'))
-                        if match:
+                        if match or attempt == 3:
+                            break
+                        if not retry_caret and (emulator or intervention is not None or not retry_vlc_loading(
+                                args.task, original, current, viewed[2])):
                             break
                     if not match:
-                        emit(event='stale_frame', step=len(rows))
+                        emit(event='stale_frame', step=len(rows), action_type=action.get('type'), rechecks=attempt)
                         continue
                     execution_hash = hashlib.sha256(current).hexdigest()
                     capture = dict(step_id=len(rows), input_sha256=digest, execution_sha256=execution_hash,
@@ -325,6 +330,7 @@ def main(args) -> int:
                     {"role": "assistant", "content": json.dumps(action, separators=(",", ":"))},
                 ],
                 "reward": reward, "done": result["done"], "app_image": image, "thought": thought,
+                **({'memory_profile': profile} if profile else {}),
                 **({'memory': memory, 'memory_update': update} if update is not None else {}),
                 **({'capture': capture} if capture is not None else {}),
                 **({"intervention": intervention} if intervention is not None else {}),

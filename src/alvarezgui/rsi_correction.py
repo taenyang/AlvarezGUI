@@ -29,14 +29,18 @@ def require_training_seed(seed: int) -> None:
         raise ValueError("student intervention requires an eligible training seed")
 
 
-def state_digest(eid: str, step: int, goal: str, history: list, png: bytes, *, memory: dict | None = None) -> str:
+def state_digest(eid: str, step: int, goal: str, history: list, png: bytes, *, memory: dict | None = None,
+                 memory_profile: str | None = None) -> str:
     # Bind the proposal to the actual training input, not just to a task and seed.
     state = [eid, step, goal, history[-8:]] if memory is None else [eid, step, goal, history[-wm.WINDOW:], memory]
+    if memory_profile:
+        state.append(memory_profile)
     header = json.dumps(state, sort_keys=True, ensure_ascii=False).encode()
     return hashlib.sha256(header + b'\0' + png).hexdigest()
 
 
-def propose(service, version: str, seed: int, goal: str, png: bytes, history: list, *, memory: dict | None = None) -> dict:
+def propose(service, version: str, seed: int, goal: str, png: bytes, history: list, *, memory: dict | None = None,
+            memory_profile: str | None = None) -> dict:
     require_training_seed(seed)
     request = InferenceRequest(request_id=uuid.uuid4().hex, model_version=version, instruction=goal,
                                image_uri="data:image/png;base64," + base64.b64encode(png).decode(),
@@ -58,7 +62,7 @@ def propose(service, version: str, seed: int, goal: str, png: bytes, history: li
     try:
         action = parse_policy_output(json.dumps(response.action), response.output_format)
         if memory is not None:
-            wm.apply(memory, action['memory_update'])
+            wm.apply(memory, action['memory_update'], profile=memory_profile)
     except ValueError as exc:
         raise ModelError("invalid student action") from exc
     action["thought"] = action["thought"].strip()

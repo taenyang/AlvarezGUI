@@ -148,10 +148,12 @@ def test_memory_review_binding():
     actor, obj = review('{"decision":"accept","steps_needed":2}', proposal, 'Goal', remaining=3)
     assert actor == 'student' and obj['action'] == {'type': 'back'} and obj['memory_update'] == proposal['memory_update']
     prefix = ('e', 1, 'Goal', [], b'png')
+    assert state_digest(*prefix, memory={}, memory_profile=wm.GATED) != state_digest(*prefix, memory={})
     assert state_digest(*prefix, memory={'a': '1'}) != state_digest(*prefix, memory={}) != state_digest(*prefix)
 
 
-def test_teacher_reasks_without_committing_stale_or_long_update(tmp_path, monkeypatch):
+@pytest.mark.parametrize('profile', [None, wm.GATED])
+def test_teacher_reasks_without_committing_stale_or_long_update(tmp_path, monkeypatch, profile):
     monkeypatch.setenv('TEACHER_API_KEY', 'test')
     monkeypatch.setenv('TEACHER_GATEWAY', 'http://gateway.test')
     monkeypatch.delenv('ALVAREZ_MEMORY_TOKENIZER', raising=False)
@@ -167,23 +169,38 @@ def test_teacher_reasks_without_committing_stale_or_long_update(tmp_path, monkey
                dict(thought='Wait.', memory_update={'set': {'bad': 'discard'}}, action=wait),
                dict(thought='Wait.', memory_update={'set': {'value': 'retained'}}, action=wait),
                dict(thought='Finished.', memory_update={}, action={'type': 'terminate', 'reason': 'done'})]
+    if profile:
+        replies[0]['thought'] = 'Bad slot.'
+        replies[0]['memory_update'] = {'set': {'illegal': 'unknown'}}
+        replies[1]['memory_update'] = {'set': {'findings': 'discard'}}
+        replies[2]['memory_update'] = {'set': {'findings': 'retained'}}
     proc = Mock()
     proc.stdin.write.side_effect = len
     with patch.object(bench.subprocess, 'Popen', return_value=proc), patch.object(bench.os, 'set_blocking'), \
          patch.object(bench, 'recorder_events', return_value=iter(events)), patch.object(bench.time, 'sleep'), \
          patch.object(bench, 'ask', side_effect=[(json.dumps(x), {}) for x in replies]) as ask:
-        result = bench.episode('test', 'VlcCreatePlaylist', 1, tmp_path, 4, tmp_path/'log', memory_protocol=True)
+        result = bench.episode('test', 'VlcCreatePlaylist', 1, tmp_path, 4, tmp_path/'log', memory_protocol=True,
+                               memory_profile=profile)
     assert result['solved'] and result['thought_truncated'] == 0 and result['format_errors'] == 1
     prompts = [c.args[1] for c in ask.call_args_list]
     assert '64 words' in prompts[0] and 'memory_update' in prompts[0] and 'Rewrite' in prompts[1]
     assert 'discard' not in prompts[2] and 'retained' in prompts[3]
+    assert (wm.GATED_RULES in prompts[0]) == bool(profile)
+    commands = [json.loads(c.args[0]) for c in proc.stdin.write.call_args_list if c.args[0].startswith(b'{')]
+    assert commands and all(command.get('memory_profile') == profile for command in commands)
 
 
-def test_v2_cpu_training_writes_reloadable_protocol(tmp_path):
+@pytest.mark.parametrize('compat', [False, True])
+def test_v2_cpu_training_writes_reloadable_protocol(tmp_path, compat):
     torch = pytest.importorskip('torch')
     accelerator = pytest.importorskip('accelerate')
     from alvarezgui.policy_training import train
     raw = make_raw(tmp_path, 2)
+    if compat:
+        raw[0].update(memory_profile=wm.GATED, memory_update={'set': {'findings': 'ALPHA'}})
+        raw[1].update(memory_profile=wm.GATED, memory={'findings': 'ALPHA'})
+        (tmp_path/'policy_config.json').write_text(json.dumps(dict(output_format=wm.FORMAT, memory_profile=wm.GATED,
+                                                                  history_steps=16, eval_memory_compat='flat-set-v1')))
     _, rows, _ = build({raw[0]['episode_id']: raw}, 16, False, memory_protocol=True)
 
     class Model(torch.nn.Module):
@@ -205,12 +222,16 @@ def test_v2_cpu_training_writes_reloadable_protocol(tmp_path):
             SimpleNamespace(from_pretrained=Mock(return_value=model)), SimpleNamespace(from_pretrained=Mock()))), \
          patch('alvarezgui.policy_training._masked_batch', return_value=(
              {'features': torch.tensor(1.)}, torch.tensor([[-100, 0]]))), patch('alvarezgui.policy_training._checkpoint'):
-        metrics = train('sft', 'unused-model', rows, output, output_format=wm.FORMAT, learning_rate=.001)
+        with patch('alvarezgui.policy_training._gated_loss_weights', return_value=[1.]):
+            metrics = train('sft', str(tmp_path), rows, output, output_format=wm.FORMAT, learning_rate=.001)
     assert metrics['update_count'] == 2 and model.weight.item() != 0
     policy = json.loads((output/'policy_config.json').read_text())
     assert history_steps(policy) == 16 and policy['max_tokens'] == 384
     assert policy['thought_max_words'] == 64 and policy['memory_tokens'] == 512
     assert policy['output_format'] == wm.FORMAT
+    for snapshot in (metrics, policy):
+        assert snapshot.get('memory_profile') == (wm.GATED if compat else None)
+        assert snapshot.get('eval_memory_compat') == ('flat-set-v1' if compat else None)
 
 
 def test_sglang_renders_the_same_memory_prompt_and_budget(tmp_path):

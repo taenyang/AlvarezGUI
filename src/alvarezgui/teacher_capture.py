@@ -203,15 +203,21 @@ _VLC_BROWSE_LABELS = {
 }
 
 
+def retry_vlc_loading(task, original, current, package):
+    """Recognized animation permits another screenshot, never a new action exemption."""
+    return (task in _VLC_TASKS and package == 'org.videolan.vlc' and original != current
+            and _vlc_loading_dots(original, current, None))
+
+
 def _vlc_loading_dots(original, current, action):
-    # Only the known dots may change. Never mask a filename or a tap target.
-    x, y = action.get('x', -1), action.get('y', -1)
+    # None checks only the animation for re-observation. Execution always supplies an action.
+    x, y = (action.get('x', -1), action.get('y', -1)) if action is not None else (-1, -1)
     with Image.open(io.BytesIO(original)) as a, Image.open(io.BytesIO(current)) as b:
         if a.size != (1080, 2400) or a.size != b.size or a.mode != b.mode or a.mode not in ('RGB', 'RGBA'):
             return False
         toolbar = hashlib.sha256(a.crop((0, 72, 1080, 280)).convert('RGB').tobytes()).hexdigest()
         if toolbar == _VLC_BROWSE_TOOLBAR:
-            if action.get('type') != 'tap' or not (50 <= x <= 320 and 140 <= y <= 475):
+            if action is not None and (action.get('type') != 'tap' or not (50 <= x <= 320 and 140 <= y <= 475)):
                 return False
             for top in (1380, 1364):  # Two measured toolbar insets.
                 if all(hashlib.sha256(im.crop((0, top, 1080, top + 95)).convert('RGB').tobytes()).hexdigest()
@@ -221,7 +227,8 @@ def _vlc_loading_dots(original, current, action):
             else:
                 return False
         elif toolbar == 'dff39de2addb778c30af11b5489018adc7333c55755aefad31e23133ab5eb61a':
-            if action.get('type') != 'wait' and not (action.get('type') == 'tap' and 875 <= y <= 950):
+            if (action is not None and action.get('type') != 'wait'
+                    and not (action.get('type') == 'tap' and 875 <= y <= 950)):
                 return False
             if not all(hashlib.sha256(im.crop(_VLC_LOADING).convert('RGB').tobytes()).hexdigest() in _VLC_LABELS
                        for im in (a, b)):

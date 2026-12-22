@@ -141,6 +141,9 @@ class Settings(BaseSettings):
     firecracker_network_prefix_len: int = Field(default=24, ge=1, le=30)
     firecracker_network_sandbox_prefix_len: int = Field(default=30, ge=30, le=30)
     firecracker_template_enabled: bool = True
+    firecracker_action_settle_seconds: float = Field(
+        default=0.5, ge=0, le=5.0, validation_alias="ALVAREZ_FIRECRACKER_ACTION_SETTLE_SECONDS"
+    )
     firecracker_ip_binary: str = "ip"
     guest_adb_port: int = Field(default=5555, ge=1, le=65535)
     guest_screen_bridge_port: int = Field(default=8080, ge=1, le=65535)

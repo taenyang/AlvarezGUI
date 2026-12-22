@@ -14,10 +14,11 @@ import psycopg
 from psycopg.types.json import Json
 from pydantic import BaseModel, Field, model_validator
 
+from alvarezgui.h800_pool import POOL_KEYS
 from alvarezgui.node_agent.android_tasks import default_instruction
 from alvarezgui.policy_output import invalid_policy_output
 from alvarezgui.registry import ADAPTER_SQL, RegistryStore, TaskSpec, VersionNotFoundError
-from alvarezgui.task_store import IdempotencyConflictError, TaskCreateRequest, TaskStore
+from alvarezgui.task_store import RESIDENT_EVAL_SQL, IdempotencyConflictError, TaskCreateRequest, TaskStore
 
 ACTIVE_STATUSES = ("QUEUED", "ALLOCATING", "RUNNING_ENV", "WAITING_MODEL")
 
@@ -51,12 +52,12 @@ def _retry_due(row: dict[str, Any], attempts: int, slot: tuple[Any, ...]) -> boo
     return datetime.now(timezone.utc) >= row["updated_at"] + timedelta(seconds=delay)
 # An H800 evaluation's model is ready once its own pod published an endpoint, or the console put that
 # version online on H800 as a resident deployment (its pod serves every evaluation of the version).
-READY_MODELS_SQL = """ARRAY(
+READY_MODELS_SQL = f"""ARRAY(
                       SELECT v.version FROM jsonb_array_elements_text(ev.model_versions) AS v(version)
                       WHERE v.version IN (SELECT me.model_version FROM evaluation_model_endpoints AS me
                                           WHERE me.eval_id = ev.eval_id)
                          OR v.version IN (SELECT d.model_version FROM model_deployments AS d
-                                          WHERE d.endpoint IS NOT NULL)
+                                          WHERE d.endpoint IS NOT NULL AND {RESIDENT_EVAL_SQL})
                       ORDER BY v.version)"""
 ROLLOUT_PRIORITY = 5
 
@@ -328,8 +329,9 @@ class ConsoleStore:
                 ceiling = row["capacity"].get(f"max_{key}")
                 if type(ceiling) is not int:
                     raise ValueError(f"{key} is not adjustable on {node_id}")
-                if not 1 <= value <= ceiling:
-                    raise ValueError(f"{key} must be between 1 and {ceiling}")
+                minimum = 0 if key in POOL_KEYS else 1
+                if type(value) is not int or not minimum <= value <= ceiling:
+                    raise ValueError(f"{key} must be between {minimum} and {ceiling}")
             row = self.connection.execute(
                 "UPDATE nodes SET limits = limits || %s::jsonb WHERE node_id = %s RETURNING capacity, limits",
                 (Json(limits), node_id),

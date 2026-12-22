@@ -4,12 +4,13 @@ Each episode runs scripts/teach_android_world.py unchanged (same sandbox, record
 grading); this script only replaces the in-the-loop operator with an API call per step. It also gives the API teacher the recovery the policy asks
 for: a step whose next screenshot is unchanged is flagged `mistake` and the following step becomes its correction.
 
-    .venv/bin/python scripts/teacher_bench.py --models gpt-6.3-astra claude-opus-5-5 \
+    .venv/bin/python scripts/teacher_bench.py --models "$PRIMARY" "$FALLBACK" \
         --tasks ExpenseDeleteSingle MarkorCreateFolder --seed 7 --out var/teacher-bench
 """
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import os
 import select
@@ -30,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 from alvarezgui import working_memory as wm
 from alvarezgui.policy_output import THOUGHT_MAX_WORDS  # noqa: E402  (ROOT/src is on sys.path via the venv install)
 from alvarezgui.model import InvalidActionOutputError, ModelError  # noqa: E402
-from alvarezgui.node_agent.android_world_tasks import official_max_steps, runtime_for_task  # noqa: E402
+from alvarezgui.node_agent.android_world_tasks import official_max_steps, runtime_for_task, validate_teacher_action  # noqa: E402
 from alvarezgui.rsi_correction import deployment, propose, require_training_seed, review, review_prompt, state_digest  # noqa: E402
 from alvarezgui.rsi_policy import boundary_probe, palette_selection  # noqa: E402
 from alvarezgui.teacher_capture import note_flags  # noqa: E402
@@ -60,20 +61,48 @@ items from the goal and history. Distinguish prior results from visible facts. N
 Reply with exactly one JSON object and nothing else: {{"thought":"<=30 words: what you see and intend","action":{{...}}}}"""
 
 
+class GatewayError(RuntimeError):
+    """Safe to persist: never include the request URL, prompt or raw response."""
+
+    def __init__(self, status, reason, attempts, elapsed):
+        self.status = status
+        super().__init__(f'{status or "transport"}: {reason}; attempts={attempts} elapsed={elapsed:.2f}s')
+
+
 def _post(path, body, headers=None, *, timeout=600, attempts=6):
     req = urllib.request.Request(GATEWAY + path, json.dumps(body).encode(),
                                  {"Content-Type": "application/json", "Authorization": f"Bearer {KEY}", **(headers or {})})
-    for attempt in range(attempts):
+    started = time.monotonic()
+    for attempt in range(1, attempts + 1):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.load(r)
-        except (urllib.error.URLError, TimeoutError) as exc:
-            code = getattr(exc, "code", None)
-            if code is not None and code < 500 and code != 429:
-                raise RuntimeError(f"{code}: {exc.read()[:300]!r}") from exc
-            if attempt + 1 < attempts:
-                time.sleep(10 * (attempt + 1))
-    raise RuntimeError(f"gateway kept failing for {path}")
+        except (OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            status = None
+            reason = type(exc).__name__
+            if isinstance(exc, urllib.error.HTTPError):
+                status = exc.code
+                reason = http.client.responses.get(status, 'HTTP error')
+                # Some gateways wrap an upstream timeout in a 400. Log only fixed labels.
+                with exc:
+                    try:
+                        detail = exc.read(4096).lower()
+                    except (OSError, http.client.HTTPException):
+                        detail = b''
+                for label in ('timeout', 'timed out', 'deadline exceeded', 'overloaded', 'rate_limit',
+                              'context_length_exceeded', 'content_filter', 'invalid_request_error'):
+                    if label.encode() in detail:
+                        reason = label
+                        break
+            elif isinstance(exc, urllib.error.URLError):
+                reason = type(exc.reason).__name__
+            failure = GatewayError(status, reason, attempt, time.monotonic() - started)
+            print(f'{body.get("model", "teacher")} gateway: {failure}', file=sys.stderr, flush=True)
+            transient = (status is None or status in (408, 409, 425, 429) or status >= 500
+                         or (status == 400 and reason in ('timeout', 'timed out', 'deadline exceeded', 'overloaded', 'rate_limit')))
+            if not transient or attempt == attempts:
+                raise failure from None
+            time.sleep(10 * attempt)
 
 
 def ask(model, prompt, png):
@@ -114,6 +143,57 @@ def parse(text):
     return obj
 
 
+REPAIR_EXAMPLE = (
+    ' Return one JSON object, no markdown. Include thought, memory_update and action even on terminate.'
+    ' Use {} if memory is unchanged; put changed slots under set. Example delta only:'
+    ' {"memory_update":{"set":{"progress":"Form open."},"delete":["blocker"]}}.'
+    ' Use only observed facts. Coordinates are integers 0..999, not image pixels.'
+)
+CONSECUTIVE_ERROR_LIMIT = 6
+TOTAL_ERROR_LIMIT = 12
+
+
+def proposal_diagnostic(exc, stage):
+    """Only fixed messages may enter the next prompt or the attempt log."""
+    if stage == 'action':
+        if str(exc).startswith('this question requires'):
+            return 'terminate needs a nonempty answer for this question'
+        if str(exc).startswith('terminate requires'):
+            return 'terminate requires reason="done"'
+        if str(exc).startswith('unsupported android action'):
+            return 'unsupported action.type; choose one of the listed Android actions'
+        # validate_action chains the Pydantic error, whose raw input may contain task text.
+        from pydantic import ValidationError
+        if isinstance(exc.__cause__, ValidationError):
+            item = exc.__cause__.errors(include_input=False)[0]
+            field = item['loc'][0] if item['loc'] else None
+            if field in ('x', 'y', 'x1', 'x2', 'y1', 'y2', 'duration_ms', 'text', 'answer', 'reason'):
+                return f'action.{field}: {item["msg"]}'
+        return 'invalid action fields; check required fields, no extra keys, and integer coordinates 0..999'
+    if isinstance(exc, json.JSONDecodeError):
+        return 'invalid JSON; return one complete JSON object'
+    reason = str(exc)
+    if reason in {
+        'no action object', 'invalid mistake flag', 'invalid memory thought', 'missing memory_update',
+        'memory_update must be an object with only set/delete', 'unknown structured-v3 memory slot',
+        'invalid or conflicting memory_update.delete keys', 'use {} for an empty update',
+        'memory requires snake_case keys and nonempty strings', 'oversized memory update',
+        'memory exceeds wire size; delete obsolete entries', f'memory exceeds {wm.MEMORY_TOKENS} tokens',
+        f'completion exceeds {wm.OUTPUT_TOKENS} tokens', 'without a tokenizer, use the conservative byte budget',
+    }:
+        return reason
+    return 'invalid proposal; check JSON fields and value types'
+
+
+def recorder_error(event):
+    # Execution may have started: never replay an input after a recorder error.
+    detail = str(event.get('error', '')).lower()
+    for label in ('timed out', 'timeout', 'adb', 'screen bridge', 'not initialized'):
+        if label in detail:
+            return f'{event["event"]}: {label}'
+    return f'{event["event"]}: recorder rejected action or execution state unknown'
+
+
 EVENT_TIMEOUT = 120  # seconds without a complete response; independent of teacher API latency
 
 
@@ -144,7 +224,9 @@ def recorder_events(stdout):
                 break
 
 
-def episode(model, task, seed, out, max_steps, log, *, student=None, memory_protocol=False):
+def episode(model, task, seed, out, max_steps, log, *, student=None, memory_protocol=False, memory_profile=None,
+            repair_proposals=False):
+    wm.validate_profile(wm.FORMAT if memory_protocol else 'thought-action-v1', memory_profile)
     if student:
         require_training_seed(seed)
         max_steps = min(max_steps, official_max_steps(task))
@@ -182,11 +264,15 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
     history, prev_png, last_action, pending_step = [], None, None, False
     executed = []
     memory = {} if memory_protocol else None
+    repair_proposals = repair_proposals and memory_protocol and memory_profile == wm.GATED and not student
+    consecutive_errors = 0
     repair = ''
     template = PROMPT
     if memory_protocol:
         template = PROMPT.replace('30 words', '64 words').replace('"action":{{...}}', '"memory_update":{{}},"action":{{...}}')
         stats['output_format'] = wm.FORMAT
+        if memory_profile:
+            stats['memory_profile'] = memory_profile
     takeover = None
     stale = 0
     if student:
@@ -238,9 +324,15 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
                 history[-1] += "  (NO CHANGE ON SCREEN — this step is a marked mistake; correct it)"
             reviewing = student and takeover is None
             window = wm.WINDOW if memory_protocol else (8 if reviewing else 20)
-            prompt = template.format(goal=goal, history="\n".join(history[-window:]) or "(none)")
+            visible = history[-window:]
+            if memory_profile == wm.GATED:
+                # Retain action and recovery annotations, not the older reasoning.
+                visible = [line.partition(' -> ')[2] if i < len(visible) - wm.GATED_THOUGHTS else line
+                           for i, line in enumerate(visible)]
+            prompt = template.format(goal=goal, history="\n".join(visible) or "(none)")
             if memory_protocol:
-                prompt += '\n' + wm.RULES + '\n' + wm.rendered(memory) + repair
+                rules = wm.GATED_RULES if memory_profile == wm.GATED else wm.RULES
+                prompt += '\n' + rules + '\n' + wm.rendered(memory) + repair
                 if not student:
                     prompt += f'\nAim to finish within {official_max_steps(task)} actions including terminate; {stats["steps"]} used.'
             if RULES.get(task):
@@ -249,7 +341,8 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
                            "avoid unnecessary verification after completion.")
             if reviewing:
                 try:
-                    proposal = propose(service, version, seed, goal, png, executed, memory=memory)
+                    proposal = propose(service, version, seed, goal, png, executed, memory=memory,
+                                       memory_profile=memory_profile)
                 except InvalidActionOutputError as exc:
                     stats["end"] = "invalid_student_output" if exc.raw_output else "student_unavailable"
                     break
@@ -265,6 +358,7 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
                 prompt += (f"\nAfter takeover: {max_steps - len(executed)} actions left including terminate. "
                            "Plan all outstanding edits, saves and confirmations. Reserve the final action for "
                            "terminate; never terminate without completing the goal.")
+            stage = 'response'
             t = time.time()
             try:
                 text, usage = ask(model, prompt, png)
@@ -279,7 +373,15 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
                 if memory_protocol:
                     if not isinstance(obj.get('thought'), str) or not 1 <= len(obj['thought'].split()) <= wm.WORDS:
                         raise ValueError('invalid memory thought')
-                    next_memory = wm.apply(memory, obj.get('memory_update'))
+                    if repair_proposals:
+                        # Validate locally before handing the command to the recorder. Only
+                        # pre-dispatch rejections are safe to correct in this sandbox.
+                        stage = 'action'
+                        validate_teacher_action(obj['action'], goal)
+                        stage = 'memory'
+                        if 'memory_update' not in obj:
+                            raise ValueError('missing memory_update')
+                    next_memory = wm.apply(memory, obj.get('memory_update'), profile=memory_profile)
                     completion = json.dumps({'thought': obj['thought'], 'memory_update': obj['memory_update'],
                                              **obj['action']}, ensure_ascii=False, separators=(',', ':'))
                     if tokenizer is not None:
@@ -288,6 +390,10 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
                           or len(completion.encode()) > wm.OUTPUT_TOKENS):
                         raise ValueError('without a tokenizer, use the conservative byte budget')
                     repair = ''
+            except GatewayError as exc:
+                stats['api_seconds'] += time.time() - t
+                stats.update(end='gateway_failed', error=str(exc))
+                break
             except Exception as exc:  # A reply the teacher cannot use counts against it; the screen is asked again.
                 if memory_protocol:
                     repair = ('\nPrevious proposal NOT executed. Rewrite concisely: thought 1-64 words; '
@@ -299,9 +405,18 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
                     stats["end"] = f"blocked: {exc}"
                     break
                 if isinstance(exc, RuntimeError):
-                    stats["end"] = "gateway_failed"
-                    break
-                if stats["format_errors"] > 5:
+                    raise  # Do not mislabel local processing errors as gateway failures.
+                if repair_proposals:
+                    consecutive_errors += 1
+                    reason = proposal_diagnostic(exc, stage)
+                    stats.setdefault('proposal_errors', []).append({
+                        'step': stats['steps'], 'stage': stage, 'reason': reason, 'consecutive': consecutive_errors,
+                    })
+                    repair += f' Validation error: {reason}.' + REPAIR_EXAMPLE
+                    if consecutive_errors >= CONSECUTIVE_ERROR_LIMIT or stats['format_errors'] >= TOTAL_ERROR_LIMIT:
+                        stats.update(end=f'format_errors: {reason}', error=reason)
+                        break
+                elif stats["format_errors"] > 5:
                     stats["end"] = f"format_errors: {exc}"
                     break
                 continue
@@ -328,16 +443,20 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
                        "input_sha256": hashlib.sha256(png).hexdigest()}
             if memory_protocol:
                 command.update(memory=memory, memory_update=obj['memory_update'])
+                if memory_profile:
+                    command['memory_profile'] = memory_profile
             if reviewing:
                 command["intervention"] = {
                     "actor": actor, "version": version, "teacher": model, "proposal": proposal,
                     "steps_needed": obj["steps_needed"], "remaining": max_steps - len(executed),
                     **({"error_type": obj["error_type"]} if actor == "correction" else {}),
                     "evidence": obj.get("evidence"), "frame_sha256": hashlib.sha256(png).hexdigest(),
-                    "state_sha256": state_digest(f"{task}:{seed}", len(executed), goal, executed, png, memory=memory)}
+                    "state_sha256": state_digest(f"{task}:{seed}", len(executed), goal, executed, png, memory=memory,
+                                                 memory_profile=memory_profile)}
             ev = send(json.dumps(command))
             if ev["event"] == "stale_frame":
                 stats['stale_frames'] = stats.get('stale_frames', 0) + 1
+                stats['last_stale'] = {k: ev[k] for k in ('step', 'action_type', 'rechecks') if k in ev}
                 stale += 1
                 if stale >= 3:
                     stats['end'] = 'device_frame_drift' if stats['runtime_backend'] == 'docker_emulator' else 'stale_frame'
@@ -346,10 +465,13 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
             stale = 0
             stats["steps"] += 1
             if ev['event'] == 'runtime_failed':
-                stats.update(end='recorder_failed', error=ev.get('error', 'Emulator runtime failure'))
+                error = recorder_error(ev) if repair_proposals else ev.get('error', 'Emulator runtime failure')
+                stats.update(end='recorder_failed', error=error)
                 break
             if ev["event"] == "action_failed" or ev["event"] == "bad_json":
                 stats["action_failed"] += 1
+                if repair_proposals:
+                    stats['error'] = recorder_error(ev)
                 if student or memory_protocol:
                     stats["end"] = "recorder_failed"
                     break
@@ -361,8 +483,12 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
             if memory_protocol:
                 if ev['invalid']:
                     stats['end'] = 'recorder_failed'
+                    if repair_proposals:
+                        stats['error'] = 'runtime marked executed action invalid'
                     break
                 memory = next_memory
+                if repair_proposals:
+                    consecutive_errors = 0  # Only a confirmed step counts as progress.
             stats["invalid_actions"] += ev["invalid"]
             if student:
                 if actor == "correction":
@@ -433,25 +559,28 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
 
 
 def usable(stats):
-    """A blocked run is one the teacher never got to act on: no executed step and every turn refused/unusable."""
-    if stats.get("end") == "gateway_failed":
-        return True
-    if stats.get("blocked"):
+    """Keep actual task outcomes; let the backup redo unavailable teacher runs."""
+    if stats.get("end") == "gateway_failed" or stats.get("blocked"):
         return False
     return not (stats["steps"] == 0 and stats["format_errors"] >= 5)
 
 
-def with_fallback(primary, fallback, task, seed, out, max_steps, log, *, student=None, memory_protocol=False):
-    """Record with the primary teacher; on a refusal, redo the same task+seed with the backup teacher.
+def with_fallback(primary, fallback, task, seed, out, max_steps, log, *, student=None, memory_protocol=False, memory_profile=None):
+    """On refusal or gateway failure, redo the same task+seed with the backup teacher.
 
-    The primary teacher is occasionally blocked on a screen (Opus answers with empty content). Falling back is a
-    re-run of the same episode, not a repair: the backup's own trace has to pass the same gates.
+    Re-record from scratch. The new trace has to pass the same gates; only proposals rejected
+    before dispatch may be corrected in place.
     """
     options = {"student": student} if student else {}
     if memory_protocol:
         options['memory_protocol'] = True
+    if memory_profile:
+        options['memory_profile'] = memory_profile
     stats = episode(primary, task, seed, out, max_steps, log, **options)
-    if fallback and not usable(stats):
+    if fallback and fallback != primary and not usable(stats):
+        print(f'{task}:{seed}: {primary} {stats.get("end", "blocked")}; retry with {fallback}', flush=True)
+        if memory_profile == wm.GATED and not student:
+            options['repair_proposals'] = True
         backup = episode(fallback, task, seed, out, max_steps, log, **options)
         backup["fallback_from"] = primary
         return backup
@@ -465,7 +594,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--models", nargs="+", required=True)
     p.add_argument("--fallback", metavar="MODEL",
-                   help="backup teacher for an episode the primary was blocked on (e.g. claude-opus-5-5)")
+                   help="backup teacher for a refusal or gateway failure")
     p.add_argument("--tasks", nargs="+", required=True)
     p.add_argument("--seed", type=int, nargs="+", default=[7])
     p.add_argument("--rules", nargs="*", default=[], metavar="TASK=FILE",
@@ -474,8 +603,11 @@ if __name__ == "__main__":
     p.add_argument("--max-steps", type=int, default=40)
     p.add_argument("--workers-per-model", type=int, default=2)
     p.add_argument("--memory", action="store_true", help="16-step thought-memory-action-v2")
+    p.add_argument("--memory-profile", choices=[wm.GATED], help="slot and history contract for --memory")
     p.add_argument("--student-version", help="online base model for live same-state corrections on training seeds")
     a = p.parse_args()
+    if a.memory_profile and not a.memory:
+        p.error('--memory-profile requires --memory')
     student = None
     if a.student_version:
         from alvarezgui.config import Settings
@@ -492,10 +624,12 @@ if __name__ == "__main__":
     pools = {m: ThreadPoolExecutor(a.workers_per_model) for m in a.models}
     if a.fallback:
         pools.setdefault(a.fallback, ThreadPoolExecutor(a.workers_per_model))
-        futures = [pools[m].submit(with_fallback, m, a.fallback, t, seed, a.out, a.max_steps, log, student=student, memory_protocol=a.memory)
+        futures = [pools[m].submit(with_fallback, m, a.fallback, t, seed, a.out, a.max_steps, log, student=student, memory_protocol=a.memory,
+                                   memory_profile=a.memory_profile)
                    for seed in a.seed for t in a.tasks for m in a.models]
     else:
-        futures = [pools[m].submit(episode, m, t, seed, a.out, a.max_steps, log, student=student, memory_protocol=a.memory)
+        futures = [pools[m].submit(episode, m, t, seed, a.out, a.max_steps, log, student=student, memory_protocol=a.memory,
+                                   memory_profile=a.memory_profile)
                    for seed in a.seed for t in a.tasks for m in a.models]
     for f in futures:
         f.result()

@@ -27,9 +27,10 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from alvarezgui.h800_launcher import H800_PYTHON, SGLANG_MEMORY
-from alvarezgui.model_service import (PolicyModelService, _parse_action, _read_image, _static_resolver,
-                                        check_coordinate_space, serve)
-from alvarezgui.model import InferenceRequest, InferenceResponse, InvalidActionOutputError, ModelVersionNotFoundError
+from alvarezgui.model_service import (PolicyModelService, _read_image, _static_resolver, check_coordinate_space,
+                                      eval_memory_compat, memory_retry_hint, parse_served_action, serve)
+from alvarezgui.model import (InferenceRequest, InferenceResponse, InvalidActionOutputError,
+                              ModelVersionNotFoundError, RolloutTrace, rollout_input_digest)
 from alvarezgui.model_families import model_family
 from alvarezgui import working_memory as wm
 from alvarezgui.policy_output import (FORMAT_ACTION_SPACES, MAX_TOKENS, THOUGHT_FORMATS, format_for, history_steps,
@@ -60,8 +61,14 @@ def _data_uri(image: Any) -> str:
 
 
 class SglangService:
-    def __init__(self, version: str, path: str, sglang_url: str, output_format: str | None = None) -> None:
+    def __init__(self, version: str, path: str, sglang_url: str, output_format: str | None = None,
+                 *, evaluation: bool = False, route_dir: Path | None = None, trace_dir: Path | None = None) -> None:
+        self.trace_dir = trace_dir if not evaluation else None
         self.version, self.path, self.url = version, path, sglang_url.rstrip("/")
+        self.route_dir = route_dir if not evaluation else None
+        if self.route_dir is not None:
+            from alvarezgui.route_replay import check_config
+            check_config(json.loads((Path(path) / 'config.json').read_text()))
         policy_path = Path(path) / "policy_config.json"
         policy = json.loads(policy_path.read_text()) if policy_path.is_file() else {}
         check_coordinate_space(policy, path)
@@ -78,6 +85,8 @@ class SglangService:
             raise ValueError("unsupported checkpoint visual views")
         self.history_steps = wm.WINDOW if not self.trained and self.output_format == wm.FORMAT else history_steps(policy)
         self.history_outcomes = policy_history_outcomes(policy)
+        self.memory_profile = policy.get('memory_profile')
+        self.memory_compat = eval_memory_compat(policy, evaluation)
         self.max_tokens = policy.get("max_tokens")
         if self.output_format == wm.FORMAT:
             from tokenizers import Tokenizer
@@ -108,15 +117,18 @@ class SglangService:
                              f"{request.action_space} action space")
         return format_for(request.action_space, self.output_format in THOUGHT_FORMATS)
 
-    def body(self, request: InferenceRequest) -> dict[str, Any]:
+    def body(self, request: InferenceRequest, image: Any = None) -> dict[str, Any]:
         output_format = self.format_for(request)
-        image = _read_image(request.image_uri, request.timeout_ms / 1000)
+        if image is None:
+            image = _read_image(request.image_uri, request.timeout_ms / 1000)
         content: list[dict[str, Any]] = [{"type": "image_url", "image_url": {"url": _data_uri(image)}}]
         history = recent(request.history, self.history_steps)
         if output_format == wm.FORMAT:
             wm.check_tokens(request.memory, self.memory_tokenizer)
+        hint = memory_retry_hint(request.hint, self.memory_compat and not request.trace_rollout)
         content.append({"type": "text",
-                        "text": policy_instruction(request.instruction, output_format, history, request.hint, memory=request.memory,
+                        "text": policy_instruction(request.instruction, output_format, history, hint, memory=request.memory,
+                                                  memory_profile=self.memory_profile,
                                                   history_outcomes=self.history_outcomes, base_model=not self.trained)})
         body = {"model": "default", "messages": [{"role": "user", "content": content}],
                 "temperature": request.temperature,
@@ -139,32 +151,66 @@ class SglangService:
         if request.model_version != self.version:
             raise ModelVersionNotFoundError(request.model_version)
         output_format = self.format_for(request)
-        http = Request(f"{self.url}/v1/chat/completions", data=json.dumps(self.body(request)).encode(),
+        image = _read_image(request.image_uri, request.timeout_ms / 1000)
+        body = self.body(request, image)
+        trace_input = None
+        if (request.trace_rollout or self.trace_dir is not None) and request.temperature == 1.0:
+            body['return_token_ids'] = True
+            if self.route_dir is not None:
+                body['return_routed_experts'] = True
+            trace_input = rollout_input_digest(body['messages'][0]['content'][1]['text'], image)
+        del image
+        http = Request(f"{self.url}/v1/chat/completions", data=json.dumps(body).encode(),
                        headers={"Content-Type": "application/json"}, method="POST")
         remaining = request.timeout_ms / 1000 - (time.monotonic() - started)
         if remaining <= 0:
             raise TimeoutError
         with urlopen(http, timeout=remaining) as response:
-            choice = json.loads(response.read())["choices"][0]
+            result = json.loads(response.read())
+        choice = result['choices'][0]
         raw_output = choice["message"]["content"] or ""
         tokens = (choice.get("logprobs") or {}).get("content") or []
         entropy = topk_entropy([token.get("top_logprobs") or [] for token in tokens])
         self.requests += 1
+        trace = None
+        if trace_input:
+            trace = RolloutTrace.parse_optional({
+                'input_digest': trace_input, 'token_ids': choice.get('response_token_ids'),
+                'logprobs': [token.get('logprob') for token in tokens],
+            })
+            if self.route_dir is not None:
+                from alvarezgui.route_replay import save_routes
+                if not trace:
+                    raise RuntimeError('route_replay requires complete SGLang token IDs and logprobs')
+                try:
+                    trace.route_key = save_routes(self.route_dir, trace, choice.get('prompt_token_ids'),
+                                                  (result.get('sglext') or {}).get('routed_experts'))
+                except (ValueError, OSError) as exc:
+                    raise RuntimeError(f'route_replay capture failed: {exc}') from exc
+        if self.trace_dir is not None:
+            from alvarezgui.route_replay import save_trace
+            if not trace:
+                raise RuntimeError('missing SGLang rollout trace for run-scoped sidecar')
+            try:
+                save_trace(self.trace_dir, self.version, request.request_id, raw_output, trace)
+            except OSError as exc:
+                raise RuntimeError('failed to save rollout trace') from exc
         try:
-            action = _parse_action(raw_output, output_format)
-            if output_format == wm.FORMAT:
-                wm.check_tokens(wm.apply(request.memory, action['memory_update']), self.memory_tokenizer, raw_output)
+            action, normalized = parse_served_action(raw_output, output_format, request, self.memory_profile,
+                                                     getattr(self, 'memory_tokenizer', None), self.memory_compat)
         except (InvalidActionOutputError, ValueError, TypeError) as exc:
             self.rejected += 1
             raise InvalidActionOutputError(
                 f"invalid {output_format} output; raw_output_preview={raw_output[:160]!r}",
                 raw_output=raw_output[:16000], output_format=output_format,
+                rollout_trace=trace if self.route_dir is not None else None,
             ) from exc
         latency_ms = max(0, round((time.monotonic() - started) * 1000))
         self.latencies.append(latency_ms)
         return InferenceResponse(request_id=request.request_id, action=action, raw_output=raw_output,
                                  model_version=self.version, latency_ms=latency_ms,
-                                 output_format=output_format, entropy=entropy)
+                                 output_format=output_format, entropy=entropy, rollout_trace=trace,
+                                 memory_normalized=normalized)
 
 
 def _reserved_ports() -> set[int]:
@@ -326,7 +372,8 @@ class ResidentService:
                 result = {"success": False, "message": exc.read().decode(errors="replace")[:500]}
             if not result.get("success"):
                 raise RuntimeError(f"sglang could not load {path}: {result.get('message')}")
-            service = SglangService(version, path, self.service.url)
+            service = SglangService(version, path, self.service.url, route_dir=self.service.route_dir,
+                                     trace_dir=self.service.trace_dir)
             with self.lock:
                 self.service = service
         finally:
@@ -440,11 +487,14 @@ def run(work: Path) -> None:
             # Serial: concurrent CUDA graph captures peak together and run out of memory.
             url = _start(path, work / "sglang.log", current, memory=memory,
                          extra=tuple(spec.get("sglang_args", ())))  # e.g. --enable-deterministic-inference
-            services[version] = SglangService(version, path, url, spec.get("output_format"))
+            services[version] = SglangService(version, path, url, spec.get("output_format"),
+                                              evaluation=bool(spec.get('eval_id')),
+                                              trace_dir=Path(spec['trace_dir']) if spec.get('trace_dir') else None,
+                                              route_dir=Path(spec['route_dir']) if spec.get('route_dir') else None)
             print(f"serving {version} from {path} via sglang at {url}", flush=True)
         if hf:
             service = PolicyModelService(_static_resolver(hf), max_loaded=len(hf),
-                                     output_format=spec.get("output_format"))
+                                         output_format=spec.get("output_format"), evaluation=bool(spec.get('eval_id')))
             for version in hf:
                 service.load(version)  # No trial should wait for a checkpoint load.
                 services[version] = service

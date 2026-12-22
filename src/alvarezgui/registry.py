@@ -187,6 +187,9 @@ class TrainingConfig(SFTRecipeConfig):
     # Penalize only repeated actions from an unchanged screen; final task success stays a separate metric.
     stuck_penalty: float = Field(default=0.0, ge=-1, le=0)
     group_size: int = Field(default=4, ge=2, le=16)
+    adaptive_group_size: bool = False
+    route_replay: bool = False
+    rollout_trace_sidecar: bool = False
     # ponytail: 100 is only a runaway guard (about 18-36 h at 11-23 min a round), not a tuned limit.
     rounds: int = Field(default=1, ge=1, le=100)
     # Online RL pool. A run's automatic evaluation uses only eval_tasks, never this pool.
@@ -259,6 +262,12 @@ class TrainingRunRequest(BaseModel):
                       "credit_assignment")
         if self.algorithm == "sft" and any(getattr(self.config, name) is not None for name in components):
             raise ValueError("policy-algorithm components apply only to grpo, dapo, dr_grpo and gigpo")
+        if (self.config.route_replay or self.config.rollout_trace_sidecar) and (
+                self.algorithm == 'sft' or self.dataset_version is not None
+                or self.config.batch_size != 1 or self.config.temperature != 1):
+            raise ValueError('route_replay requires online policy training, batch_size=1 and temperature=1')
+        if self.config.adaptive_group_size and (self.algorithm == 'sft' or self.dataset_version is not None):
+            raise ValueError('adaptive_group_size requires online policy training')
         if self.algorithm == "sft" and (self.config.mixed_group_resamples or self.config.stuck_penalty):
             raise ValueError("rollout resampling and stuck penalties require an online policy algorithm")
         if self.algorithm == "sft" and self.dataset_version is None:
@@ -434,6 +443,9 @@ class RegistryStore:
         for key in ("sft_plan", "recipe", "eval_seed"):
             if values["config"][key] is None:
                 values["config"].pop(key)
+        for key in ('route_replay', 'rollout_trace_sidecar'):
+            if not values['config'][key]:
+                values['config'].pop(key)
         fingerprint = _fingerprint(values)
         legacy_values = {key: value for key, value in values.items() if key != "runtime_backend"}
         accepted_fingerprints = {fingerprint}
@@ -983,7 +995,8 @@ class RegistryStore:
             return self.connection.execute(
                 # Seconds, not a timestamp: the launcher compares it with a file's mtime.
                 "SELECT model_version, EXTRACT(EPOCH FROM requested_at)::float8 AS requested_epoch, "
-                "endpoint, token, error FROM model_deployments ORDER BY requested_at"
+                "endpoint, token, error, m.metrics->>'eval_memory_compat' AS eval_memory_compat "
+                "FROM model_deployments d JOIN model_versions m ON m.version = d.model_version ORDER BY requested_at"
             ).fetchall()
 
     def request_deployment(self, version: str) -> dict[str, Any] | None:

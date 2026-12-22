@@ -19,7 +19,7 @@ from alvarezgui.h800_launcher import serving_file
 from alvarezgui.node_agent.android_world_tasks import DOCKER_TASKS, EVAL_SEEDS, format_instruction, official_max_steps, runtime_for_task
 from alvarezgui import working_memory as wm
 from alvarezgui.policy_output import policy_instruction
-from alvarezgui.policy_training import validate_rows
+from alvarezgui.policy_training import memory_rebuild, validate_rows
 from alvarezgui.registry import ANDROID_SFT_SCHEMA
 from alvarezgui.rsi_correction import check_replacement, correction_type
 from alvarezgui.rsi_policy import ASSEMBLE
@@ -34,12 +34,15 @@ CONTRACT = {"schema_version": SCHEMA, "environment": "android_world", "action_sp
             "export_schema": ANDROID_SFT_SCHEMA}
 
 
-def contract(fmt: str) -> dict:
+def contract(fmt: str, memory_profile: str | None = None) -> dict:
+    wm.validate_profile(fmt, memory_profile)
     if fmt == FORMAT:
         return CONTRACT
     if fmt != wm.FORMAT:
         raise ValueError('unsupported trajectory protocol')
-    return {**CONTRACT, 'output_format': fmt, 'history_steps': wm.WINDOW, 'prompt_version': 'android-memory-v2',
+    return {**CONTRACT, 'output_format': fmt, 'history_steps': wm.WINDOW,
+            **({'memory_profile': memory_profile, 'prompt_version': f'android-{memory_profile}'} if memory_profile
+               else {'prompt_version': 'android-memory-v2'}),
             'memory_tokens': wm.MEMORY_TOKENS, 'thought_max_words': wm.WORDS, 'max_tokens': wm.OUTPUT_TOKENS}
 
 
@@ -92,6 +95,7 @@ class TrajectoryDataset:
     correction_weight: float = field(default_factory=lambda: ASSEMBLE["correction_weight"])
     output_format: str = FORMAT
     legacy_archive: bool = False  # Only for verified, immutable pre-v17 exports.
+    memory_profile: str | None = None
 
     @classmethod
     def load(cls, directory: Path, *, check_export: bool = True) -> TrajectoryDataset:
@@ -109,6 +113,7 @@ class TrajectoryDataset:
         dataset = cls(**{name: [json.loads(line) for line in (directory / f"{name}.jsonl").read_bytes().splitlines()]
                          for name in TABLES})
         dataset.output_format = manifest['output_format']
+        dataset.memory_profile = manifest.get('memory_profile')
         dataset.legacy_archive = sidecar.is_file()
         dataset.correction_weight = manifest["correction_weight"]
         if len(dataset.sampling) != manifest["sample_count"]:
@@ -119,6 +124,8 @@ class TrajectoryDataset:
         """Copy canonical episodes, not the parent's sampling weights or training order."""
         if source.legacy_archive:
             raise ValueError("legacy archives must pass the existing replay gates before use")
+        if source.output_format == wm.FORMAT and source.memory_profile != self.memory_profile:
+            raise ValueError('cannot silently change the replay memory profile')
         selected = {e["episode_uid"]: e for e in source.episodes if e["legacy_episode_id"] in episode_ids}
         if len(selected) != len(episode_ids):
             raise ValueError("missing or ambiguous V2 replay episodes")
@@ -130,8 +137,13 @@ class TrajectoryDataset:
         self.corrections.extend(c for c in source.corrections if c["step_uid"] in keys)
         return {s["legacy_id"]: s for s in steps if s["supervision"]["eligible"]}
 
-    def enable_memory(self) -> None:
+    def enable_memory(self, *, profile: str | None = None) -> None:
         """Upgrade complete episodes from their actual chronological decisions, never from training order."""
+        wm.validate_profile(wm.FORMAT, profile)
+        if self.output_format == wm.FORMAT and profile is not None and self.memory_profile != profile:
+            raise ValueError('rebuild memory from the original actions, not a different memory profile')
+        if profile is not None:
+            self.memory_profile = profile
         if self.legacy_archive:
             raise ValueError('legacy archive requires a complete trajectory before migration')
         action_only = {s['step_uid'] for s in self.sampling if s.get('sft_supervision') == 'action_only'}
@@ -147,11 +159,29 @@ class TrajectoryDataset:
                     raise ValueError('missing v2 memory_update')
                 eligible = (step['supervision']['eligible'] and step['step_uid'] not in action_only
                             and decision['action']['type'] != 'terminate')
-                decision['memory_update'] = (wm.migrated_update(decision['thought'], step['step_id'], memory)
-                                             if eligible else {})
-                decision['memory_source'] = 'extractive-v1'
-            states[uid] = wm.apply(memory, decision['memory_update'])
+                if self.memory_profile in wm.PROFILES:
+                    decision['memory_update'] = wm.structured_update(decision['thought'], memory) if eligible else {}
+                    decision['memory_source'] = ('structured-bootstrap-v3' if self.memory_profile == wm.GATED
+                                                 else 'structured-bootstrap-v2')
+                else:
+                    decision['memory_update'] = (wm.migrated_update(decision['thought'], step['step_id'], memory)
+                                                 if eligible else {})
+                    decision['memory_source'] = 'extractive-v1'
+            states[uid] = wm.apply(memory, decision['memory_update'], profile=self.memory_profile)
         self.output_format = wm.FORMAT
+
+    def add_memory_views(self, rows: list[dict]) -> None:
+        """Derive isolated v3 views only from the final, weighted canonical selection."""
+        views = []
+        for sample, row in zip(self.sampling, rows, strict=True):
+            if self.memory_profile != wm.GATED or sample['sample_id'] != row['id'] or 'memory_variant' in row:
+                raise ValueError('expected canonical structured-v3 samples')
+            for variant in ('reset', 'partial'):
+                view = memory_rebuild(row, variant)
+                if view:
+                    views.append(dict(sample_id=view['id'], step_uid=sample['step_uid'], memory_variant=variant,
+                                      role='memory_rebuild', weight=1, weight_reason='default'))
+        self.sampling.extend(views)
 
     def verify_images(self, root: Path) -> None:
         """Check local or CFS assets without trusting a digest in a filename."""
@@ -186,7 +216,7 @@ class TrajectoryDataset:
             grouped[uid][sid] = step
         targets = {}
         fmt = self.output_format
-        width = contract(fmt)['history_steps']
+        width = contract(fmt, self.memory_profile)['history_steps']
         for uid, ep in episodes.items():
             task, seed = ep["task_name"], ep["task_seed"]
             runtime = ep.get('runtime_backend')
@@ -247,13 +277,15 @@ class TrajectoryDataset:
                         "instruction": instruction, "thought": decision["thought"], "output_format": fmt,
                         "history": previous, "history_steps": width,
                         **({'memory': memory} if fmt == wm.FORMAT else {}),
-                        "conversations": [{"role": "user", "content": policy_instruction(instruction, fmt, previous, memory=memory)},
+                        **({'memory_profile': self.memory_profile} if self.memory_profile else {}),
+                        "conversations": [{"role": "user", "content": policy_instruction(
+                            instruction, fmt, previous, memory=memory, memory_profile=self.memory_profile)},
                                           {"role": "assistant", "content": json.dumps(target, ensure_ascii=False,
                                                                                      separators=(',', ':'))}]}
                 if fmt == wm.FORMAT:
                     if not decision or 'memory_update' not in decision:
                         raise ValueError('incomplete memory trajectory')
-                    memory = wm.apply(memory, decision['memory_update'])
+                    memory = wm.apply(memory, decision['memory_update'], profile=self.memory_profile)
                 elif decision and 'memory_update' in decision:
                     raise ValueError('memory decision in v1 trajectory')
                 history.append(_executed(decision) if decision is not None else None)
@@ -261,6 +293,15 @@ class TrajectoryDataset:
         originals = set(targets)
         for sample in self.sampling:
             key = sample["step_uid"]
+            if 'memory_variant' in sample:
+                if (self.memory_profile != wm.GATED or key in originals or key not in targets
+                        or sample.get('role') != 'memory_rebuild' or sample.get('weight') != 1):
+                    raise ValueError('memory rebuild must follow a canonical v3 sample')
+                view = memory_rebuild(targets[key], sample['memory_variant'])
+                if view is None or view['id'] != sample['sample_id']:
+                    raise ValueError('invalid memory rebuild')
+                result.append(view)
+                continue
             duplicate = self.legacy_archive and sample.get("copy_kind") in ("step", "episode")
             row = targets.get(key)
             if row is None:
@@ -315,7 +356,9 @@ class TrajectoryDataset:
                    "roles": dict(Counter(s["role"] for s in self.sampling)),
                    "error_types": dict(Counter(c["error_type"] for c in self.corrections)),
                    "history_only": sum(not s["supervision"]["eligible"] for s in self.steps)}
-        manifest = {**contract(self.output_format), "dataset_version": qc["dataset_version"], "policy_version": qc["policy_version"],
+        if self.memory_profile != qc.get('memory_profile'):
+            raise ValueError('inconsistent memory profile')
+        manifest = {**contract(self.output_format, self.memory_profile), "dataset_version": qc["dataset_version"], "policy_version": qc["policy_version"],
                     "round_id": qc["round_id"], "base_model": qc["base"]["model"],
                     "parent_dataset": qc["base"]["dataset_version"], "sample_count": len(exported),
                     "correction_weight": self.correction_weight, "source_dataset": qc.get("source_dataset"),
@@ -334,7 +377,9 @@ def verify_files(directory: Path, qc: dict, *, check_export: bool = True) -> dic
     data = (directory / 'manifest.json').read_bytes()
     manifest = json.loads(data)
     if (_hash(data) != qc["trajectory"]["manifest_sha256"] or
-            any(manifest.get(k) != v for k, v in contract(qc.get("output_format", FORMAT)).items()) or
+            manifest.get('memory_profile') != qc.get('memory_profile') or
+            any(manifest.get(k) != v for k, v in contract(qc.get('output_format', FORMAT),
+                                                         qc.get('memory_profile')).items()) or
             manifest["dataset_version"] != directory.name or manifest["dataset_version"] != qc["dataset_version"] or
             manifest["policy_version"] != qc["policy_version"] or manifest["base_model"] != qc["base"]["model"] or
             manifest["parent_dataset"] != qc["base"]["dataset_version"] or
@@ -387,7 +432,8 @@ def _legacy_steps(rows: list[dict], prefix: int) -> dict:
 def assemble(raw: dict, chosen: dict, combined: list[dict], qc: dict, origins: dict, root: Path,
              *, dry_run: bool = False, replay_root: Path | None = None) -> TrajectoryDataset:
     """Ingest selected recordings and trusted replay; preserve sampling order independently."""
-    dataset = TrajectoryDataset()
+    dataset = TrajectoryDataset(memory_profile=qc.get('memory_profile'),
+                                correction_weight=qc.get('correction_weight', ASSEMBLE['correction_weight']))
     added = {a["episode_id"]: a for a in qc["added"]}
     replay = qc["replay_pool"]
     protected = set(replay.get("protection", {}).get("extra", []))

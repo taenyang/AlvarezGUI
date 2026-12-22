@@ -150,7 +150,10 @@ MICROVM_KERNEL_IMAGE=/home/github/AlvarezGUI/var/microvm/images/vmlinux
 MICROVM_ROOTFS_IMAGE=/home/github/AlvarezGUI/var/microvm/images/android-rootfs.ext4
 FIRECRACKER_NETWORK_ENABLED=true
 FIRECRACKER_TEMPLATE_ENABLED=true
+ALVAREZ_FIRECRACKER_ACTION_SETTLE_SECONDS=0.5
 ```
+
+Firecracker 的 AndroidWorld 任务在成功发送输入后默认等 500 ms，再返回给调用方，避免下一帧仍显示操作前的界面。`wait` 只等指定时长，`terminate` 直接判分。该配置单位为秒，范围 0–5，设为 0 可关闭；不影响内置冒烟任务或 Docker Emulator。修改后重启对应 Worker，并保持评测节点配置一致。
 
 默认地址池 `192.168.100.0/24` 每台使用一个 `/30`，末段保留给构建器，不能和内部 `192.168.250.0/30` 或主机其他路由冲突。更改 `FIXTURE_PORT` 时同步修改 `SHOPPING_FIXTURE_URL` 的端口。Device Lab APK 还要求本节点的 `CONSOLE_PORT` 可由 veth 侧访问；仅回环监听的控制台不满足。仅在受限网络开放所需服务。
 

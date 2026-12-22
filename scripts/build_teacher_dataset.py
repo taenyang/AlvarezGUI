@@ -113,12 +113,16 @@ def build(episodes: dict[str, list[dict]], steps: int, allow_unfinished: bool,
         # policy lands in after a wrong tap, and the reason the correction row is worth training on.
         actions = [json.loads(row["conversations"][-1]["content"]) for row in members]
         memory = {}
+        profile = members[0].get('memory_profile')
+        wm.validate_profile(fmt_thought, profile)
         for index, row in enumerate(members):
+            if row.get('memory_profile') != profile:
+                raise ValueError('inconsistent recorded memory profile')
             before = memory
             if memory_protocol:
                 if row.get('step_id') != index or row.get('memory') != before or not row.get('thought', '').strip():
                     raise ValueError('missing or inconsistent recorded memory')
-                memory = wm.apply(before, row.get('memory_update'))
+                memory = wm.apply(before, row.get('memory_update'), profile=profile)
             elif 'memory_update' in row or 'memory' in row:
                 raise ValueError('memory rows cannot be exported as v1')
             if not supervised(row):
@@ -147,13 +151,16 @@ def build(episodes: dict[str, list[dict]], steps: int, allow_unfinished: bool,
                     continue
                 text = json.dumps(content, separators=(",", ":"), ensure_ascii=False)
                 parse_policy_output(text, fmt)  # Never write a row serving would reject.
-                out.append({key: value for key, value in row.items() if key not in ("mistake", "corrects_step", "intervention", "capture", "sft_weight", "foreground_package", "episode_uid", "memory", "memory_update")}
+                out.append({key: value for key, value in row.items() if key not in ("mistake", "corrects_step", "intervention", "capture", "sft_weight", "foreground_package", "episode_uid", "memory", "memory_update", "memory_profile")}
                            | {"output_format": fmt, "instruction": instruction, "history": history,
                               **({"thought": thought} if fmt == fmt_thought else {}),
+                              **({'memory_profile': profile} if fmt == wm.FORMAT and profile else {}),
                               **({'memory': before} if fmt == wm.FORMAT else {}),
                               "history_steps": steps,
                               "conversations": [
-                                  {"role": "user", "content": policy_instruction(instruction, fmt, history, memory=before)},
+                                  {"role": "user", "content": policy_instruction(
+                                      instruction, fmt, history, memory=before,
+                                      memory_profile=profile if fmt == wm.FORMAT else None)},
                                   {"role": "assistant", "content": text}]})
 
     report["target_rows"] = len(action_rows)

@@ -10,14 +10,16 @@ import shutil
 import time
 from collections import defaultdict
 from collections.abc import Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from alvarezgui import working_memory as wm
 from alvarezgui.action import COORDINATE_SPACE
 from alvarezgui.sft_plan import make_plan
-from alvarezgui.model_service import _read_image, token_entropies
-from alvarezgui.model_families import ModelFamily, model_family, prepare_model
+from alvarezgui.model import RolloutTrace, rollout_input_digest
+from alvarezgui.model_service import _read_image, eval_memory_compat, token_entropies
+from alvarezgui.model_families import QWEN3_5_MOE, ModelFamily, model_family, prepare_model
 from alvarezgui.policy_output import MAX_TOKENS as POLICY_MAX_TOKENS
 from alvarezgui.node_agent.android_world_tasks import EVAL_SEEDS, parse_app_image
 from alvarezgui.policy_output import (THOUGHT_FORMATS, THOUGHT_MAX_WORDS, history_steps, parse_policy_output,
@@ -56,6 +58,9 @@ def _validate_protocol(row: dict[str, Any], output_format: str, history_outcomes
     prompt = turns[-2].get("content")
     if not isinstance(prompt, str) or not prompt.strip():
         raise DatasetValidationError("final user prompt must be non-empty text")
+    profile = row.get('memory_profile')
+    if profile is not None and (profile not in wm.PROFILES or output_format != wm.FORMAT):
+        raise DatasetValidationError('unsupported memory profile or output format')
     instruction = row.get("instruction")
     if output_format == wm.FORMAT:
         if (not instruction or len(turns) != 2 or not isinstance(row.get('memory'), dict) or history_outcomes
@@ -71,7 +76,7 @@ def _validate_protocol(row: dict[str, Any], output_format: str, history_outcomes
         history = row.get("history", [])
         try:
             expected = (policy_instruction(instruction, output_format, history, history_outcomes=history_outcomes,
-                                           memory=row.get("memory"))
+                                           memory=row.get("memory"), memory_profile=profile)
                         if isinstance(instruction, str) and isinstance(history, list) else None)
         except ValueError:
             expected = None
@@ -89,7 +94,7 @@ def _validate_protocol(row: dict[str, Any], output_format: str, history_outcomes
     try:
         parsed = parse_policy_output(turns[-1].get("content"), output_format)
         if output_format == wm.FORMAT:
-            wm.apply(row['memory'], parsed['memory_update'])
+            wm.apply(row['memory'], parsed['memory_update'], profile=profile)
             if 'memory_update' in row and row['memory_update'] != parsed['memory_update']:
                 raise ValueError('inconsistent memory_update')
         if supervision == 'action_only':
@@ -147,12 +152,44 @@ def _validate_row(row: dict[str, Any], line_number: int) -> dict[str, Any]:
     return row
 
 
+def memory_rebuild(row: dict, variant: str) -> dict | None:
+    """An isolated view of one teacher decision, never an episode transition."""
+    if (row.get('memory_profile') != wm.GATED or not row['memory'] or 'memory_variant' in row
+            or row.get('sft_supervision') == 'action_only' or 'sft_weight' in row):
+        return None
+    target = json.loads(row['conversations'][-1]['content'])
+    # Do not remove a source needed to supervise a transcription or a terminal answer.
+    if target['type'] in ('terminate', 'text'):
+        return None
+    if variant == 'reset':
+        state = {}
+    elif variant == 'partial':
+        # Hide the slot currently observable again, not an unrelated historical fact.
+        visible = wm.structured_update(target['thought'], row['memory']).get('set', {})
+        state = {k: v for k, v in row['memory'].items() if k not in visible}
+        if not state or state == row['memory']:
+            return None
+    else:
+        raise DatasetValidationError('unknown memory variant')
+    delta = wm.structured_update(target['thought'], state)
+    if not delta.get('set'):
+        return None
+    target['memory_update'] = delta
+    prompt = policy_instruction(row['instruction'], wm.FORMAT, row['history'], memory=state, memory_profile=wm.GATED)
+    return {**row, 'id': f"{row['id']}~{variant}", 'memory': state, 'memory_variant': variant,
+            **({'memory_update': delta} if 'memory_update' in row else {}),
+            'conversations': [dict(role='user', content=prompt),
+                              dict(role='assistant', content=json.dumps(target, ensure_ascii=False, separators=(',', ':')))]}
+
+
 def validate_rows(rows: list[dict[str, Any]], output_format: str,
                   algorithm: str | None = None) -> tuple[bool, int]:
     """Dataset-wide checks before training; returns (history_outcomes, history window).
 
     ``algorithm=None`` is an upload, whose trainer is not chosen yet: per-algorithm rules are skipped.
     """
+    if rows and any(r.get('memory_profile') != rows[0].get('memory_profile') for r in rows):
+        raise DatasetValidationError('rows disagree on memory profile')
     declared = {bool(row.get("history_outcomes", False)) for row in rows}
     if len(declared) > 1:
         raise DatasetValidationError("rows disagree on history outcomes")
@@ -166,6 +203,10 @@ def validate_rows(rows: list[dict[str, Any]], output_format: str,
         _validate_protocol(row, output_format, history_outcomes)
         if algorithm not in (None, 'sft') and 'sft_supervision' in row:
             raise DatasetValidationError('sft_supervision is only valid for SFT')
+        if 'memory_variant' in row and (row.get('memory_profile') != wm.GATED or algorithm not in (None, 'sft')):
+            raise DatasetValidationError('memory variants require structured-v3 SFT')
+        if algorithm == 'sft' and row.get('memory_profile') in wm.PROFILES:
+            _action_boundary(row['conversations'][-1]['content'])
         if algorithm == "sft" and "sft_weight" in row:
             weight = row["sft_weight"]
             if type(weight) not in (float, int) or not 0 < weight <= 10:
@@ -191,11 +232,21 @@ def validate_rows(rows: list[dict[str, Any]], output_format: str,
         # Sampling order is independent of execution order. History-only steps
         # may separate targets; their updates are checked by canonical export.
         observed = {}
+        variants = {}
         for row in rows:
             key = row['episode_id'], row['step_id']
+            if 'memory_variant' in row:
+                variant = row['memory_variant']
+                if variant not in ('reset', 'partial') or (key, variant) in variants:
+                    raise DatasetValidationError('invalid or duplicate memory variant')
+                variants[key, variant] = row
+                continue
             if key in observed:
                 raise DatasetValidationError('duplicate memory step')
             observed[key] = row
+        for (key, variant), row in variants.items():
+            if key not in observed or memory_rebuild(observed[key], variant) != row:
+                raise DatasetValidationError('memory variant does not reproduce its canonical step')
         for (eid, sid), row in observed.items():
             previous = observed.get((eid, sid - 1))
             if previous:
@@ -364,31 +415,55 @@ def _messages(row: dict[str, Any], image: Any) -> list[dict[str, Any]]:
     return messages
 
 
+def _rollout_image_device(algorithm: str, backend: str | None, family: ModelFamily, device: Any) -> str | None:
+    # SGLang 0.5.23 resizes Qwen images on CUDA. Moving CPU-resized pixels afterwards
+    # is not equivalent, even in BF16. The serving backend is independent of trace availability.
+    if (algorithm in POLICY_ALGORITHMS and backend == 'sglang' and family == QWEN3_5_MOE
+            and getattr(device, 'type', None) == 'cuda'):
+        return str(device)
+    return None
+
+
+def _verify_trace(row: dict) -> bool:
+    # Uncached current must reproduce the same sampled segmentation used to compute old, even without R³.
+    trace = row.get('rollout_trace')
+    return bool(trace and ('old_token_logprobs' not in row or row.get('_restored_sampled_ids')
+                           or (isinstance(trace, dict) and trace.get('route_key'))))
+
+
 def _prepare(
     processor: Any,
     row: dict[str, Any],
     *,
     family: ModelFamily,
     prompt_only: bool = False,
+    image_device: str | None = None,
 ) -> tuple[Any, int]:
     image = _read_image(Path(row["image"]).as_uri(), 30)
     messages = _messages(row, image)
+    if not prompt_only and _verify_trace(row):
+        row['_input_digest'] = rollout_input_digest(row['conversations'][0]['content'], image)
     if prompt_only:
         messages = messages[:-1]
+    template_kwargs = family.chat_template_kwargs
+    if image_device is not None:
+        template_kwargs = {**template_kwargs, 'processor_kwargs': {'images_kwargs': {'device': image_device}}}
     batch = processor.apply_chat_template(
         messages,
         tokenize=True,
         add_generation_prompt=prompt_only,
         return_dict=True,
         return_tensors="pt",
-        **family.chat_template_kwargs,
+        **template_kwargs,
     )
+    if image_device is not None and not batch['pixel_values'].is_cuda:
+        raise RuntimeError('Qwen image processor ignored the requested CUDA device for SGLang rollouts')
     input_length = int(batch.input_ids.shape[-1])
     return batch, input_length
 
 
-def _action_start(tokenizer: Any, content: str, completion_ids: list[int]) -> int:
-    """First action token; never supervise a token straddling the thought boundary."""
+def _completion_offsets(tokenizer: Any, content: str, completion_ids: list[int]) -> tuple[int, list]:
+    """Locate the first unmixed action token in the actual rendered completion."""
     boundary = _action_boundary(content)
     try:
         encoded = tokenizer(content, add_special_tokens=False, return_offsets_mapping=True)
@@ -404,7 +479,116 @@ def _action_start(tokenizer: Any, content: str, completion_ids: list[int]) -> in
             or spans[start - 1][1] != spans[start][0] or spans[-1][1] != len(content)
             or any(not boundary <= left < right <= len(content) for left, right in spans[start:])):
         raise DatasetValidationError('cannot isolate action_only token boundary')
-    return start
+    return start, spans
+
+
+def _action_start(tokenizer: Any, content: str, completion_ids: list[int]) -> int:
+    return _completion_offsets(tokenizer, content, completion_ids)[0]
+
+
+def _structured_loss_weights(tokenizer: Any, content: str, completion_ids: list[int]) -> list[float]:
+    """Allocate per-row loss mass, so long source strings cannot drown out the action."""
+    action, spans = _completion_offsets(tokenizer, content, completion_ids)
+    _, end = json.JSONDecoder().raw_decode(content, len('{"thought":'))
+    if not content.startswith(',"memory_update":', end):
+        raise DatasetValidationError('structured memory requires a canonical memory_update')
+    memory = next((i for i, (left, _) in enumerate(spans) if left >= end), action)
+    if not 0 < memory < action < len(completion_ids):
+        raise DatasetValidationError('cannot separate structured memory loss fields')
+    # Keep the action (including EOS) at 55%. Avoid rewarding empty JSON as much as a real update.
+    delta = json.loads(content)['memory_update']
+    memory_mass = 0.25 if delta else 0.05
+    return ([(0.45 - memory_mass) / memory] * memory +
+            [memory_mass / (action - memory)] * (action - memory) +
+            [0.55 / (len(completion_ids) - action)] * (len(completion_ids) - action))
+
+
+def _gate_scales(rows, plan=None) -> list[float]:
+    """Balance write/skip separately for cold and warm memory over actual weighted exposures."""
+    labels = [None if r.get('sft_supervision') == 'action_only' else
+              (bool(r['memory']), bool(json.loads(r['conversations'][-1]['content'])['memory_update']))
+              for r in rows]
+    mass = defaultdict(float)
+    exposures = (zip(plan.order, plan.weights, strict=True) if plan else
+                 ((i, float(r.get('sft_weight', 1))) for i, r in enumerate(rows)))
+    for i, weight in exposures:
+        mass[labels[i]] += weight
+    scales = {}
+    for warm in (False, True):
+        pos, neg = mass[warm, True], mass[warm, False]
+        if pos and neg:
+            scales[warm, True] = (pos + neg) / (2 * pos)
+            scales[warm, False] = (pos + neg) / (2 * neg)
+    return [scales.get(label, 1.) for label in labels]
+
+
+def _gated_loss_weights(tokenizer, content: str, completion_ids: list[int], scale: float) -> list[float]:
+    """Find the actual BPE branch, including punctuation merged into the preceding field."""
+    action, spans = _completion_offsets(tokenizer, content, completion_ids)
+    decoder = json.JSONDecoder()
+    _, end = decoder.raw_decode(content, len('{"thought":'))
+    field = ',"memory_update":'
+    if not content.startswith(field, end):
+        raise DatasetValidationError('missing canonical memory_update')
+    start = end + len(field)
+    delta, stop = decoder.raw_decode(content, start)
+    alternate = '{}' if delta else '{"set":{"progress":"Observed."}}'
+    alt = tokenizer(content[:start] + alternate + content[stop:], add_special_tokens=False)['input_ids']
+    gate = next((i for i, (a, b) in enumerate(zip(completion_ids, alt)) if a != b), -1)
+    memory = next((i for i, (left, _) in enumerate(spans) if left >= end), action)
+    if not (0 < memory <= gate < action and spans[gate][0] <= start + 1 and action - memory > 1):
+        raise DatasetValidationError('cannot isolate structured-v3 write gate')
+    # Split the remaining 10% between slot identity and the rest of the memory span.
+    # In a combined set/delete the new slot is the primary prediction.
+    slot = set()
+    if delta:
+        key = next(iter(delta.get('set', {})), None) or delta['delete'][0]
+        left = content.index('"' + key + '"', start, stop) + 1
+        slot = {i for i in range(gate + 1, action) if spans[i][0] < left + len(key) and spans[i][1] > left}
+        if not slot or len(slot) >= action - memory - 1:
+            raise DatasetValidationError('cannot isolate structured-v3 slot')
+    rest = (.05 if slot else .10) / (action - memory - 1 - len(slot))
+    weights = ([.20 / memory] * memory + [rest] * (action - memory)
+               + [.55 / (len(completion_ids) - action)] * (len(completion_ids) - action))
+    weights[gate] = .15 * scale
+    for i in slot:
+        weights[i] = .05 / len(slot)
+    return weights
+
+
+def _restore_sampled_ids(batch: Any, p: int, tokenizer: Any, trace: RolloutTrace, answer: str, torch: Any) -> bool:
+    """Recover non-canonical Qwen BPE splits, never a different answer or a missing stop token."""
+    sampled = trace.token_ids
+    rendered = batch.input_ids[0, p:].tolist()
+    if rendered[:len(sampled)] == sampled:
+        return False
+    eos = tokenizer.eos_token_id
+    if sampled[-1] != eos or eos not in rendered:
+        return False
+    end = rendered.index(eos)
+    # Only replace ordinary text. Keep the template's EOS and trailing newline exactly as rendered.
+    text_ids = sampled[:-1]
+    special = set(tokenizer.all_special_ids) | {eos, tokenizer.pad_token_id}
+    if (not text_ids or any(i >= tokenizer.vocab_size or i in special for i in text_ids)
+            or any(i in special for i in rendered[:end])):
+        return False
+
+    def decode(ids):
+        return tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+
+    if decode(text_ids) != answer or decode(rendered[:end]) != answer or decode(rendered[end + 1:]).strip():
+        return False
+    stop = p + end
+    # The image prefix is unchanged; every inserted token is an attended text token.
+    for key, fill in (('attention_mask', 1), ('mm_token_type_ids', 0)):
+        if key in batch:
+            mask = batch[key]
+            if mask.shape != batch.input_ids.shape or not (mask[:, p:stop] == fill).all():
+                raise DatasetValidationError(f'invalid Qwen completion {key}')
+            batch[key] = torch.cat((mask[:, :p], mask.new_full((1, len(text_ids)), fill), mask[:, stop:]), dim=1)
+    ids = batch.input_ids
+    batch['input_ids'] = torch.cat((ids[:, :p], ids.new_tensor([text_ids]), ids[:, stop:]), dim=1)
+    return True
 
 
 def _masked_batch(
@@ -413,12 +597,20 @@ def _masked_batch(
     torch: Any,
     *,
     family: ModelFamily,
+    image_device: str | None = None,
 ) -> tuple[Any, Any]:
-    batch, _ = _prepare(processor, row, family=family)
-    prompt, prompt_length = _prepare(processor, row, family=family, prompt_only=True)
+    batch, _ = _prepare(processor, row, family=family, image_device=image_device)
+    prompt, prompt_length = _prepare(processor, row, family=family, prompt_only=True, image_device=image_device)
     if not torch.equal(batch.input_ids[:, :prompt_length], prompt.input_ids):
         # Loss masking assumes the chat template renders the prompt identically with and without the answer.
         raise ValueError(f"{family.name} chat template: the prompt is not a prefix of the full conversation")
+    trace = RolloutTrace.parse_optional(row['rollout_trace']) if _verify_trace(row) else None
+    # image_device is enabled only for online Qwen MoE policies sampled by SGLang.
+    if (trace and image_device is not None and family == QWEN3_5_MOE
+            and trace.input_digest == row.get('_input_digest')
+            and _restore_sampled_ids(batch, prompt_length, processor.tokenizer, trace,
+                                     row['conversations'][-1]['content'], torch)):
+        row['_restored_sampled_ids'] = True
     if row.get('output_format') == wm.FORMAT and not row.get('invalid_output'):
         try:
             delta = json.loads(row['conversations'][-1]['content'])['memory_update']
@@ -435,6 +627,15 @@ def _masked_batch(
     labels[:, :prompt_length] = -100
     if getattr(processor, "tokenizer", None) is not None:
         labels[labels == processor.tokenizer.pad_token_id] = -100
+    if trace:
+        shifted = labels[..., 1:]
+        completion = shifted[shifted != -100].tolist()
+        n = len(trace.token_ids)
+        # A truncated trace cannot match if the remaining labels contain answer text.
+        row['_tokens_match'] = completion[:n] == trace.token_ids and (
+            not completion[n:] or not processor.tokenizer.decode(completion[n:], skip_special_tokens=True).strip())
+        if row.get('_restored_sampled_ids') and (not row['_tokens_match'] or trace.input_digest != row.get('_input_digest')):
+            raise DatasetValidationError('sampled completion changed after old logprob computation')
     if "tgt_sizes" in batch and "target_sizes" not in batch:
         batch["target_sizes"] = batch.pop("tgt_sizes")
     return batch, labels
@@ -606,6 +807,17 @@ def _load_sft_state(model: Any, optimizer: Any, torch: Any, path: Path) -> None:
         torch.cuda.set_rng_state_all(rng["cuda"])
 
 
+def _sft_memory_settings(base_model: str, profile: str | None) -> dict:
+    # The selected full-weight alias owns evaluation behavior, not its pre-merge adapter.
+    path = Path(base_model) / 'policy_config.json'
+    policy = json.loads(path.read_bytes()) if path.is_file() else {}
+    if not eval_memory_compat(policy, evaluation=True):
+        return {}
+    if profile != wm.GATED:
+        raise DatasetValidationError('flat-set-v1 continuation requires structured-v3 rows')
+    return {'eval_memory_compat': policy['eval_memory_compat']}
+
+
 def train(
     algorithm: str,
     base_model: str,
@@ -638,6 +850,8 @@ def train(
     save_every: int | None = None,
     resume_every_updates: int | None = None,
     sampling_temperature: float | None = None,
+    rollout_backend: str | None = None,
+    route_dir: Path | None = None,
     cards: int = 1,
 ) -> dict[str, Any]:
     """Train and save a checkpoint.
@@ -744,6 +958,10 @@ def train(
                                              or not isinstance(sampling_temperature, (int, float))
                                              or not math.isfinite(sampling_temperature) or sampling_temperature < 0):
         raise ValueError("sampling_temperature must be finite and non-negative")
+    if route_dir is not None:
+        if (algorithm not in POLICY_ALGORITHMS or rollout_backend != 'sglang' or sampling_temperature != 1
+                or batch_size != 1 or not compute_old_logprob or any('old_token_logprobs' in r for r in rows)):
+            raise ValueError('route_replay requires fresh SGLang policy rows, T=1, batch_size=1 and old recomputation')
     logit_scale = float(sampling_temperature) if sampling_temperature else 1.0
     # PPO ratios use the model's continuous distribution. top-k/top-p are rollout exploration knobs, not a
     # differentiable policy: their hard masks put sampled tokens at a -103 logprob floor after tiny updates,
@@ -751,6 +969,9 @@ def train(
     # for an unchanged policy even when rollouts truncate sampling.
     # Whether history lines carry "-> app". Serving renders the same lines the checkpoint trained on.
     history_outcomes, window = validate_rows(rows, output_format, algorithm)
+    profile = rows[0].get('memory_profile')
+    if algorithm in POLICY_ALGORITHMS and base_policy.get('memory_profile') != profile:
+        raise DatasetValidationError('rollout memory profile does not match the sampling checkpoint')
     plan = None
     if sft_plan is not None:
         if algorithm != 'sft':
@@ -767,8 +988,10 @@ def train(
     policy_config = {
         "output_format": output_format,
         "coordinate_space": COORDINATE_SPACE,
+        **(_sft_memory_settings(base_model, profile) if algorithm == 'sft' else {}),
         "max_tokens": POLICY_MAX_TOKENS[output_format],
         **({'memory_tokens': wm.MEMORY_TOKENS, 'thought_max_words': wm.WORDS} if output_format == wm.FORMAT else {}),
+        **({'memory_profile': profile} if profile else {}),
         "finetuning_method": finetuning_method,
         "train_merger_mlp": train_merger_mlp,
         **top_layer_options,
@@ -786,6 +1009,7 @@ def train(
         checkpoint_dir = Path(checkpoint_dir)
         recipe = {
             "version": 1, "base_model": str(training_path), "adapter_base": adapter_base,
+            **({'eval_memory_compat': policy_config['eval_memory_compat']} if 'eval_memory_compat' in policy_config else {}),
             "learning_rate": learning_rate, "gradient_accumulation": gradient_accumulation,
             "finetuning_method": finetuning_method, "output_format": output_format,
             "seed": seed, "train_merger_mlp": train_merger_mlp,
@@ -879,11 +1103,24 @@ def train(
 
     preprocessing_seconds = 0.0
     cached_batches: dict[int, tuple[Any, Any]] = {}
+    field_weights: dict[int, list[float]] = {}
+    gate_scales = _gate_scales(rows, plan) if profile == wm.GATED and algorithm == 'sft' else None
+
+    image_device = _rollout_image_device(algorithm, rollout_backend, family, accelerator.device)
+
+    if route_dir is not None and (not image_device or accelerator.num_processes != 1):
+        raise ValueError('route_replay requires single-process CUDA Qwen3.5 MoE training')
+
+    def replay_context(index, batch, labels):
+        if route_dir is None:
+            return nullcontext()
+        from alvarezgui.route_replay import replay
+        return replay(accelerator.unwrap_model(model), route_dir, rows[index], batch['input_ids'], labels)
 
     def masked_batch(row: dict[str, Any]) -> tuple[Any, Any]:
         nonlocal preprocessing_seconds
         before = time.monotonic()
-        result = _masked_batch(processor, row, torch, family=family)
+        result = _masked_batch(processor, row, torch, family=family, image_device=image_device)
         preprocessing_seconds += time.monotonic() - before
         return result
 
@@ -923,6 +1160,7 @@ def train(
         loss_weights = [weight * len(raw_weights) / sum(raw_weights) for weight in raw_weights]
     upper_clip = 1 + (clip_epsilon if clip_epsilon_high is None else clip_epsilon_high)
     old_logprob_seconds = 0.0
+    parity = {}
     if algorithm in POLICY_ALGORITHMS and compute_old_logprob:
         before_old_logprob = time.monotonic()
         model.eval()
@@ -933,7 +1171,7 @@ def train(
                     continue
                 batch, labels = sample_batch(index)
                 batch = _move(batch, accelerator.device)
-                with accelerator.autocast():
+                with replay_context(index, batch, labels), accelerator.autocast():
                     logits = model(**batch, use_cache=False).logits
                 old_tokens = _sample_token_logprobs(torch, logits, labels.to(logits.device), logit_scale)
                 row["old_token_logprobs"] = old_tokens.detach().cpu().tolist()
@@ -943,6 +1181,9 @@ def train(
                 del logits
         model.train()
         old_logprob_seconds = time.monotonic() - before_old_logprob
+        if sampling_temperature == 1.0:
+            parity = _rollout_parity(rows)
+            print(json.dumps({'event': 'rollout_parity', **parity}), flush=True)
     remainder = len(dataloader) % gradient_accumulation
     for epoch in range(completed_epochs, epochs):
         if plan is not None:
@@ -972,15 +1213,37 @@ def train(
                 batch_weights = plan.weights[len(losses):len(losses) + len(indices)]
             samples = [sample_batch(index) for index in indices]
             batch, labels = samples[0] if len(samples) == 1 else _collate_sft(samples, processor, torch, family=family)
+            token_weights = None
+            if profile in wm.PROFILES and algorithm == 'sft':
+                # Prepare on CPU before moving the batch. Padding and masked prompt tokens have no weight.
+                token_weights = torch.zeros_like(labels, dtype=torch.float32)
+                for offset, index in enumerate(indices):
+                    row = rows[index]
+                    valid = labels[offset] != -100
+                    if row.get('sft_supervision') == 'action_only':
+                        token_weights[offset, valid] = 1.0
+                    else:
+                        if index not in field_weights:
+                            args = (processor.tokenizer, row['conversations'][-1]['content'], labels[offset, valid].tolist())
+                            field_weights[index] = (_gated_loss_weights(*args, gate_scales[index]) if gate_scales is not None
+                                                    else _structured_loss_weights(*args))
+                        token_weights[offset, valid] = torch.tensor(field_weights[index])
+                if gate_scales is not None:
+                    # _sft_sample_losses divides by each row's token mass. Undo that division for
+                    # reweighted gates only; retain action-only averaging and curriculum weights.
+                    batch_weights = [weight * (1. if rows[i].get('sft_supervision') == 'action_only'
+                                               else sum(field_weights[i]))
+                                     for i, weight in zip(indices, batch_weights or [1.] * len(indices), strict=True)]
             before_training = time.monotonic()
             batch = _move(batch, accelerator.device)
             labels = labels.to(accelerator.device)
-            with accelerator.accumulate(model):
+            with accelerator.accumulate(model), replay_context(indices[0], batch, labels):
                 with accelerator.autocast():
                     outputs = model(**batch, use_cache=False)
                     labels = labels.to(outputs.logits.device)  # The last layers' card when the model is split.
                     if algorithm == "sft":
-                        sample_losses = _sft_sample_losses(torch, outputs.logits, labels, batch_weights)
+                        sample_losses = _sft_sample_losses(torch, outputs.logits, labels, batch_weights,
+                                                          token_weights=token_weights)
                         loss = sample_losses.mean()
                     else:
                         completion = labels[..., 1:] != -100
@@ -1102,6 +1365,8 @@ def train(
         "preprocessing_seconds": preprocessing_seconds,
         "training_seconds": training_seconds,
         "old_logprob_seconds": old_logprob_seconds,
+        **parity,
+        **({'route_replay': True, 'route_replay_rows': len(rows)} if route_dir is not None else {}),
         "samples_per_second": (len(losses) - initial_steps) / training_seconds if training_seconds else 0.0,
         "peak_gpu_memory_bytes": int(torch.cuda.max_memory_allocated(accelerator.device)) if on_cuda else 0,
         "batch_size": batch_size,
@@ -1116,6 +1381,7 @@ def train(
         "train_merger_mlp": train_merger_mlp,
         **top_layer_options,
         "output_format": output_format,
+        **{k: policy_config[k] for k in ('memory_profile', 'eval_memory_compat') if k in policy_config},
         "visual_views": "full",
         "seed": seed,
         "group_size": group_size if algorithm in POLICY_ALGORITHMS else 0,
@@ -1134,7 +1400,39 @@ def train(
     return metrics
 
 
-def _sft_sample_losses(torch: Any, logits: Any, labels: Any, weights: list[float] | None = None) -> Any:
+def _rollout_parity(rows: list[dict]) -> dict:
+    """Compare sampled tokens only. Chat templates can append extra EOS/newline labels."""
+    metrics = dict(parity_missing_rows=0, parity_input_mismatches=0, parity_token_mismatches=0,
+                   parity_matched_rows=0, parity_restored_rows=0, parity_tokens=0)
+    deltas = []
+    for row in rows:
+        trace = row.get('rollout_trace')
+        if not trace or '_tokens_match' not in row:
+            metrics['parity_missing_rows'] += 1
+            continue
+        if trace['input_digest'] != row.get('_input_digest'):
+            metrics['parity_input_mismatches'] += 1
+            continue
+        probs = trace['logprobs']
+        if not row['_tokens_match'] or not probs or len(probs) != len(trace['token_ids']):
+            metrics['parity_token_mismatches'] += 1
+            continue
+        metrics['parity_matched_rows'] += 1
+        if row.get('_restored_sampled_ids'):
+            metrics['parity_restored_rows'] += 1
+        deltas.extend(a - b for a, b in zip(row['old_token_logprobs'], probs))
+    if deltas:
+        absolute = sorted(map(abs, deltas))
+        metrics.update(parity_tokens=len(deltas), parity_max_abs=absolute[-1],
+                       parity_p99_abs=absolute[math.ceil(0.99 * len(absolute)) - 1])
+        # A broken response must not abort training or serialize an infinite metric.
+        if max(deltas) < 700:
+            metrics['parity_k3'] = math.fsum((math.expm1(d) - d) / len(deltas) for d in deltas)
+    return metrics
+
+
+def _sft_sample_losses(torch: Any, logits: Any, labels: Any, weights: list[float] | None = None,
+                       *, token_weights: Any = None) -> Any:
     """Average assistant-token loss independently for each sample, ignoring padding."""
     shifted_labels = labels[..., 1:].contiguous()
     mask = shifted_labels != -100
@@ -1147,7 +1445,13 @@ def _sft_sample_losses(torch: Any, logits: Any, labels: Any, weights: list[float
         logits[..., :-1, :][mask], shifted_labels[mask], reduction="none",
     )
     per_sample = torch.zeros(len(counts), device=logits.device, dtype=token_losses.dtype)
-    losses = per_sample.index_add(0, mask.nonzero()[:, 0], token_losses) / counts
+    owners = mask.nonzero()[:, 0]
+    if token_weights is not None:
+        mass = token_weights[:, 1:].to(logits.device)[mask]
+        token_losses = token_losses.float() * mass
+        per_sample = per_sample.float()
+        counts = per_sample.index_add(0, owners, mass)
+    losses = per_sample.index_add(0, owners, token_losses) / counts
     return losses if weights is None else losses * losses.new_tensor(weights)
 
 

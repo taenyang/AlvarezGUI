@@ -87,6 +87,7 @@ def runtime_from_settings(settings: Settings) -> Runtime:
             network_prefix_len=settings.firecracker_network_prefix_len,
             network_sandbox_prefix_len=settings.firecracker_network_sandbox_prefix_len,
             template_enabled=settings.firecracker_template_enabled,
+            action_settle_seconds=settings.firecracker_action_settle_seconds,
             ip_binary=settings.firecracker_ip_binary,
             guest_adb_port=settings.guest_adb_port,
             guest_screen_bridge_port=settings.guest_screen_bridge_port,
