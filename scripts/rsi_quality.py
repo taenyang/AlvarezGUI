@@ -20,7 +20,8 @@ from build_teacher_dataset import build
 from rsi_replay import eligible, excluded_seed
 
 
-def _validate(eid: str, rows: list[dict], expected: tuple[str, str] | None = None) -> tuple[list[dict], bytes]:
+def _validate(eid: str, rows: list[dict], expected: tuple[str, str] | None = None, *,
+              correction_weight: float = ASSEMBLE['correction_weight']) -> tuple[list[dict], bytes]:
     task, seed = eid.rsplit(":", 1)
     if task not in EVAL_NAMES or int(seed) not in TRAIN_SEEDS or excluded_seed(int(seed)) or not eligible(eid, rows):
         raise ValueError("excluded task/seed or inconsistent app_image")
@@ -64,7 +65,8 @@ def _validate(eid: str, rows: list[dict], expected: tuple[str, str] | None = Non
         if expected and correction is None:
             if (not isinstance(meta, dict) or (meta.get("version"), meta.get("teacher")) != expected or
                     meta.get("frame_sha256") != frame_hash.hexdigest() or
-                    meta.get("state_sha256") != state_digest(eid, i, goal, history, data, memory=row.get("memory")) or
+                    meta.get("state_sha256") != state_digest(eid, i, goal, history, data, memory=row.get("memory"),
+                                                           memory_profile=row.get("memory_profile")) or
                     row.get("mistake")):
                 raise ValueError("missing or inconsistent same-state intervention")
             proposal = meta["proposal"]
@@ -94,13 +96,13 @@ def _validate(eid: str, rows: list[dict], expected: tuple[str, str] | None = Non
         if not targets or targets[0]["step_id"] != correction or targets[0]["history"] != history[max(0, correction-window):correction]:
             raise ValueError("correction state not preserved in training input")
         targets[0]['sft_bucket'] = 'correction'
-        targets[0]["sft_weight"] = ASSEMBLE["correction_weight"]
+        targets[0]["sft_weight"] = correction_weight
     validate_rows(targets, wm.FORMAT if memory_protocol else "thought-action-v1", algorithm="sft")
     return targets, digest.digest()
 
 
-def raw_examples(raw: dict, historical: dict, tasks: set[str], *, plans: list[dict] | None = None,
-                 interventions: dict[str, tuple[str, str]] | None = None) -> tuple[dict, dict]:
+def raw_examples(raw: dict, historical: dict | set[str], tasks: set[str], *, plans: list[dict] | None = None,
+                 interventions: dict[str, tuple[str, str]] | None = None, settings: dict = ASSEMBLE) -> tuple[dict, dict]:
     """Reserve space for a verified intervention first, then pack complete short demonstrations."""
     kept, dropped, seen = {}, {}, {}
     # The recording may predate seed preview or come from a different source round.
@@ -122,14 +124,14 @@ def raw_examples(raw: dict, historical: dict, tasks: set[str], *, plans: list[di
             dropped[eid] = "not a target or duplicate of historical episode"
             continue
         try:
-            targets, digest = _validate(eid, raw[eid], interventions.get(eid))
+            targets, digest = _validate(eid, raw[eid], interventions.get(eid), correction_weight=settings['correction_weight'])
         except (ValueError, OSError, SyntaxError, KeyError, AttributeError, IndexError, TypeError) as exc:
             dropped[eid] = str(exc)[:200]
             continue
         if digest in seen:
             dropped[eid] = f"exact duplicate of {seen[digest]}"
             continue
-        if counts[task] + len(targets) > ASSEMBLE["max_new_rows_per_task"]:
+        if counts[task] + len(targets) > settings["max_new_rows_per_task"]:
             dropped[eid] = "per-task row cap"
             continue
         counts[task] += len(targets)

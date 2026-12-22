@@ -7,7 +7,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
+from alvarezgui.config import Settings
 from alvarezgui.node_agent.android_tasks import resolve_android_task
+from alvarezgui.node_agent.factory import runtime_from_settings
 from alvarezgui.node_agent.firecracker import (
     FirecrackerAndroidRuntime,
     FirecrackerConfig,
@@ -70,6 +72,46 @@ class FirecrackerTest(unittest.TestCase):
         # (and this machine, which runs sandboxes) must not leak that in.
         runtime._subnet_claimed = lambda subnet: False
         return runtime
+
+    def test_android_world_settles_once_after_each_input_only(self):
+        runtime = self.runtime(Path("."))
+        runtime._sandboxes["s"] = Sandbox("s", SandboxState.READY, datetime.now(timezone.utc))
+        runtime._screen_sizes["s"] = (1080, 2400)
+        runtime._tasks["s"] = resolve_android_task("android_world", "android_world:ExpenseDeleteMultiple:1")
+        runtime._adb = Mock()
+        runtime._android_world_reward = Mock(return_value={"success": True})
+        with patch("alvarezgui.node_agent.firecracker.time.sleep") as sleep:
+            for action in (
+                {"type": "tap", "x": 500, "y": 500},
+                {"type": "swipe", "x1": 500, "y1": 750, "x2": 500, "y2": 250},
+                {"type": "text", "text": "abc"}, {"type": "long_press", "x": 300, "y": 300},
+                {"type": "home"}, {"type": "enter"}, {"type": "back"},
+            ):
+                with self.subTest(action=action):
+                    sleep.reset_mock()
+                    self.assertFalse(runtime.execute("s", action)["done"])
+                    sleep.assert_called_once_with(0.5)
+            sleep.reset_mock()
+            runtime.execute("s", {"type": "wait", "duration_ms": 100})
+            self.assertTrue(runtime.execute("s", {"type": "terminate", "reason": "done"})["done"])
+            sleep.assert_called_once_with(0.1)
+            runtime._android_world_reward.assert_called_once()
+
+    def test_firecracker_settle_override_and_disable(self):
+        for seconds in (0, 0.25):
+            with self.subTest(seconds=seconds), patch.dict(os.environ, {
+                "ALVAREZ_FIRECRACKER_ACTION_SETTLE_SECONDS": str(seconds),
+            }):
+                settings = Settings(_env_file=None, postgres_password="test", minio_root_password="test-only",
+                                    runtime_backend="firecracker")
+                runtime = runtime_from_settings(settings)
+                self.assertEqual(runtime.config.action_settle_seconds, seconds)
+                runtime._sandboxes["s"] = Sandbox("s", SandboxState.READY, datetime.now(timezone.utc))
+                runtime._tasks["s"] = resolve_android_task("android_world", "android_world:ExpenseDeleteMultiple:1")
+                runtime._adb = Mock()
+                with patch("alvarezgui.node_agent.firecracker.time.sleep") as sleep:
+                    runtime.execute("s", {"type": "home"})
+                    self.assertEqual(sleep.call_args_list, [call(seconds)] if seconds else [])
 
     def test_http_none_body_is_empty(self):
         sock = _FakeSocket()

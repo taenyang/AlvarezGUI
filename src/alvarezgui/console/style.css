@@ -256,6 +256,9 @@ tr.clickable:hover > td { background: var(--wash); }
 .pool-heading, .pool-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; }
 .pool-heading strong { margin-right: auto; overflow-wrap: anywhere; }
 .pool-notice { color: var(--serious); }
+.pool-heading + .pool-legend { margin-top: 10px; }
+.gpu-pool-inputs { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(175px, 100%), 1fr)); column-gap: 14px; margin-bottom: 12px; }
+.gpu-pool-inputs input { width: 100%; min-width: 0; }
 .pool-bar { display: flex; gap: 2px; height: 8px; margin: 12px 0 10px; border-radius: 4px; overflow: hidden; }
 .pool-active { --pool-color: var(--series-1); }
 .pool-warm { --pool-color: var(--good); }
@@ -312,6 +315,12 @@ textarea { width: 100%; min-height: 70px; resize: vertical; }
 .training-form > section, .training-form > details, .rsi-setup > section {
   padding: 15px 0; border-top: 1px solid var(--border);
 }
+.strategy-settings { padding: 14px; background: var(--surface-2); border-radius: 8px; }
+.strategy-settings > summary { font-weight: 600; color: var(--series-1); }
+.strategy-settings > .settings-group { margin: 16px 0; }
+.strategy-actions { margin-top: 14px; }
+.strategy-actions input { min-width: 0; max-width: 100%; }
+.rsi-setup [role=status]:not(:empty) { margin: 10px 0; font-size: 13px; }
 .rsi-setup > section:first-child { border-top: none; padding-top: 0; }
 .settings-group > h3 { margin: 0 0 12px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .settings-group > h3 .hint { color: var(--series-1); font-weight: 500; }
@@ -517,3 +526,53 @@ button.link-count { background: none; border: 0; padding: 0; font: inherit; colo
 .upload-dialog { width: min(520px, 92vw); color: inherit; }
 .upload-dialog::backdrop { background: rgb(0 0 0 / 0.5); }
 .upload-dialog label { display: grid; gap: 4px; margin: 12px 0; }
+
+/* Keep the next action distinct from optional configuration and diagnostics. */
+.rsi-setup [hidden], .rsi-review [hidden], .rsi-current [hidden] { display: none !important; }
+.rsi-setup > .row:first-child { margin-bottom: 14px; }
+.rsi-estimate { padding: 18px; border-radius: 8px; background: var(--surface-2); }
+.rsi-estimate > .row strong { font-size: 19px; }
+.rsi-estimate > .row span { color: var(--series-1); font-weight: 600; }
+.rsi-tiers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 18px 0; gap: 12px; }
+.rsi-tiers > div { border-left: 2px solid var(--border-strong); padding-left: 12px; color: var(--text-secondary); }
+.rsi-tiers span { display: block; margin-bottom: 4px; font-size: 13px; }
+.rsi-tiers strong { color: var(--text-primary); }
+.rsi-advanced { margin: 16px 0; }
+.rsi-advanced > summary { color: var(--text-primary); font-weight: 600; }
+.rsi-advanced > summary span { display: inline-block; margin-left: 12px; font-size: 12px; font-weight: 400; }
+.rsi-advanced .settings-group, .rsi-advanced .strategy-settings { margin-top: 14px; }
+.rsi-advanced .settings-group > h3 { margin-top: 10px; }
+.rsi-advanced .strategy-settings > label { margin-top: 12px; }
+.rsi-advanced .recipe-overview { padding-left: 0; padding-right: 0; }
+.rsi-current, .rsi-review { overflow-wrap: anywhere; }
+.rsi-next:not(:empty) { margin-top: 14px; }
+.rsi-next button, .rsi-review-bar button { min-height: 36px; }
+.rsi-next .primary { padding: 9px 20px; font-size: 14px; }
+.rsi-next .secondary { font-size: 13px; }
+.rsi-next > details { margin-left: auto; }
+.rsi-next > details .row { margin-top: 8px; }
+.rsi-review-bar { padding: 12px 0; background: var(--surface-1); border-bottom: 1px solid var(--border); }
+.rsi-review-bar [role=status] { margin-right: auto; font-weight: 600; }
+.rsi-review-item { padding: 14px 0; }
+.rsi-review-item + .rsi-review-item { border-top: 1px solid var(--grid); }
+.rsi-review-item > textarea { margin: 8px 0; min-height: 52px; }
+.rsi-review-item > textarea:placeholder-shown { border-color: var(--warning); }
+.rsi-review-item.is-removed > textarea { display: none; }
+.rsi-review-item.is-removed strong { text-decoration: line-through; color: var(--text-muted); }
+.rsi-review-item .form { grid-template-columns: minmax(0, 1fr) minmax(0, 3fr); }
+.rsi-review-item .form input { min-width: 0; }
+.rsi-review-item textarea { scroll-margin-top: 200px; }
+.rsi-current .row > strong { min-width: 0; }
+@media (min-width: 1100px) {
+  .rsi-review-bar { position: sticky; top: 68px; z-index: 2; }
+}
+@media (max-width: 620px) {
+  .rsi-tiers, .rsi-review-item .form { grid-template-columns: minmax(0, 1fr); }
+  .rsi-tiers > div { display: flex; align-items: baseline; gap: 4px; padding-left: 8px; }
+  .rsi-tiers span { margin: 0 auto 0 0; }
+  .rsi-advanced > summary span { display: block; margin: 4px 0 0 16px; }
+  .rsi-setup, .rsi-current, .rsi-review { padding: 14px; }
+  .rsi-next > details { margin-left: 0; }
+  .rsi-estimate { padding: 12px; }
+  .rsi-review-bar { position: sticky; top: 110px; z-index: 2; }
+}

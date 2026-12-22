@@ -23,7 +23,7 @@ from alvarezgui.model_families import model_family
 from alvarezgui import working_memory as wm
 from alvarezgui.policy_output import (FORMAT_ACTION_SPACES, MAX_TOKENS, OUTPUT_FORMATS, THOUGHT_FORMATS,
                                       format_for, history_steps, parse_policy_output,
-                                      policy_history_outcomes, policy_instruction, recent)
+                                      policy_history_outcomes, policy_instruction, recent, wrap_flat_memory)
 from alvarezgui.model import (
     InferenceRequest,
     InferenceResponse,
@@ -134,6 +134,49 @@ def _parse_action(raw_output: str, output_format: str = "action-v1") -> dict[str
             f"raw_output_preview={raw_output[:160]!r}") from exc
 
 
+def eval_memory_compat(policy: dict, evaluation: bool) -> bool:
+    """The alias opts in only for dedicated evaluation services, never training rollouts."""
+    mode = policy.get('eval_memory_compat')
+    if mode is None:
+        return False
+    if (mode != 'flat-set-v1' or policy.get('memory_profile') != wm.GATED
+            or policy.get('output_format') != wm.FORMAT):
+        raise ValueError('flat-set-v1 requires structured-v3')
+    return evaluation
+
+
+def memory_retry_hint(hint: str | None, compat: bool) -> str | None:
+    if not compat or not hint:
+        return hint
+    return (hint + '\nInclude a flat top-level action with type after memory_update. '
+            'Use only source_1 through source_8 for source text. Never set empty values; '
+            'use {"delete":["blocker"]} only if a blocker was resolved.')
+
+
+def parse_served_action(raw: str, fmt: str, request: InferenceRequest, profile: str | None,
+                        tokenizer: Any, compat: bool) -> tuple[dict, bool]:
+    """Keep the original completion for auditing and the token limit. Never repair actions."""
+    repaired = False
+    try:
+        action = _parse_action(raw, fmt)
+    except InvalidActionOutputError:
+        if not (compat and fmt == wm.FORMAT and profile == wm.GATED and not request.trace_rollout):
+            raise
+        wrapped = wrap_flat_memory(raw)
+        if wrapped is None:
+            raise
+        action = _parse_action(wrapped, fmt)
+        repaired = True
+    if fmt == wm.FORMAT:
+        after = wm.apply(request.memory, action['memory_update'], profile=profile)
+        wm.check_tokens(after, tokenizer, raw)
+    if repaired:
+        # Also available on mixed-version fleets whose consumers predate the optional response flag.
+        print(json.dumps(dict(event='memory_flat_set', request_id=request.request_id,
+                              model_version=request.model_version)), flush=True)
+    return action, repaired
+
+
 Resolver = Callable[[str], str]
 Loader = Callable[[str], tuple[Any, Any, Any]]
 
@@ -216,7 +259,9 @@ class PolicyModelService:
         max_loaded: int = 2,
         loader: Loader = load_pretrained,
         output_format: str | None = None,
+        *, evaluation: bool = False,
     ) -> None:
+        self.evaluation = evaluation
         if max_loaded < 1:
             raise ValueError("max_loaded must be at least 1")
         if output_format is not None and output_format not in OUTPUT_FORMATS:
@@ -272,6 +317,7 @@ class PolicyModelService:
             raise ValueError("invalid checkpoint token budget")
         window = wm.WINDOW if not trained and output_format == wm.FORMAT else history_steps(policy)
         outcomes = policy_history_outcomes(policy)
+        compat = eval_memory_compat(policy, self.evaluation)
         while len(self.models) >= self.max_loaded:
             self._evict()
         model, processor, self.torch = self.loader(path)
@@ -282,6 +328,8 @@ class PolicyModelService:
             # A base model's budget follows the format it is prompted in; a checkpoint keeps its own.
             "max_tokens": max_tokens if "max_tokens" in policy else None,
             "history_steps": window,
+            "memory_profile": policy.get("memory_profile"),
+            "memory_compat": compat,
             "history_outcomes": outcomes,
         }
         return model, processor
@@ -336,8 +384,11 @@ class PolicyModelService:
                 wm.check_tokens(request.memory, processor.tokenizer)
                 request = request.model_copy(update={'max_tokens': min(request.max_tokens or wm.OUTPUT_TOKENS,
                                                                        wm.OUTPUT_TOKENS)})
+            compat = policy.get('memory_compat', False) and not request.trace_rollout
+            hint = memory_retry_hint(request.hint, compat)
             content.append({"type": "text",
-                            "text": policy_instruction(request.instruction, output_format, history, request.hint, memory=request.memory,
+                            "text": policy_instruction(request.instruction, output_format, history, hint, memory=request.memory,
+                                                      memory_profile=policy.get('memory_profile'),
                                                       history_outcomes=policy["history_outcomes"],
                                                       base_model=not policy["trained"])})
             messages = [{"role": "user", "content": content}]
@@ -347,9 +398,8 @@ class PolicyModelService:
             raw_output, entropy = self._generate(model, processor, messages, request)
         self.requests += 1
         try:
-            action = _parse_action(raw_output, output_format)
-            if output_format == wm.FORMAT:
-                wm.check_tokens(wm.apply(request.memory, action['memory_update']), processor.tokenizer, raw_output)
+            action, normalized = parse_served_action(raw_output, output_format, request, policy.get('memory_profile'),
+                                                     getattr(processor, 'tokenizer', None), compat)
         except (InvalidActionOutputError, ValueError, TypeError) as exc:
             self.rejected += 1
             raise InvalidActionOutputError(
@@ -362,6 +412,7 @@ class PolicyModelService:
             request_id=request.request_id,
             action=action,
             raw_output=raw_output,
+            memory_normalized=normalized,
             model_version=request.model_version,
             latency_ms=latency_ms,
             output_format=output_format,
@@ -463,7 +514,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._reply(404, {"detail": "model version not found"})
         except InvalidActionOutputError as exc:
             self._reply(422, {"detail": str(exc), "raw_output": exc.raw_output,
-                              "output_format": exc.output_format})
+                              "output_format": exc.output_format,
+                              **({'rollout_trace': exc.rollout_trace.model_dump()} if exc.rollout_trace else {})})
         except TimeoutError:
             self._reply(504, {"detail": "inference timeout"})
         except (OSError, ValueError, json.JSONDecodeError) as exc:

@@ -152,6 +152,37 @@ class H800LauncherTest(unittest.TestCase):
             path.write_bytes(b"one\ntwo\n")
             self.assertEqual(_read_complete_lines(path, 4), (["two"], 8))
 
+    def test_relay_round_k3_from_complete_parity_events(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cp = MagicMock()
+            launcher = FakeLauncher(root, root / 'gpu', cp)
+            work = root / 'run_abc' / 'round-2'
+            work.mkdir(parents=True)
+            log = work / 'run.log'
+            event = dict(event='rollout_parity', parity_tokens=123, parity_k3=.00123456)
+            log.write_text(json.dumps(event))
+            launcher.relay('run_abc', work)
+            cp.call.assert_not_called()
+            with log.open('a') as stream:
+                stream.write('\n')
+            launcher.relay('run_abc', work)
+            launcher.relay('run_abc', work)
+            with log.open('a') as stream:
+                stream.write('{"event":"rollout_parity",bad}\n')
+                for changes in [dict(parity_k3=None), dict(parity_k3=float('inf')), dict(parity_k3=-1),
+                                dict(parity_tokens=0), dict(event='other')]:
+                    stream.write(json.dumps({**event, **changes}) + '\n')
+            launcher.relay('run_abc', work)
+            self.assertEqual([c.args[2]['points'] for c in cp.call.call_args_list if c.args[1].endswith('/metrics')],
+                             [[dict(name='rollout/k3', step=2, value=.00123456)]])
+            zero = work.parent / 'round-0'
+            zero.mkdir()
+            (zero / 'run.log').write_text(json.dumps(dict(event, parity_k3=0.0)) + '\n')
+            launcher.relay('run_abc', zero)
+            cp.call.assert_any_call('POST', '/internal/v1/training/runs/run_abc/metrics',
+                                    {'points': [dict(name='rollout/k3', step=0, value=0.0)]})
+
     def test_auto_evaluation_waits_for_the_merged_version_then_submits_once(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -323,6 +354,7 @@ class H800LauncherTest(unittest.TestCase):
             self.assertEqual((spec["base_model"], spec["step_offset"]), (str(root / "alvarez-models/M"), 0))
             self.assertEqual(spec["policy_round"], 0)
             self.assertEqual(spec["sampling_temperature"], 0.7)
+            self.assertEqual(spec["rollout_backend"], "hf")
             self.assertEqual(list(launcher.deployments), ["alvarez-train-abc-0"])
             self.assertIn(str(run_dir / "src"), (run_dir / "round-0/pod.sh").read_text())
             finish_pod(0)
@@ -332,8 +364,10 @@ class H800LauncherTest(unittest.TestCase):
             launcher.tick()  # ...and skipped; round 2's service starts in the same tick.
             self.assertEqual(list(launcher.deployments), ["alvarez-roll-abc-2"])
             serve_round(2, "abc-r0")
+            (run_dir / "round-2/REQUESTED").write_text("abc-r0")  # Resume a pre-backend round.
             launcher.tick()
             spec = json.loads((run_dir / "round-2/spec.json").read_text())
+            self.assertIsNone(spec["rollout_backend"])
             self.assertEqual(spec["policy_round"], 2)
             self.assertEqual((spec["base_model"], spec["step_offset"]),
                              (str(root / "alvarez-checkpoints/run_abc/round-0"), 5))
@@ -447,6 +481,9 @@ class H800LauncherTest(unittest.TestCase):
             self.assertEqual(set(launcher.deployments), {"alvarez-roll-abc", "alvarez-train-abc-w"})
             self.assertTrue(merged0.is_dir())  # In use by the service.
             launcher.tick()  # Round 1 rollouts done.
+            for number in (0, 1):
+                spec = json.loads((run_dir / f"round-{number}/spec.json").read_text())
+                self.assertEqual(spec["rollout_backend"], "sglang")
             finish_round(1, merged=False)  # The last round is not merged.
             launcher.tick()  # Register round 1; all rounds done: succeed and delete both deployments.
             self.assertEqual(agent.finish.call_args.args[:2], ("run_abc", True))
@@ -693,7 +730,9 @@ class H800LauncherTest(unittest.TestCase):
             launcher.start = MagicMock()
             launcher.tick()
             self.assertEqual(launcher.start.call_count, 6)
-            self.assertEqual(heartbeat["capacity"], {})  # The console shows “–”, not adjustable ceilings.
+            self.assertNotIn('max_training_runs', heartbeat['capacity'])
+            self.assertNotIn('max_evaluations', heartbeat['capacity'])
+            self.assertEqual(heartbeat['capacity']['pool_2g'], 0)  # Pool size is not a concurrency limit.
 
 
     def test_cluster_switch_waits_for_runs_and_moves_resident_deployments(self) -> None:
@@ -825,6 +864,14 @@ class H800LauncherTest(unittest.TestCase):
             self.assertEqual(sorted(launcher.deployments), sorted([name, "alvarez-eval-a-m0"]))
             self.assertEqual(json.loads(pod.read_text())["model_version"], "other")
 
+            # The strict resident still serves rollouts, never compatibility evaluations.
+            deployments[0]['eval_memory_compat'] = 'flat-set-v1'
+            launcher.tick_deployments()
+            self.assertEqual(launcher.resident_versions, {'M'})
+            launcher.start_serving({'eval_id': 'eval_b', 'model_versions': ['M']})
+            dedicated = root / 'alvarez-serving/eval_b/models/0/spec.json'
+            self.assertEqual(json.loads(dedicated.read_text())['model_version'], 'M')
+
             deployments.clear()  # Taken offline from the console.
             launcher.tick()
             self.assertEqual(sorted(launcher.deployments), [])
@@ -950,6 +997,22 @@ class H800LauncherTest(unittest.TestCase):
             container = launcher.deployments["alvarez-eval-a-m0"]["spec"]["template"]["spec"]["containers"][0]
             self.assertEqual(container["resources"]["limits"]["baidu.com/gpu_count_best_effort"], "2")
 
+    def test_rollout_backend_follows_published_service_and_per_round_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            launcher = FakeLauncher(root, root / 'gpu', MagicMock())
+            work = root / 'run/round-1'
+            for folder, backend in [(work.parent, 'sglang'), (work, 'hf')]:
+                (folder / 'serve').mkdir(parents=True)
+                (folder / 'serve/spec.json').write_text(json.dumps({'backend': backend}))
+            self.assertEqual(launcher.rollout_backend('base', work), 'hf')
+            launcher.resident_versions.add('base')
+            self.assertIsNone(launcher.rollout_backend('base', work))
+            published = launcher.deployment_work('base')
+            published.mkdir(parents=True)
+            (published / 'spec.json').write_text(json.dumps({'models': {'base': {'backend': 'sglang'}}}))
+            self.assertEqual(launcher.rollout_backend('base', work), 'sglang')
+
     def test_rl_training_uses_rollout_output_format(self) -> None:
         from unittest.mock import patch
 
@@ -962,6 +1025,7 @@ class H800LauncherTest(unittest.TestCase):
                       "clip_epsilon": 0.2, "group_size": 2, "output_format": "action-v1"}
             (work / "spec.json").write_text(json.dumps({
                 "run": {"run_id": "run_x", "algorithm": "grpo", "config": config},
+                "rollout_backend": "sglang",
                 "base_model": "/model", "dataset": str(work / "train.jsonl"),
                 "output_dir": str(work / "output")}))
             with patch("alvarezgui.policy_training.load_dataset",
@@ -969,6 +1033,7 @@ class H800LauncherTest(unittest.TestCase):
                     patch("alvarezgui.policy_training.train", return_value={}) as train:
                 run_pod(work)
             self.assertEqual(train.call_args.kwargs["output_format"], "thought-action-v1")
+            self.assertEqual(train.call_args.kwargs["rollout_backend"], "sglang")
 
 
 if __name__ == "__main__":

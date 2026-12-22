@@ -302,6 +302,21 @@ def rollout_metrics(rollouts: list[dict[str, Any]]) -> dict[str, float]:
     }
 
 
+def _sampling_key(image: str) -> str:
+    # AndroidWorld seeds are variants of one task. Other backends keep their full image key.
+    return image.rsplit(':', 1)[0] if image.startswith('android_world:') else image
+
+
+def _group_size(config: dict, history: dict, image: str) -> int:
+    full = config['group_size']
+    wins, total = history.get(_sampling_key(image), (0, 0))
+    if not total:
+        return full
+    if not wins:
+        return min(full, 4)
+    return min(full, 2) if wins / total > 0.8 else full
+
+
 class TrainingAgent:
     def __init__(
         self,
@@ -424,24 +439,29 @@ class TrainingAgent:
                                   {"Idempotency-Key": f"{run['run_id']}:auto-eval"})
         self.log(run["run_id"], f"queued evaluation {evaluation['eval_id']} of {version}")
 
+    def _sampling_history(self, run: dict, number: int) -> dict:
+        # Only read the previous round, even when recovering a partial enqueue or a skipped update.
+        if not number or not run['config'].get('adaptive_group_size'):
+            return {}
+        path = self.work_root / run['run_id'] / f'round-{number - 1}' / 'sampling.json'
+        return json.loads(path.read_text())
+
     def request_rollouts(self, run: dict[str, Any], round_number: int, policy_version: str) -> None:
         """Queue one round of rollout groups; task idempotency keys make a repeated request a no-op."""
-        config = run["config"]
-        tasks = round_tasks(config, round_number)
-        self.log(run["run_id"], f"round {round_number}: tasks {', '.join(t['app_image'] for t in tasks)}")
-        groups = [
-            {"group_id": f"r{round_number}-t{index}", "task": task}
-            for index, task in enumerate(tasks)
-        ]
-        self.cp.call("POST", f"/internal/v1/training/runs/{run['run_id']}/rollouts", {
-            "round": round_number,
-            "policy_version": policy_version,
-            "group_size": config["group_size"],
-            "max_steps": config["max_steps"],
-            "temperature": config["temperature"],
-            "seed": config.get("seed", 0) + 1000 * round_number,
-            "groups": groups,
-        })
+        config = run['config']
+        history = self._sampling_history(run, round_number)
+        batches = {}
+        for index, task in enumerate(round_tasks(config, round_number)):
+            size = _group_size(config, history, task['app_image'])
+            batches.setdefault(size, []).append({'group_id': f'r{round_number}-t{index}', 'task': task})
+        for size, groups in batches.items():
+            images = ', '.join(g['task']['app_image'] for g in groups)
+            self.log(run['run_id'], f'round {round_number}: group_size={size} tasks {images}')
+            self.cp.call('POST', f"/internal/v1/training/runs/{run['run_id']}/rollouts", {
+                'round': round_number, 'policy_version': policy_version, 'group_size': size,
+                'max_steps': config['max_steps'], 'temperature': config['temperature'],
+                'seed': config.get('seed', 0) + 1000 * round_number, 'groups': groups,
+            })
 
     def refill_zero_variance_groups(self, run: dict[str, Any], round_number: int,
                                     rollouts: list[dict[str, Any]]) -> bool:
@@ -454,24 +474,25 @@ class TrainingAgent:
         budget = config.get("mixed_group_resamples", 0)
         if not budget:
             return False
-        group_size = config["group_size"]
+        history = self._sampling_history(run, round_number)
         grouped: dict[str, list[dict[str, Any]]] = {}
         for rollout in rollouts:
             grouped.setdefault(rollout["group_id"], []).append(rollout)
-        refills: dict[int, list[dict[str, Any]]] = {}
+        refills: dict[tuple[int, int], list[dict[str, Any]]] = {}
         for group_id, members in grouped.items():
+            group_size = _group_size(config, history, members[0]['app_image'])
             scored = [r for r in members if r["outcome"] in SCORED_OUTCOMES]
             generation, remainder = divmod(len(members), group_size)
             if (remainder or not generation or generation > budget or len(scored) != len(members)
                     or len({max(0.0, r["reward_total"]) for r in scored}) > 1):
                 continue
             first = members[0]
-            refills.setdefault(generation, []).append({
+            refills.setdefault((generation, group_size), []).append({
                 "group_id": group_id,
                 "task": {"task_type": first["task_type"], "app_image": first["app_image"],
                          "instruction": first["instruction"]},
             })
-        for generation, groups in refills.items():
+        for (generation, group_size), groups in refills.items():
             self.cp.call("POST", f"/internal/v1/training/runs/{run['run_id']}/rollouts", {
                 "round": round_number,
                 "slot_offset": generation * group_size,
@@ -484,7 +505,7 @@ class TrainingAgent:
             })
         if refills:
             self.log(run["run_id"], f"round {round_number}: refilling {sum(map(len, refills.values()))} "
-                                    f"zero-variance groups (generation {min(refills)})")
+                                    f"zero-variance groups (generation {min(refills)[0]})")
             return True
         return False
 
@@ -512,6 +533,18 @@ class TrainingAgent:
                                     f"{MAX_ROLLOUT_ATTEMPTS} attempts; excluded from training")
         if self.refill_zero_variance_groups(run, round_number, rollouts):
             return None
+        if run.get('config', {}).get('adaptive_group_size'):
+            history = self._sampling_history(run, round_number)
+            for r in rollouts:
+                if r['outcome'] in SCORED_OUTCOMES:
+                    counts = history.setdefault(_sampling_key(r['app_image']), [0, 0])
+                    counts[0] += int(r['outcome'] == 'success')
+                    counts[1] += 1
+            path = self.work_root / run['run_id'] / f'round-{round_number}' / 'sampling.json'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix('.tmp')
+            tmp.write_text(json.dumps(history, sort_keys=True))
+            tmp.replace(path)
         return rollouts
 
     def rows(self, run: dict[str, Any], round_number: int, rollouts: list[dict[str, Any]],
@@ -553,14 +586,17 @@ class TrainingAgent:
                     "instruction": rollout["instruction"],
                     "history": history,
                     "history_steps": window,
+                    **({"memory_profile": policy['memory_profile']} if policy.get('memory_profile') else {}),
                     **({"memory": memory} if output_format == wm.FORMAT else {}),
                     "history_outcomes": outcomes,
                     "output_format": output_format,
                     "conversations": [
                         {"role": "user", "content": policy_instruction(
-                            rollout["instruction"], output_format, history, history_outcomes=outcomes, memory=memory)},
+                            rollout["instruction"], output_format, history, history_outcomes=outcomes, memory=memory,
+                            memory_profile=policy.get('memory_profile'))},
                         {"role": "assistant", "content": output["raw_output"]},
                     ],
+                    **({'rollout_trace': output['rollout_trace']} if output.get('rollout_trace') else {}),
                     "reward": {"total": rollout["reward_total"]},
                     "advantage": advantage,
                     "loss_weight": loss_weight,

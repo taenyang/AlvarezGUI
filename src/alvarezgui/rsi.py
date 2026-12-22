@@ -23,7 +23,7 @@ from alvarezgui.node_agent.android_world_tasks import (
     DOCKER_TASKS, NOOP_EVAL_TASKS, TASK_SETS, official_max_steps, parse_app_image, runtime_for_task,
 )
 from alvarezgui import working_memory as wm
-from alvarezgui.policy_output import invalid_policy_output
+from alvarezgui.policy_output import history_steps, invalid_policy_output
 from alvarezgui.registry import RecipeRef, RegistryStore
 from alvarezgui.rsi_policy import ASSEMBLE, POLICY, STAGES
 
@@ -58,6 +58,10 @@ def compatible_stage(report: dict, stage: str) -> bool:
     versions = report.get("stage_versions")
     if versions is None and (report.get("policy") or report.get("policy_version")) in {"teacher-data-policy-v7", "teacher-data-policy-v8"}:
         versions = {"record": 7}
+    # The unprofiled v21 wire and assembly contracts have not changed.
+    if not report.get('memory_profile') and stage in ('record', 'assemble'):
+        if (versions or {}).get(stage) == {'record': 10, 'assemble': 20}[stage]:
+            return True
     # v8 logs include the evidence required to refund stale frames on resume.
     if report.get('output_format', 'thought-action-v1') == 'thought-action-v1':
         if stage == 'record' and (versions or {}).get(stage) in (8, 9):
@@ -332,6 +336,46 @@ def outdated_champion(row: dict, current: str) -> bool:
     return parent == row["base_version"] and current != parent
 
 
+def memory_contract(model: dict) -> dict:
+    """Use the serving checkpoint: a merged alias can differ from the original LoRA."""
+    from alvarezgui.h800_launcher import cfs_checkpoint
+    from alvarezgui.model_service import eval_memory_compat
+
+    metrics = model.get('metrics') or {}
+    checkpoint = cfs_checkpoint(model.get('checkpoint_uri'))
+    policy = metrics
+    if checkpoint and (checkpoint / 'policy_config.json').is_file():
+        policy = json.loads((checkpoint / 'policy_config.json').read_bytes())
+        for key in ('output_format', 'memory_profile', 'eval_memory_compat'):
+            if metrics.get(key) is not None and metrics[key] != policy.get(key):
+                raise ValueError(f'模型注册信息与检查点不一致：{key}')
+    elif metrics.get('eval_memory_compat') or metrics.get('memory_profile') or metrics.get('output_format') == wm.FORMAT:
+        raise ValueError('无法核验结构化记忆检查点')
+    profile = policy.get('memory_profile')
+    if profile is not None:
+        history_steps(policy)
+        if profile != wm.GATED:
+            raise ValueError('RSI 暂不支持该结构化记忆版本')
+    if eval_memory_compat(policy, evaluation=True) and not metrics.get('eval_memory_compat'):
+        raise ValueError('评测兼容模式未注册，无法保证使用专用评测服务')
+    return {k: policy[k] for k in ('memory_profile', 'eval_memory_compat') if policy.get(k)}
+
+
+def check_round_contract(connection, row: dict, *, paired: bool = False) -> None:
+    diagnosis = row.get('diagnosis') or {}
+    if diagnosis.get('strategy') and diagnosis['strategy']['gate'] != GATE3:
+        raise ValueError('验收规则与建轮快照不同，不能使用其他门槛执行本轮')
+    expected = {k: diagnosis[k] for k in ('memory_profile', 'eval_memory_compat') if diagnosis.get(k)}
+    if not expected:
+        return
+    wm.validate_profile(diagnosis['output_format'], expected.get('memory_profile'))
+    versions = [row['base_version'], row['model_version']] if paired else [row['base_version']]
+    for version in versions:
+        model = RegistryStore(connection).get_model_version(version)
+        if not model or memory_contract(model) != expected:
+            raise ValueError(f'{version} 的记忆或评测兼容模式与本轮快照不一致')
+
+
 def validate_recording(connection, row: dict) -> None:
     """Also gate rounds diagnosed before complete trial coverage was enforced."""
     diagnosis = row.get("diagnosis", {})
@@ -341,6 +385,7 @@ def validate_recording(connection, row: dict) -> None:
     if (fmt not in ('thought-action-v1', wm.FORMAT) or
             (diagnosis.get('recipe') and diagnosis['recipe']['config']['output_format'] != fmt)):
         raise ValueError('本轮录制与训练协议不一致')
+    check_round_contract(connection, row)
     if diagnosis.get("same_state"):
         from alvarezgui.rsi_correction import deployment
         deployment(connection, row["base_version"])
@@ -390,7 +435,17 @@ class RsiStore:
         return history
 
     def create(self, base_version: str, prev_eval_id: str, *, same_state: bool = False,
-               recipe: RecipeRef | None = None) -> dict:
+               recipe: RecipeRef | None = None, strategy_version: int | None = None, digest: str | None = None) -> dict:
+        strategy = None
+        if strategy_version is not None:
+            from alvarezgui.rsi_strategy import resolve, preview, StrategyPreview
+            name, cfg = resolve(self.connection, strategy_version)
+            plan = preview(self.connection, StrategyPreview(base_version=base_version, prev_eval_id=prev_eval_id, config=cfg))
+            if plan['digest'] != digest:
+                raise ValueError('策略、评测或回放数据已变化，请重新预览')
+            recipe, same_state = cfg.recipe, cfg.same_state
+            graded = plan.pop('targets')
+            strategy = dict(name=name, version=strategy_version, **plan)
         snapshot = None
         if recipe is not None:
             config = RegistryStore(self.connection).recipe_config(recipe)
@@ -407,11 +462,20 @@ class RsiStore:
                      "same_state": same_state, "protection_history": self.protection_history(base_version),
                      "infra": sum(t["state"] == "infra" for t in trials)}
         diagnosis['output_format'] = snapshot['config']['output_format'] if snapshot else wm.FORMAT
-        if same_state:
-            row = self.connection.execute("SELECT metrics->>'output_format' AS fmt FROM model_versions WHERE version = %s",
-                                          (base_version,)).fetchone()
-            if row and row.get('fmt') and row['fmt'] != diagnosis['output_format']:
-                raise ValueError('同状态纠错要求底座和录制协议一致；请选择对应配方或关闭同状态纠错')
+        model = RegistryStore(self.connection).get_model_version(base_version)
+        if not model:
+            raise ValueError('底座模型不存在')
+        diagnosis.update(memory_contract(model))
+        wm.validate_profile(diagnosis['output_format'], diagnosis.get('memory_profile'))
+        fmt = (model.get('metrics') or {}).get('output_format')
+        if same_state and fmt and fmt != diagnosis['output_format']:
+            raise ValueError('同状态纠错要求底座和录制协议一致；请选择对应配方或关闭同状态纠错')
+        if strategy:
+            if ({p['task'] for p in graded} != {p['task'] for p in picks}
+                    or any(strategy.get(k) != diagnosis.get(k) for k in ('memory_profile', 'eval_memory_compat'))):
+                raise ValueError('诊断输入已变化，请重新预览')
+            picks = graded
+            diagnosis['strategy'] = strategy
         if snapshot:
             diagnosis["recipe"] = snapshot
         round_id = f"rsi_{uuid.uuid4().hex[:16]}"

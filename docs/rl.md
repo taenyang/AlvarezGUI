@@ -70,6 +70,24 @@ sequenceDiagram
 
 rollout 的 seed 是 `config.seed + 1000 * round`，每题 group 内每条 rollout 的 seed 再依次递增。temperature 默认 1.0：要组内有差异，采样必须随机。
 
+### 从已完成的评测生成 flaky 训练池
+
+```bash
+PYTHONPATH=src .venv/bin/python scripts/build_flaky_pool.py "$EVAL_ID" "$BASE_VERSION" \
+  --exclude-dataset /home/alvarez-datasets/teacher-clean-skills-v2 \
+  --exclude-dataset /home/alvarez-datasets/teacher-clean-skills-memory-v3
+```
+
+脚本使用只读数据库连接，输出 JSON，不创建任务。来源须为已结束的全量正式评测，指定模型每题四次判分完整。按 RSI 口径取成功 1–3 次的操作题，跳过 no-op。每个 `--exclude-dataset` 从 `episodes.jsonl` 和可选的 `holdout.jsonl` 排除同题已用 seed。每题从合规训练 seed 中最多预览 64 个，按完整指令去重，默认最多保留 5 个（`--variants`）。固定指令的不同初始状态会被合并，实际初始化后题面还可能变化。
+
+按 `runtime_backend` 选择 `pools.firecracker` 或 `pools.docker_emulator`，把其中的 `tasks` 和 `tasks_per_round` 合入在线请求的 `config`，去掉 `train_set`。输出仅是任务池片段，仍需设置与底座一致的 `output_format`、轮次、步数和优化参数。训练时继续使用原有组大小和调度规则。若只想覆盖一遍且不重复，可将 `tasks_per_round` 设为池大小的一个不超过 16 的约数，`rounds` 设为对应的商（最多 100）。
+
+### 自适应组大小
+
+在线策略训练可在 `config` 里设置 `"adaptive_group_size": true`，默认关闭。`group_size` 是上限。以 8 为例，未尝试或成功率在 (0, 80%] 的题采 8 条，尝试过但从未成功的题最多采 4 条，成功率超过 80% 的题采 2 条。不会改变每轮选题顺序。
+
+每轮只读本 run 上一轮的累计成功数和已判分次数。AndroidWorld 同题不同环境 seed 共享统计，其他任务按完整 `app_image` 统计。重试后只计最终结果，`error` 不计，`invalid_output` 计失败。零方差组按本轮实际组大小补采。补采结束后原子保存 `round-N/sampling.json`，即使没有梯度也保留。重启后从上一轮重算预算，请保留这些文件。
+
 ### 一条 rollout 的生命周期
 
 | 阶段 | 记录 |
@@ -172,6 +190,26 @@ top-k/top-p 只用于 rollout 探索；PPO ratio 的 old/current 都走未截断
 
 `_validate_grpo_rows` 在训练前检查：每组必须有 `group_size` 条 rollout（除非行上已经带了 episode 级 advantage）；不补算时，policy 行必须有 `old_token_logprobs`。
 
+### 采样与训练一致性诊断
+
+H800 启动器把当轮采样服务的 `rollout_backend` 写入训练 `spec.json`。对于 SGLang 0.5.23 默认采样路径下的 Qwen3.6 MoE（`qwen3_5_moe`），在线策略训练在当前 CUDA 设备上做图像缩放和归一化。先在 CPU 缩放再搬到 GPU 并不等价，差异在 BF16 下仍可能保留。old 和 current 共用同一预处理路径，不依赖温度或 trace；启用 `cache_preprocessed` 时，处理后的张量仍缓存在 CPU。如果处理器忽略 CUDA 请求，训练器报错而非静默使用 CPU。SFT、离线训练、HF 采样、旧 spec 缺少后端信息或其他模型架构保持原有行为。
+
+温度为 1 的在线 SGLang rollout 记录用户提示词和 RGB 像素的联合摘要、输出 token ID 和逐 token logprob。评测不采集。训练器补算 old logprob 时将 `rollout_parity` 写到日志，结果进入本轮 `metrics.json`。H800 launcher 在读到该事件后将有效的 `parity_k3` 按轮次写入 `rollout/k3`，可在 Console「训练实验 → 实验详情 → 指标监控」查看。横轴从 round 0 开始，按轮更新，不按梯度步更新；没有匹配 token 或指标非有限时不补零。诊断不设训练门槛，PPO 继续使用训练器补算的概率。
+
+- 在线 Qwen3.6 MoE 使用 SGLang 采样时，同一回答可能有多种 BPE 分词。若输入摘要一致、采样与模板均有 EOS、两种分词严格解码为同一原文且模板尾部仅余空白，训练器会用实际采样 ID 恢复回答正文，同步调整注意力和多模态掩码，保留 prompt、EOS 和模板后缀。基线与 R³ 的 old/current 共用此规则；`parity_restored_rows` 统计恢复行数。不同回答、截断或含异常特殊符号的序列不会据此替换。
+- 范围限于进入训练的行。`parity_missing_rows` 包括旧服务、不支持追踪的后端、缺失或无效记录以及未补算的行。非法输出可能没有追踪记录。
+- `parity_input_mismatches` 表示提示词或截图不同，未覆盖聊天模板和视觉处理器的内部张量。`parity_token_mismatches` 表示输出 ID 与训练标签不匹配，允许模板追加特殊符号和空白。
+- 只有 `parity_matched_rows` 中的 `parity_tokens` 参与统计。令 d 为训练器减采样端的 token logprob，`parity_p99_abs`、`parity_max_abs` 分别为绝对偏差的 P99 和最大值。`parity_k3` 为 `mean(expm1(d) - d)`，指数可能溢出时省略。受 top-k/top-p 采样影响，该值仅用于诊断，不能当作全词表 KL 的无偏估计。
+
+### 可选：完整 MoE 路由回放（R³）
+
+通过训练请求 `config.route_replay=true` 启用，默认关闭。当前只支持在线策略训练、`temperature=1`、`batch_size=1`、单进程 CUDA（可跨卡）、`qwen3_5_moe` 40 层 × 256 专家 × top-8。可使用梯度累积。采样必须由该 run 专属的 SGLang 0.5.23 服务完成，不复用已上线的共享服务，不回退到 HF。启用前需同步更新控制面、consumer 和 H800 launcher，使用新 run 的代码快照。
+
+- 若部分 consumer 仍不支持 trace，可在两组在线训练中同时显式设 `config.rollout_trace_sidecar=true`（默认关闭）。专属服务在动作解析前将 trace 原子保存至 `<run>/traces`，用策略版本、episode-step 请求 ID 和原始回答的联合摘要索引；launcher 写训练行时找回，缺失即停止。此设置不自动打开专家采集，也不影响评测。要求旧 consumer 仍使用 `episode_id-step_id` 请求 ID。这样可在无法重启 consumer 的情况下更新提交 API 和 launcher 并运行对照。
+- SGLang 启动参数 `--enable-return-routed-experts`，仅在线 trace 请求返回专家。检查 int32 长度、范围以及每组选中 ID 的唯一性后，原子写入 `<run>/routes/<route_key>`，按位置、层、top-k 顺序存裸 uint8，每个位置 320 字节。每条 trace 只增加 64 位十六进制索引，路由文件与整个 run 一起保留，不随服务重启或切换轮次删除。
+- 设 prompt 长 P、实际采样 N 个 token，回放 `[0,P+N-1)`；首个预测使用位置 P−1。最后的采样 token 和模板追加后缀不回放。校验图像与提示词摘要、完整 prompt ID、输出 ID 和文件内容；训练行缺失或不匹配时失败，不静默混用自由路由。非法动作若有原文和 trace，仍走原有惩罚链路。
+- old 无梯度复算、current 前向及梯度检查点反向重算均固定专家 ID，使用各自的当前 router logits 按 HF 的 FP32 softmax 取值并重新归一化。未引入独立参考模型或更换 PPO 分母。`metrics.json` 增加 `route_replay` 与 `route_replay_rows`。比较 `parity_k3` 时区分采样端与 HF 的偏差和 `train/clipped`（current 相对 HF old 的越界率），二者不是同一个量。
+
 ## 4. 常驻 Pod 状态机
 
 H800 是 best-effort 资源，在线 RL 的每轮开销主要来自「起 Pod、加载权重、销毁」，所以优先复用跨轮存活的训练和推理服务，run 结束后回收该 run 的专属资源。第 0 轮起采样服务时就同时拉起训练 worker，让它加载基座与采样重叠；它在 round-0 的 `spec.json` 出现前一直空闲轮询，此后每轮只增量加载 LoRA。
@@ -202,7 +240,7 @@ stateDiagram-v2
 - **权重热更新通过文件交接。** launcher 写 `next.json`，adapter 进程轮询它，调 sglang 的 `/update_weights_from_disk`，成功后原子写 `current.json`；期间 `swap()` 把 `swapping` 置真，推理接口返回 503，consumer 重试。**只有 `current.json` 等于本轮想要的版本、且健康检查通过，launcher 才把 endpoint 发布给控制面**——绝不能让 rollout 用上一轮的权重采样，否则 old_logprob 和实际策略对不上。
 - **swap 失败就停 Pod，不回退。** 服务上一轮的权重比没有服务更危险：训练会静默地用错策略算 ratio。
 - **合并副本有账本。** 需要用新权重继续采样时把 LoRA 合并成完整权重（sglang 不能直接服务 adapter），路径记在 `merged-copies.json`；只有当前在用的那份保留，其余删除，避免 CFS 无限增长。
-- **常驻 Pod 不设重启次数上限。** livenessProbe 原地重启卡死的容器；进程写出 `FAILED` 时，launcher 先撤回 endpoint，再删除 Pod 让 Deployment 重建，并清除失败标记后重试当前轮。日志持续追加到 CFS；如果故障是确定性的配置或代码错误，需要人工取消 run，不能靠重启次数兜底。
+- **常驻 Pod 的普通故障不设重启次数上限。** livenessProbe 重启卡死的容器；普通 `FAILED` 由 launcher 重建 Pod 后重试当前轮。例外是确定性的路由校验失败：训练器写入 `REPLAY_ERROR` 后 launcher 终止该 run，避免在相同数据上无限重试。其他确定性的配置或代码错误仍需人工取消。
 - **所有轮都没有策略更新会失败而不是静默成功。** 如果 `policy_version` 仍是基座，run 标成失败，理由是「没有一轮产生策略更新」，不会给一个和基座完全一样的「训练成功」模型。零方差组经补采形成混合 reward，或通过 stuck shaping 产生非零步级 advantage，都可以形成有效更新。
 
 ## 5. 失败模式与排查
@@ -236,6 +274,23 @@ stateDiagram-v2
 - **服务失败就停，不降级。** 用错权重采样出的数据比没有数据更糟。
 
 ## 8. 历史实验与复核
+
+### Joint v1 配对复算
+
+**结论（2026-12-22）：完整 R³ 降低了同一批已采样 token 的复算偏差；尚未验证 GRPO + R³ 能否提高任务成功率。** 使用 Joint v1 merged、SGLang 0.5.23 TP2 采样、HF BF16 复算。每条样本的两次复算使用相同的权重、图像、prompt 和实际生成 ID，唯一差别是 HF 自主选择专家还是回放 SGLang 的专家 ID。按生成 token 汇总 k3，降幅为 `1 − 回放 k3 / 自由路由 k3`。
+
+| 数据来源 | 样本行 | 生成 token | 自由路由 k3 | 完整 R³ k3 | 降幅 |
+|---|---:|---:|---:|---:|---:|
+| 受控探针，T=1、top-k 20、top-p 0.95 | 24 | 933 | 0.006158 | 0.001232 | 80.0% |
+| 受控探针，T=1、无截断 | 24 | 989 | 0.005315 | 0.001662 | 68.7% |
+| 受控探针，T=0.5、top-k 20、top-p 0.95 | 24 | 922 | 0.008090 | 0.002669 | 67.0% |
+| 在线 GRPO 首轮轨迹，T=1，已完成部分 | 512 | 20,050 | 0.005614 | 0.001231 | 78.08% |
+
+前三行复用同一组 24 个 prompt；T=0.5 由探针直接读取响应，不代表线上已支持该温度的回放。末行来自 7 个任务组的轨迹步骤，不是 512 道独立任务。原计划复算 1,377 行，抢占前完成 512 行，随后因资源不足停止。该子集上，`exp(HF logprob − SGLang logprob)` 超出 `[0.8, 1.2]` 的 token 从 987 个降到 268 个。这不是 `train/clipped`，也不是一次训练更新后的结果。
+
+首轮还发现同一原文可能对应不同分词。修复后，离线核验两组共 2,300 行，仅 3 行需恢复原始采样 ID；1,377 份路由均通过长度和内容校验。修复版训练与自动评测已取消，不会自动恢复。后续若只验证训练是否提分，可从 Joint v1 新建一组 GRPO + R³，与同一 SFT 底座在同一请求中评测。要把提升单独归因于 R³，还需同配置、关闭回放的 GRPO 对照。
+
+### 历史任务成功率对照
 
 以下是旧题集、固定步数下的历史对照，不能代替当前 `android_world-eval` 的同日成对评测。新请求使用同一题面参数重跑，见 [评测口径](../README.md#评测口径)。
 

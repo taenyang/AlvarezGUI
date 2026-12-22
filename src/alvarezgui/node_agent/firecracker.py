@@ -72,6 +72,7 @@ class FirecrackerConfig:
     network_prefix_len: int = 24
     network_sandbox_prefix_len: int = 30
     template_enabled: bool = True
+    action_settle_seconds: float = 0.5
     ip_binary: str = "ip"
     guest_adb_port: int = 5555
     guest_screen_bridge_port: int = 8080
@@ -483,6 +484,16 @@ class FirecrackerAndroidRuntime(AndroidRuntime):
     def phone_agent_host(self, sandbox_id: str) -> str:
         del sandbox_id
         return _GUEST_GATEWAY if self.config.network_enabled else self.config.network_host_ip
+
+    def execute(self, sandbox_id: str, action: dict[str, Any]) -> dict[str, Any]:
+        result = super().execute(sandbox_id, action)
+        # Android can acknowledge input before the next frame is drawn. Keep the VM running
+        # through the settle interval so the next observation doesn't capture the previous UI.
+        task = self._tasks.get(sandbox_id)
+        if (task is not None and task.task_kind == "android_world" and action["type"] not in ("wait", "terminate")
+                and not result["reward"].get("invalid_action") and self.config.action_settle_seconds > 0):
+            time.sleep(self.config.action_settle_seconds)
+        return result
 
     def _initialize_android_world(self, sandbox_id: str, task: AndroidTask) -> dict[str, Any]:
         if task.android_world and task.android_world[0].startswith("RecipeDelete"):

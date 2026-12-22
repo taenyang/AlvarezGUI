@@ -1,7 +1,7 @@
 {
-  "version": "teacher-data-policy-v21",
-  "stage_versions": {"record": 10, "assemble": 20, "gate3": 11, "planning": 10},
-  "initial_champion": "run_sft_teacher-v16-cont_20261215-171718-final-merged",
+  "version": "teacher-data-policy-v22",
+  "stage_versions": {"record": 11, "assemble": 21, "gate3": 11, "planning": 10},
+  "initial_champion": "sft-clean-memory-v3.1-compat-merged",
   "stages": [
     {
       "key": "record",

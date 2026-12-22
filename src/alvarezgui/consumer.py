@@ -481,6 +481,8 @@ class Consumer:
                 action = {"type": "terminate", "reason": "invalid_output"}
                 model_output = {"raw_output": exc.raw_output, "model_version": context["policy_version"],
                                 "output_format": exc.output_format, "invalid": True}
+                if exc.rollout_trace and context.get('run_id') and not context.get('eval_id'):
+                    model_output['rollout_trace'] = exc.rollout_trace.model_dump()
             except ModelUnavailableError as exc:
                 # The H800 serving pod is preemptible: wait for the launcher to publish its replacement.
                 model_lost_at = model_lost_at or time.monotonic()
@@ -583,6 +585,7 @@ class Consumer:
                 timeout_ms=int(self.settings.model_request_timeout_seconds * 1000),
                 seed=_step_seed(context.get("seed"), context["current_step"]),
                 action_space=action_space_for(context.get("task_type", "")),
+                trace_rollout=bool(context.get('run_id')) and not context.get('eval_id'),
             )
             # A malformed reply re-asks with a hint naming the fault, up to INVALID_OUTPUT_RETRIES times:
             # a plain retry would repeat it under greedy decoding. Retries are not recorded as steps
@@ -608,6 +611,9 @@ class Consumer:
                 "latency_ms": response.latency_ms,
                 "output_format": response.output_format,
                 "entropy": response.entropy,
+                **({'rollout_trace': response.rollout_trace.model_dump(exclude_none=True)}
+                   if request.trace_rollout and response.rollout_trace else {}),
+                **({'memory_normalized': True} if getattr(response, 'memory_normalized', False) is True else {}),
                 **({"invalid_retries": retries - remaining} if remaining < retries else {}),
             }
             # A thought-action-v1 reply carries its reasoning alongside the action. Keep it on the recorded

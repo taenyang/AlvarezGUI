@@ -12,6 +12,7 @@ from alvarezgui.model import (
     ModelService,
     ModelUnavailableError,
     ModelVersionNotFoundError,
+    RolloutTrace,
 )
 
 
@@ -45,7 +46,7 @@ class HttpModelService(ModelService):
             if exc.code >= 500:
                 raise ModelUnavailableError(request.model_version) from exc
             detail = exc.read().decode("utf-8", errors="replace").strip()
-            raw_output = output_format = None
+            raw_output = output_format = trace = None
             if detail:
                 try:
                     body = json.loads(detail)
@@ -53,13 +54,15 @@ class HttpModelService(ModelService):
                         detail = str(body.get("detail", detail))
                         raw_output = body.get("raw_output")
                         output_format = body.get("output_format")
+                        if request.trace_rollout and body.get('rollout_trace'):
+                            trace = RolloutTrace.parse_optional(body['rollout_trace'])
                 except json.JSONDecodeError:
                     pass
             suffix = f": {detail[:300]}" if detail else ""
             raise InvalidActionOutputError(
                 f"model service returned HTTP {exc.code}{suffix}",
                 raw_output=raw_output[:16000] if isinstance(raw_output, str) else None,
-                output_format=output_format if isinstance(output_format, str) else None,
+                output_format=output_format if isinstance(output_format, str) else None, rollout_trace=trace,
             ) from exc
         except TimeoutError as exc:
             raise InferenceTimeoutError(request.request_id) from exc

@@ -329,8 +329,24 @@ class TeacherFallbackTest(unittest.TestCase):
         self.assertTrue(result["solved"])
         self.assertEqual(result["fallback_from"], "opus")
 
+    def test_gateway_failure_after_progress_restarts_same_seed_once(self):
+        failed = {'end': 'gateway_failed', 'steps': 51, 'format_errors': 0, 'solved': False}
+        for backup in ({'end': 'done', 'solved': True}, failed):
+            with patch.object(self.tb, 'episode', side_effect=[failed, dict(backup)]) as run:
+                result = self.tb.with_fallback('gpt', 'opus', 'T', 7, None, 70, None, memory_protocol=True)
+            self.assertEqual([c.args[:3] for c in run.call_args_list], [('gpt', 'T', 7), ('opus', 'T', 7)])
+            self.assertTrue(run.call_args.kwargs['memory_protocol'])
+            self.assertEqual(result['end'], backup['end'])
+
+    def test_repair_is_enabled_only_on_structured_rerecording(self):
+        with patch.object(self.tb, 'episode', side_effect=[{'end': 'gateway_failed'}, {'solved': True}]) as run:
+            self.tb.with_fallback('first', 'second', 'T', 7, None, 70, None, memory_protocol=True,
+                                  memory_profile=self.tb.wm.GATED)
+        self.assertNotIn('repair_proposals', run.call_args_list[0].kwargs)
+        self.assertTrue(run.call_args_list[1].kwargs['repair_proposals'])
+
     def test_a_real_failure_is_not_a_block(self):
-        # RSI retries a failed seed with the same teacher; only refusals switch teacher.
+        # RSI retries an ordinary task failure with the same teacher.
         self.fake({"opus": {"steps": 7, "format_errors": 0, "solved": False}})
         self.tb.with_fallback("opus", "gpt", "T", 1, None, 40, None)
         self.assertEqual(self.calls, ["opus"])
@@ -536,6 +552,69 @@ class RoundQualityTest(unittest.TestCase):
                          "app_image": f"android_world:{eid}", "conversations": [{"content": "Create playlist"},
                                                                                 {"content": json.dumps(act)}]})
         return rows
+
+    def test_v3_round_preserves_views_and_isolates_holdout_across_generations(self):
+        import hashlib
+        from unittest.mock import MagicMock
+        from alvarezgui import working_memory as wm
+        from alvarezgui.trajectory import TrajectoryDataset
+        from alvarezgui import rsi_replay as replay
+
+        rnd = self.rnd
+        rnd.connection = MagicMock()
+        rnd.row.update(base_version='compat', diagnosis=dict(output_format=wm.FORMAT, memory_profile=wm.GATED,
+                                                           eval_memory_compat='flat-set-v1'))
+        task = self.task
+        eid = f'{task}:1'
+        rows = self.trajectory(1)
+        first, last = rows
+        first.update(memory_profile=wm.GATED, memory={}, memory_update={'set': {'schedule': '14:00', 'progress': 'Old.'}})
+        middle = dict(first, step_id=1, id=eid + ':1', memory=first['memory_update']['set'], thought='Name entered.',
+                      memory_update={'set': {'progress': 'Name entered.'}})
+        last.update(step_id=2, id=eid + ':2', memory_profile=wm.GATED, memory_update={},
+                    memory={'schedule': '14:00', 'progress': 'Name entered.'})
+        rows.insert(1, middle)
+        rnd.row['recording'][task] = {'seed_teacher': {'1': self.r.PRIMARY}}
+        rnd.solved_episodes = lambda: {eid: rows}
+        root = rnd.work / 'data'
+        with patch.object(self.r, 'DATA', root), patch.object(self.r, 'CFS', root), patch.object(self.r.subprocess, 'run'):
+            rnd.build()
+        directory = root / rnd.row['dataset_version']
+        qc = json.loads((directory / 'qc.json').read_text())
+        ds = TrajectoryDataset.load(directory)
+        exported = ds.export(root)
+        self.assertEqual(qc['memory_variants'], {'canonical': 3, 'reset': 1, 'partial': 1})
+        self.assertEqual(qc['rows'], len(exported))
+        self.assertEqual(rnd.connection.execute.call_args.args[1][-1], 5)
+        self.assertTrue(all(r['memory_profile'] == wm.GATED for r in exported))
+        self.assertEqual(qc['eval_memory_compat'], 'flat-set-v1')
+        self.assertEqual([r['conversations'] for r in exported],
+                         [json.loads(line)['conversations'] for line in (directory/'train.jsonl').read_text().splitlines()])
+        held = f'{task}:2'
+        holdout = json.dumps(dict(episode_id=held)).encode()
+        (directory / 'holdout.jsonl').write_bytes(holdout)
+        digest = hashlib.sha256((directory / 'manifest.json').read_bytes()).hexdigest()
+        with patch.object(replay, 'GATED_ROOT', directory.name), patch.dict(replay.CLEAN_ROOTS, {directory.name: digest}), \
+             patch.object(replay, 'GATED_HOLDOUT_SHA256', hashlib.sha256(holdout).hexdigest()):
+            pool = replay.load_pool(root, directory.name, exported)
+            self.assertEqual(pool.lineage, [directory.name])
+            self.assertEqual(pool.reserved, {eid, held})
+            self.assertEqual(len(pool.episodes[eid]), 3)
+            self.assertFalse(self.r.raw_examples({held: self.trajectory(2)}, pool.reserved, {task})[0])
+            rnd.replay_pool = lambda: pool
+            with patch.object(self.r, 'TRAIN_SEEDS', [1, 2, 3]):
+                self.assertEqual(rnd.seeds_for(task, 2), [3])
+            child = root / 'child'
+            child.mkdir()
+            (child/'qc.json').write_text(json.dumps(dict(dataset_version='child', selection='raw-v1',
+                added=[dict(episode_id=held, mistakes=[])], base=dict(dataset_version=directory.name))))
+            with self.assertRaisesRegex(ValueError, 'held-out'):
+                replay.load_pool(root, 'child', [dict(r, episode_id=held, app_image='android_world:' + held) for r in exported])
+            (directory/'holdout.jsonl').write_text('')
+            with self.assertRaisesRegex(ValueError, 'holdout'):
+                replay.load_pool(root, directory.name, exported)
+        middle['memory_profile'] = None
+        self.assertFalse(self.r.raw_examples({eid: rows}, {}, {task})[0])
 
     def test_matching_seeds_are_training_only_and_prefer_unseen_types(self):
         from rsi_guidance import seed_plan
@@ -1175,6 +1254,32 @@ class RoundQualityTest(unittest.TestCase):
             result = self.r.run_bench([sys.executable, "-c", program, str(marker)], os.environ.copy())
         self.assertEqual(result, "bench_timeout")
         self.assertTrue(marker.is_file())
+
+    def test_strategy_quota_and_replay_parameters_are_round_local(self):
+        from alvarezgui.rsi_strategy import Strategy, grade
+        from alvarezgui.rsi_replay import ReplayPool
+        from collections import Counter
+        cfg = Strategy(attempts_per_seed=3, failed_seeds=4, workers=1, primary=self.r.FALLBACK,
+                       fallback=self.r.PRIMARY, replay_fraction=.6, protected_rows_per_new_row=.1,
+                       max_new_rows_per_task=2).model_dump()
+        graded = grade([dict(task=t) for t in ('C', 'B', 'A')], Strategy(), {'A','B'}, Counter(B=2))
+        self.assertEqual([(t['priority'], t['seeds']) for t in graded], [('P0',6), ('P1',4), ('P2',2)])
+        rnd = self.rnd
+        rnd.row['diagnosis'] = {'strategy': {'config':cfg}}
+        self.assertEqual(rnd.teachers, (self.r.FALLBACK, self.r.PRIMARY))
+        rnd.seeds_for = lambda *args: [1, 2, 3, 4, 5]
+        with patch.object(rnd, 'bench', return_value={'end':'done'}) as bench:
+            rnd.record()
+        self.assertEqual([c.args[1] for c in bench.call_args_list], [i for i in range(1,5) for _ in range(3)])
+        pool = ReplayPool()
+        for i in range(5):
+            pool.episodes[f'T:{i}'] = [{'id': i, 'step_id': 0}]
+            pool.sources[f'T:{i}'] = 'root'
+        rows, report = pool.sample('strategy', new_rows=10, settings=cfg)
+        self.assertEqual((len(rows), report['protection']['budget']), (3, 1))
+        self.assertEqual(len(pool.sample('legacy')[0]), 1)
+        raw = {f'{self.task}:{seed}': self.trajectory(seed) for seed in [1, 2]}
+        self.assertEqual(len(self.r.raw_examples(raw, {}, {self.task}, settings=cfg)[0]), 1)
 
     def test_three_seeds_fail_twice_but_start_failure_is_not_scored(self):
         self.rnd.seeds_for = lambda *args: [1, 2, 3, 4]

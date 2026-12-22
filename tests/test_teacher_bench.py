@@ -13,6 +13,133 @@ os.environ.setdefault("TEACHER_GATEWAY", "http://gateway.test")
 from scripts.teacher_bench import no_effect, palette_selection  # noqa: E402
 
 
+class GatewayTest(unittest.TestCase):
+    def test_transient_gateway_failures_retry_without_logging_response(self):
+        from scripts import teacher_bench as bench
+        from urllib.error import HTTPError
+        replies = [HTTPError('url', status, 'secret', {}, io.BytesIO(body)) for status, body in
+                   [(400, b'upstream TIMEOUT secret'), (429, b'secret'), (502, b'secret')]]
+        replies.extend([TimeoutError('secret'), io.BytesIO(b'{"ok": true}')])
+        with patch.object(bench.urllib.request, 'urlopen', side_effect=replies), \
+             patch.object(bench.time, 'sleep') as sleep, patch.object(bench.sys, 'stderr', io.StringIO()) as log:
+            self.assertEqual(bench._post('/test', {'model': 'test'}), {'ok': True})
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [10, 20, 30, 40])
+        self.assertIn('400: timeout', log.getvalue())
+        self.assertNotIn('secret', log.getvalue())
+
+    def test_exhaustion_and_permanent_error_persist_safe_diagnostics(self):
+        from scripts import teacher_bench as bench
+        from urllib.error import HTTPError
+        for status, attempts in [(400, 1), (401, 1), (408, 2), (503, 2)]:
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                frame = out / 'frame'
+                frame.write_bytes(b'png')
+                events = [dict(event='ready', instruction='goal'), dict(event='look', frame=str(frame)), dict(event='quit')]
+                errors = [HTTPError('private', status, 'secret', {}, io.BytesIO(b'secret')) for _ in range(2)]
+                proc = Mock()
+                proc.stdin.write.side_effect = len
+                post = bench._post
+                with patch.object(bench.subprocess, 'Popen', return_value=proc), patch.object(bench.os, 'set_blocking'), \
+                     patch.object(bench, 'recorder_events', return_value=iter(events)), patch.object(bench.time, 'sleep'), \
+                     patch.object(bench.urllib.request, 'urlopen', side_effect=errors) as send, \
+                     patch.object(bench, '_post', side_effect=lambda *args: post(*args, attempts=2)):
+                    result = bench.episode('test', 'BrowserDraw', 7, out, 1, out / 'log')
+                self.assertEqual(send.call_count, attempts)
+                self.assertEqual((result['end'], result['format_errors']), ('gateway_failed', 0))
+                error = json.loads((out / 'log').read_text())['error']
+                self.assertIn(f'{status}:', error)
+                self.assertIn(f'attempts={attempts} elapsed=', error)
+                self.assertNotIn('secret', error)
+
+
+class ProposalRepairTest(unittest.TestCase):
+    done = dict(thought='Done.', memory_update={}, action={'type': 'terminate', 'reason': 'done'})
+    wait = dict(thought='Wait for loading.', memory_update={}, action={'type': 'wait', 'duration_ms': 500})
+    bad = dict(wait, memory_update={'progress': 'private'})
+
+    def record(self, turns, repair=True, profile='structured-v3'):
+        from scripts import teacher_bench as bench
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
+            os.environ.pop('ALVAREZ_MEMORY_TOKENIZER', None)
+            out = Path(tmp)
+            image = out / 'look.png'
+            image.write_bytes(b'png')
+            events = [dict(event='ready', instruction='goal')]
+            replies = []
+            step = 0
+            for reply, event in turns:
+                events.append(dict(event='look', frame=str(image), step=step))
+                replies.append((json.dumps(reply), {}))
+                if event == 'step':
+                    done = reply['action']['type'] == 'terminate'
+                    events.append(dict(event='step', done=done, invalid=False))
+                    step += 1
+                    if done:
+                        events.append(dict(event='finished', solved=True))
+                elif event:
+                    events.append(dict(event=event, error='ADB action timed out: private'))
+            events.append(dict(event='quit'))
+            proc = Mock()
+            proc.stdin.write.side_effect = len
+            with patch.object(bench.subprocess, 'Popen', return_value=proc), patch.object(bench.os, 'set_blocking'), \
+                 patch.object(bench, 'recorder_events', return_value=iter(events)), patch.object(bench.time, 'sleep'), \
+                 patch.object(bench, 'ask', side_effect=replies) as ask:
+                result = bench.episode('teacher', 'BrowserDraw', 7, out, 40, out / 'log', memory_protocol=True,
+                                       memory_profile=profile, repair_proposals=repair)
+            self.assertEqual(json.loads((out / 'log').read_text()), result)
+            prompts = [call.args[1] for call in ask.call_args_list]
+            commands = [json.loads(c.args[0]) for c in proc.stdin.write.call_args_list if c.args[0].startswith(b'{')]
+            return result, prompts, commands
+
+    def test_preflight_repairs_do_not_dispatch_or_commit_bad_proposals(self):
+        missing = dict(thought='Wait.', action=self.wait['action'])
+        bad_action = dict(self.wait, action={'type': 'tap', 'x': 1080, 'y': 500},
+                          memory_update={'set': {'progress': 'private'}})
+        result, prompts, commands = self.record([(missing, None), (self.bad, None), (bad_action, None),
+                                                 (self.wait, 'step'), (self.done, 'step')])
+        self.assertTrue(result['solved'])
+        self.assertEqual([r['stage'] for r in result['proposal_errors']], ['memory', 'memory', 'action'])
+        self.assertIn('missing memory_update', prompts[1])
+        self.assertIn('only set/delete', prompts[2])
+        self.assertIn('action.x', prompts[3])
+        self.assertNotIn('Validation error:', prompts[4])
+        self.assertEqual([cmd['action']['type'] for cmd in commands], ['wait', 'terminate'])
+        self.assertEqual([cmd['memory'] for cmd in commands], [{}, {}])
+        self.assertNotIn('private', json.dumps([result, prompts, commands]))
+
+    def test_streak_resets_only_on_execution_and_total_is_bounded(self):
+        chunk = [(self.bad, None)] * 3 + [(self.wait, 'step')]
+        result, _, _ = self.record(chunk * 2 + [(self.done, 'step')])
+        self.assertTrue(result['solved'])
+        self.assertEqual(result['format_errors'], 6)
+        result, _, _ = self.record(chunk * 3 + [(self.bad, None)] * 3)
+        self.assertEqual((result['format_errors'], result['steps']), (12, 3))
+        self.assertTrue(result['end'].startswith('format_errors:'))
+        result, _, _ = self.record([(self.bad, None)] * 3 + [(self.wait, 'stale_frame')] + [(self.bad, None)] * 3)
+        self.assertEqual(result['proposal_errors'][-1]['consecutive'], 6)
+        self.assertEqual(result['steps'], 0)
+
+    def test_uncertain_execution_is_not_retried(self):
+        for event in ('runtime_failed', 'action_failed', 'bad_json'):
+            result, _, commands = self.record([(self.wait, event)])
+            self.assertEqual(len(commands), 1)
+            self.assertEqual(result['end'], 'recorder_failed')
+            self.assertEqual(result['error'], f'{event}: timed out')
+
+    def test_first_attempt_and_other_profiles_keep_original_behavior(self):
+        for repair, profile in [(False, 'structured-v3'), (True, None)]:
+            result, prompts, _ = self.record(([(self.bad, None)] * 3 + [(self.wait, 'step')]) * 2, repair, profile)
+            self.assertEqual((result['steps'], result['format_errors']), (1, 6))
+            self.assertNotIn('proposal_errors', result)
+            self.assertNotIn('Validation error:', ''.join(prompts))
+            self.assertNotIn('Example delta only', ''.join(prompts))
+        invalid = dict(self.wait, action={'type': 'tap', 'x': 1080, 'y': 500})
+        result, _, commands = self.record([(invalid, 'action_failed')], repair=False)
+        self.assertEqual(commands[0]['action'], invalid['action'])
+        self.assertEqual(result['end'], 'recorder_failed')
+
+
 class NoEffectTest(unittest.TestCase):
     def test_unchanged_screen_after_a_step_is_a_mistake(self):
         self.assertTrue(no_effect(b"png", b"png", "tap"))
@@ -149,6 +276,13 @@ class InterventionTest(unittest.TestCase):
         self.assertFalse(matches_review('VlcCreateTwoPlaylists', original, png(96, 17, (540, 1200))))
 
     def test_same_vm_takeover_through_recorder_build_and_replay(self):
+        self._takeover(False)
+
+    def test_gated_takeover_through_recorder_build_and_replay(self):
+        self._takeover(True)
+
+    def _takeover(self, gated):
+        from alvarezgui import working_memory as wm
         import base64
         import sys
         from PIL import Image
@@ -183,16 +317,23 @@ class InterventionTest(unittest.TestCase):
             service = Mock()
             def infer(request):
                 act = dict(tap, thought="Open  list") if not request.history else dict(stop, thought="premature finish")
+                if gated:
+                    act['memory_update'] = {'set': {'progress': 'List visible.'}} if not request.history else {}
                 return InferenceResponse(request_id=request.request_id, model_version=version, action=act,
-                                         output_format="thought-action-v1", raw_output=json.dumps(act), latency_ms=1)
+                                         output_format=wm.FORMAT if gated else "thought-action-v1",
+                                         raw_output=json.dumps(act), latency_ms=1)
             service.infer.side_effect = infer
             replies = [{"decision": "accept", "steps_needed": 3}, {"decision": "accept", "steps_needed": 3},
                        {"decision": "correct", "steps_needed": 2, "action": fix, "thought": "Save playlist", "evidence": "Save is pending"},
                        {"thought": "Playlist saved", "action": stop}]
+            if gated:
+                replies[2]['memory_update'] = {'set': {'progress': 'Save is visible.'}}
+                replies[3]['memory_update'] = {}
             with patch.object(bench.subprocess, "Popen", return_value=proc), patch.object(bench.os, "set_blocking"), \
                  patch.object(bench, "recorder_events", return_value=iter(events)), patch.object(bench.time, "sleep"), \
                  patch.object(bench, "ask", side_effect=[(json.dumps(a), {}) for a in replies]) as ask:
-                result = bench.episode("gpt-test", task, 7, out, 28, out / "log", student=(version, service))
+                result = bench.episode("gpt-test", task, 7, out, 28, out / "log", student=(version, service),
+                                       memory_protocol=gated, memory_profile=wm.GATED if gated else None)
             self.assertEqual((result["solved"], result["correction_step"], result["steps"]), (True, 1, 3))
             self.assertEqual(service.infer.call_count, 3)
             for i, call in enumerate(service.infer.call_args_list):
@@ -218,6 +359,9 @@ class InterventionTest(unittest.TestCase):
             rows, drops = r.raw_examples(raw, {}, {task}, interventions={eid: (version, "gpt-test")})
             self.assertFalse(drops)
             train = rows[eid]
+            if gated:
+                self.assertEqual([r['memory'] for r in train], [{'progress': 'List visible.'}, {'progress': 'Save is visible.'}])
+                self.assertTrue(all(r['memory_profile'] == wm.GATED for r in raw[eid] + train))
             self.assertEqual([a["step_id"] for a in train], [1, 2])
             self.assertEqual([a.get("sft_weight", 1) for a in train], [2, 1])
             self.assertEqual(train[0]["history"], [dict(tap, thought="Open  list")])
@@ -479,6 +623,54 @@ class RecorderProtocolTest(unittest.TestCase):
             self.assertIsNone(match(b, dict(tap, y=600)))
             b.putpixel((180, 420), (0, 0, 0))
             self.assertIsNone(match(b, tap))
+
+    def test_playlist_loading_retry_requires_a_matching_recapture_before_terminate(self):
+        import hashlib
+        from PIL import Image
+        from scripts import teach_android_world as teach
+        from alvarezgui import teacher_capture as capture
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task, package = 'VlcCreatePlaylist', 'org.videolan.vlc'
+            screens = []
+            labels = set()
+            for i, point in enumerate((None, (880, 1437), (180, 420))):
+                im = Image.new('RGB', (1080, 2400), 'white')
+                if point:
+                    im.putpixel(point, (90, 90, 90))
+                path = root / f'{i}.png'
+                im.save(path)
+                screens.append(dict(image_uri=path.as_uri(), foreground_package=package))
+                labels.add(hashlib.sha256(im.crop((0, 1380, 1080, 1475)).tobytes()).hexdigest())
+            toolbar = hashlib.sha256(im.crop((0, 72, 1080, 280)).tobytes()).hexdigest()
+            a, b, changed = [(root / f'{i}.png').read_bytes() for i in range(3)]
+            done = dict(type='terminate', reason='done')
+            command = dict(thought='Playlist saved.', action=done, input_step=0, input_sha256=hashlib.sha256(a).hexdigest())
+            runtime = Mock(spec=teach.FirecrackerAndroidRuntime)
+            runtime.config = Namespace(state_dir=root)
+            runtime.initialize_task.return_value = {'instruction': 'Create playlist'}
+            runtime.observe.side_effect = [screens[i] for i in (0, 1, 2, 0, 1, 0, 0)]
+            runtime.execute.return_value = dict(done=True, reward={'total': 1, 'success': True})
+            args = Namespace(env_file=root, rootfs=None, task=task, seed=7, out=root, commands=Path('-'),
+                             resume=False, require_capture=True)
+            lines = ('look\n' + json.dumps(command) + '\n') * 2
+            with patch.object(capture, '_VLC_BROWSE_TOOLBAR', toolbar), patch.object(capture, '_VLC_BROWSE_LABELS', labels), \
+                 patch.object(teach, 'runtime_from_settings', return_value=runtime), patch.object(teach, 'Settings'), \
+                 patch.object(teach, 'default_instruction', return_value='goal'), patch.object(teach.signal, 'signal'), \
+                 patch.object(teach.sys, 'stdin', io.StringIO(lines)), patch.object(teach, 'emit') as emit, \
+                 patch.object(teach.time, 'sleep'):
+                self.assertTrue(capture.retry_vlc_loading(task, a, b, package))
+                self.assertFalse(capture.retry_vlc_loading(task, a, changed, package))
+                self.assertFalse(capture.retry_vlc_loading(task, a, b, 'other'))
+                self.assertFalse(capture.retry_vlc_loading('MarkorTranscribeVideo', a, b, package))
+                self.assertIsNone(capture.match_capture(task, a, b, done, intervention=False, foreground_package=package))
+                self.assertEqual(teach.main(args), 0)
+            self.assertEqual([c.kwargs['rechecks'] for c in emit.call_args_list if c.kwargs['event'] == 'stale_frame'], [1])
+            runtime.execute.assert_called_once()
+            row = json.loads(next(root.rglob('steps.jsonl')).read_text())
+            self.assertEqual(row['capture']['match'], 'exact')
+            self.assertEqual(Path(row['image']).read_bytes(), a)
+            capture.verify_captures([row])
 
     def test_transcription_prompt_requires_the_close_control_and_unchanged_body(self):
         from PIL import Image

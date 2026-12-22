@@ -178,7 +178,8 @@ def retry_hint(raw_output: str, output_format: str = "action-v1") -> str:
 
 def policy_instruction(instruction: str, output_format: str = "action-v1",
                        history: list[dict[str, Any]] | None = None, hint: str | None = None,
-                       history_outcomes: bool = False, *, base_model: bool = False, memory: dict | None = None) -> str:
+                       history_outcomes: bool = False, *, base_model: bool = False, memory: dict | None = None,
+                       memory_profile: str | None = None) -> str:
     """The exact user prompt: the task, then (if any) this episode's previous actions, then the schema.
 
     Without history and hint the prompt is unchanged, so checkpoints trained before them keep their prompts.
@@ -186,6 +187,9 @@ def policy_instruction(instruction: str, output_format: str = "action-v1",
     """
     if output_format not in OUTPUT_FORMATS:
         raise ValueError(f"unsupported output format: {output_format!r}")
+    wm.validate_profile(output_format, memory_profile)
+    if history:
+        history = wm.compact_history(history, memory_profile)
     past = ""
     if history:
         past = "Previous actions in this task, oldest first:\n" + "".join(
@@ -194,6 +198,12 @@ def policy_instruction(instruction: str, output_format: str = "action-v1",
     if output_format == wm.FORMAT:
         past += wm.rendered({} if memory is None else memory)
     suffix = POLICY_SUFFIXES[output_format]
+    if memory_profile == wm.GATED:
+        wm.apply({} if memory is None else memory, {}, profile=memory_profile)
+        suffix = suffix.removesuffix(wm.RULES) + wm.GATED_RULES
+    elif memory_profile == wm.COMPACT:
+        suffix += (' Keep exact cross-screen facts in source_1, source_2, etc. Replace progress or blocker '
+                   'when the screen confirms a change. Delete resolved blockers. Do not log navigation.')
     if base_model and FORMAT_ACTION_SPACES[output_format] == 'desktop':
         # Preserve the byte-exact protocol of training rows and existing checkpoints.
         suffix += ('\nIf the requested app is still opening, wait rather than reporting infeasible. '
@@ -216,6 +226,7 @@ def policy_history_outcomes(policy: dict[str, Any]) -> bool:
 
 def history_steps(policy: dict[str, Any]) -> int:
     """How many previous actions a checkpoint was trained to see (0 for checkpoints that predate history)."""
+    wm.validate_profile(policy.get('output_format'), policy.get('memory_profile'))
     if policy.get('output_format') == wm.FORMAT:
         if (policy.get('history_steps') != wm.WINDOW or policy.get('max_tokens', wm.OUTPUT_TOKENS) != wm.OUTPUT_TOKENS
                 or policy.get('memory_tokens', wm.MEMORY_TOKENS) != wm.MEMORY_TOKENS
@@ -242,6 +253,16 @@ def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _reject_constant(value: str) -> None:
     raise ValueError(f"invalid JSON constant: {value}")
+
+
+def wrap_flat_memory(raw_output: str) -> str | None:
+    """Only the unambiguous flat v3 shorthand. Caller must validate the entire prediction."""
+    value = json.loads(raw_output, object_pairs_hook=_object, parse_constant=_reject_constant)
+    delta = value.get('memory_update') if isinstance(value, dict) else None
+    if not isinstance(delta, dict) or not delta or not delta.keys() <= wm.SLOTS:
+        return None
+    value['memory_update'] = {'set': wm.validate(delta)}
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
 
 
 def parse_policy_output(raw_output: str, output_format: str = "action-v1") -> dict[str, Any]:

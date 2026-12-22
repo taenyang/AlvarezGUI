@@ -33,7 +33,7 @@ from starlette.background import BackgroundTask
 
 from alvarezgui.artifacts import get as get_artifact, put_png
 from alvarezgui.auth import SESSION_COOKIE, SESSION_SECONDS, ConsoleAuth
-from alvarezgui import working_memory as wm
+from alvarezgui import rsi_strategy, working_memory as wm
 from alvarezgui.config import Settings
 from alvarezgui.console_store import (
     ConsoleStore,
@@ -98,7 +98,7 @@ from alvarezgui.h800_launcher import CFS_ROOT, MERGE_TARGET, cfs_checkpoint, cfs
 from alvarezgui.policy_training import DatasetValidationError, _validate_row, validate_rows
 from alvarezgui.sft_plan import SAMPLING_MODES, make_plan
 from alvarezgui.rsi import (EVAL_NAMES, EVAL_TASKS, GATE3, LEGACY_EVAL_IMAGES, RECORD, RsiStore,
-                             apply_old_recheck, outdated_champion, review_goal, validate_recording)
+                             apply_old_recheck, check_round_contract, outdated_champion, review_goal, validate_recording)
 from alvarezgui.task_store import (
     CancelRequest,
     IdempotencyConflictError,
@@ -180,9 +180,12 @@ class RsiRoundRequest(BaseModel):
 
     The default is the current champion. Runs starting elsewhere are experiments and cannot promote.
     """
+    model_config = ConfigDict(extra="forbid")
     base_version: str = Field(min_length=1, max_length=200)
     prev_eval_id: str = Field(min_length=1, max_length=100)
     recipe: RecipeRef | None = None
+    strategy_version: int | None = Field(default=None, strict=True, ge=0, le=2**31 - 1)
+    preview_digest: str | None = Field(default=None, pattern='^[0-9a-f]{64}$')
     same_state: bool = False  # opt in to live student inference; never deploy automatically
     auto_diagnose: bool = True  # write the targets' gaps from the failing screenshots in the background
 
@@ -1141,7 +1144,8 @@ def create_app(
             raise HTTPException(status_code=409, detail={
                 "code": "MERGE_PENDING", "message": f"a merge into {target} is already queued",
             }) from None
-        metrics = {key: model["metrics"][key] for key in ("output_format", "visual_views") if key in model["metrics"]}
+        fields = ("output_format", "visual_views", "memory_profile", "eval_memory_compat")
+        metrics = {key: model["metrics"][key] for key in fields if key in model["metrics"]}
         pending = work / "request.json.tmp"
         pending.write_text(json.dumps({"version": version, "target": target,
                                        "metrics": {**metrics, "merged_from": version}}))
@@ -1519,29 +1523,67 @@ def create_app(
         except VersionNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
 
+    @app.get('/api/v1/rsi/strategies')
+    def rsi_strategies(connection: psycopg.Connection = Depends(database)) -> dict:
+        return rsi_strategy.catalog(connection)
+
+    @app.post('/api/v1/rsi/strategies', status_code=201)
+    def save_rsi_strategy(request: rsi_strategy.SaveStrategy, connection: psycopg.Connection = Depends(database)) -> dict:
+        try:
+            return rsi_strategy.save(connection, request)
+        except VersionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    def check_rsi_source(connection, request):
+        require_rsi_models(connection, request.base_version)
+        evaluation = connection.execute(
+            "SELECT model_versions, step_budget, trials_per_task, temperature, seeds FROM evaluations WHERE eval_id = %s", (request.prev_eval_id,)).fetchone()
+        if evaluation is None:
+            raise HTTPException(status_code=404, detail="evaluation not found")
+        if request.base_version not in evaluation["model_versions"]:
+            raise HTTPException(status_code=422, detail="base model is not part of that evaluation")
+        if (evaluation["step_budget"] != "official" or evaluation["temperature"] != 0 or
+                evaluation["trials_per_task"] != GATE3["eval_trials"] or
+                evaluation["seeds"] != list(range(GATE3["eval_trials"]))):
+            raise HTTPException(status_code=422, detail="诊断需要官方预算、温度 0 的四次验收评测")
+        if ConsoleStore(connection).evaluation_task_ids(request.prev_eval_id):
+            raise HTTPException(status_code=409, detail="evaluation is still running")
+
+    @app.post('/api/v1/rsi/strategies/preview')
+    def preview_rsi_strategy(request: rsi_strategy.StrategyPreview,
+                             connection: psycopg.Connection = Depends(database)) -> dict:
+        try:
+            with connection.transaction():
+                check_rsi_source(connection, request)
+                return rsi_strategy.preview(connection, request)
+        except VersionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except OSError:
+            raise HTTPException(status_code=409, detail='无法读取底座或回放文件，请检查 CFS') from None
+
     @app.post("/api/v1/rsi/rounds", status_code=201)
     def create_rsi_round(request: RsiRoundRequest, connection: psycopg.Connection = Depends(database)) -> dict:
         with connection.transaction():
-            require_rsi_models(connection, request.base_version)
-            evaluation = connection.execute(
-                "SELECT model_versions, step_budget, trials_per_task, temperature, seeds FROM evaluations WHERE eval_id = %s", (request.prev_eval_id,)).fetchone()
-            if evaluation is None:
-                raise HTTPException(status_code=404, detail="evaluation not found")
-            if request.base_version not in evaluation["model_versions"]:
-                raise HTTPException(status_code=422, detail="base model is not part of that evaluation")
-            if (evaluation["step_budget"] != "official" or evaluation["temperature"] != 0 or
-                    evaluation["trials_per_task"] != GATE3["eval_trials"] or
-                    evaluation["seeds"] != list(range(GATE3["eval_trials"]))):
-                raise HTTPException(status_code=422, detail="诊断需要官方预算、温度 0 的四次验收评测")
+            check_rsi_source(connection, request)
+            if request.strategy_version is not None:
+                if not request.preview_digest or request.recipe or request.same_state:
+                    raise HTTPException(status_code=422, detail='请先预览策略；配方与同状态设置由策略版本指定')
+            elif request.preview_digest:
+                raise HTTPException(status_code=422, detail='缺少策略版本')
             try:
-                if ConsoleStore(connection).evaluation_task_ids(request.prev_eval_id):
-                    raise HTTPException(status_code=409, detail="evaluation is still running")
                 row = RsiStore(connection).create(request.base_version, request.prev_eval_id,
-                                                  same_state=request.same_state, recipe=request.recipe)
+                                                  same_state=request.same_state, recipe=request.recipe,
+                                                  strategy_version=request.strategy_version, digest=request.preview_digest)
             except VersionNotFoundError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from None
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from None
+            except OSError:
+                raise HTTPException(status_code=409, detail='无法读取底座或回放文件，请检查 CFS') from None
         # Policy: diagnose before recording. The gaps are written from the base model's failing screenshots by a
         # model in the background; the operator reviews and edits them in the console before starting to record.
         if request.auto_diagnose:
@@ -1707,6 +1749,10 @@ def create_app(
                                       (row["decision"] or {}).get("infra_warning")):
                 raise HTTPException(status_code=409, detail="需先排查环境并重跑评测")
             require_rsi_models(connection, row["base_version"], row["model_version"])
+            try:
+                check_round_contract(connection, row, paired=True)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
             decision = store.verdict(row["eval_id"], row["base_version"], row["model_version"],
                                      [t["task"] for t in row["targets"]], infra_checked=infra_checked,
                                      gate_version=(row["diagnosis"].get("stage_versions") or {}).get("gate3", 9),

@@ -14,6 +14,13 @@ from typing import Literal
 CANCELLABLE_STATUSES = ("QUEUED", "ALLOCATING", "RUNNING_ENV", "WAITING_MODEL")
 
 
+# Only dedicated evaluation servers enable checkpoint-specific output compatibility.
+# Keep strict resident endpoints usable for rollouts and same-state corrections.
+RESIDENT_EVAL_SQL = """NOT EXISTS (
+    SELECT 1 FROM model_versions AS compat WHERE compat.version = d.model_version
+    AND compat.metrics->>'eval_memory_compat' IS NOT NULL)"""
+
+
 class TaskCreateRequest(BaseModel):
     task_type: str = Field(min_length=1)
     instruction: str = Field(min_length=1)
@@ -168,7 +175,7 @@ class TaskStore:
             return {"task_id": row["task_id"], "status": "CANCELED"}
 
     def claim_next_queued(self, runtime_backend: str | None = None) -> dict[str, Any] | None:
-        query = """
+        query = f"""
             SELECT t.task_id, e.episode_id, t.runtime_backend
             FROM tasks AS t
             JOIN episodes AS e ON e.task_id = t.task_id
@@ -182,7 +189,8 @@ class TaskStore:
                     AND NOT EXISTS (SELECT 1 FROM evaluation_model_endpoints AS me
                                     WHERE me.eval_id = t.eval_id AND me.model_version = t.policy_version)
                     AND NOT EXISTS (SELECT 1 FROM model_deployments AS d
-                                    WHERE d.model_version = t.policy_version AND d.endpoint IS NOT NULL)
+                                    WHERE d.model_version = t.policy_version AND d.endpoint IS NOT NULL
+                                      AND {RESIDENT_EVAL_SQL})
               )
               AND NOT EXISTS (
                   SELECT 1 FROM training_runs AS r
@@ -362,7 +370,7 @@ class TaskStore:
     def get_execution_context(self, task_id: str, episode_id: str) -> dict[str, Any] | None:
         with self.connection.transaction():
             return self.connection.execute(
-                """
+                f"""
                 SELECT t.task_id, t.task_type, t.instruction, t.app_image, t.policy_version,
                        t.max_steps, t.current_step, t.status, t.temperature, t.seed,
                        t.eval_id, t.run_id,
@@ -379,6 +387,7 @@ class TaskStore:
                        ON me.eval_id = t.eval_id AND me.model_version = t.policy_version
                 LEFT JOIN training_runs AS r ON r.run_id = t.run_id
                 LEFT JOIN model_deployments AS d ON d.model_version = t.policy_version
+                       AND (t.eval_id IS NULL OR {RESIDENT_EVAL_SQL})
                 WHERE t.task_id = %s AND e.episode_id = %s
                 """,
                 (task_id, episode_id),
