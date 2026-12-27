@@ -20,24 +20,31 @@ MAX_MISTAKES = GATE1['max_mistakes']
 NON_VISUAL = re.compile(GATE1['non_visual_pattern'], re.I)
 
 
-def base_dataset(connection, version: str, root: Path) -> tuple[str, list[dict]]:
-    """Resolve the actual training run, including custom names for merged weights."""
+def base_training_run(connection, version: str) -> dict | None:
+    """Use the same model lineage for replay and recipe selection, including merged aliases."""
     source = connection.execute(
         "SELECT metrics->>'merged_from' AS merged_from FROM model_versions WHERE version = %s", (version,),
     ).fetchone()
     origin = (source and source['merged_from']) or version.removesuffix('-merged')
     for candidate in dict.fromkeys((version, origin, origin.removesuffix('-final'))):
         run = connection.execute(
-            """SELECT dataset_version FROM training_runs WHERE run_id = COALESCE(
+            """SELECT dataset_version, run_id, algorithm, status, config FROM training_runs WHERE run_id = COALESCE(
                    (SELECT run_id FROM model_versions WHERE version = %s), %s)""", (candidate, candidate),
         ).fetchone()
         if run and run['dataset_version']:
-            name = run['dataset_version']
-            if Path(name).name != name or name in ('.', '..'):
-                raise ValueError('invalid training dataset version')
-            with (root / name / 'train.jsonl').open() as stream:
-                return name, [json.loads(line) for line in stream if line.strip()]
-    raise ValueError(f'找不到底座 {version} 的训练数据集')
+            return run
+    return None
+
+
+def base_dataset(connection, version: str, root: Path) -> tuple[str, list[dict]]:
+    run = base_training_run(connection, version)
+    if not run:
+        raise ValueError(f'找不到底座 {version} 的训练数据集')
+    name = run['dataset_version']
+    if Path(name).name != name or name in ('.', '..'):
+        raise ValueError('invalid training dataset version')
+    with (root / name / 'train.jsonl').open() as stream:
+        return name, [json.loads(line) for line in stream if line.strip()]
 
 
 def action(row: dict) -> dict:
@@ -112,7 +119,8 @@ def _check(eid: str, rows: list[dict], mistakes: list[int] | None = None) -> str
             if i in seen and prior != seen[i]:
                 return "inconsistent history"
         target = json.loads(row["conversations"][-1]["content"])
-        seen[sid] = {k:v for k,v in target.items() if k != "memory_update"}
+        memory_key = wm.output_key(row.get('memory_profile'))
+        seen[sid] = {k:v for k,v in target.items() if k != memory_key}
         if not row.get("source") or not target.get("thought") or (mistakes is None and NON_VISUAL.search(target["thought"])):
             return "missing source or non-visual thought"
     validate_rows(rows, fmt, algorithm="sft")
@@ -255,10 +263,17 @@ class ReplayPool:
 
 
 # Each release is a complete projection, not a delta against its source lineage.
+PATCH_ROOT = 'teacher-clean-skills-memory-v4-patch-native'
+# This is an SFT projection, not a recording. Only its verified native parent may enter replay.
+HOME_PATCH_VIEW = 'v4-patch-home-open-app-full'
+HOME_PATCH_MANIFEST = 'fb0e148be5908659bd8412a3b90f446a947e72307b4a102394eb4aff8a475c13'
+# Native recordings store the reserved episode IDs in QC, outside the trajectory manifest.
+PATCH_HOLDOUT_SHA256 = '82f7865d71946a37251d704d1b6b6f854c7b2e1559227f68317542053c754848'
 GATED_ROOT = 'teacher-clean-skills-memory-v3'
 # The original v3 release committed the train files but not holdout.jsonl in its manifest.
 GATED_HOLDOUT_SHA256 = '9cbb97aa032d347c790f9182c02917e7ae7436269a13fb042346f2bf37755b3d'
 CLEAN_ROOTS = {
+    PATCH_ROOT: '8466de7248d84046fe73f2a8c68e859b1da56b43fb33ecd7a5306605b5de497f',
     GATED_ROOT: 'caf8f2a0df297b72dc0330ba0a5d9834532ee3dbf144eaee8112b1d30e5e5698',
     'teacher-clean-skills-v1': '7313d7bf0f62cc53509285728936d818cb59dc53473e82322b71456119bd8854',
     'teacher-clean-skills-v2': '3c89e80a94021820a8a802a10f5f696882708a81477840f46d0a841d99a09fb9',
@@ -273,7 +288,14 @@ def _clean_root(pool, directory, rows, qc):
         raise ValueError('unrecognized clean replay manifest')
     if rows != list(map(json.loads, (directory / 'train.jsonl').read_bytes().splitlines())):
         raise ValueError('clean replay source mismatch')
-    if directory.name == GATED_ROOT:
+    if directory.name == PATCH_ROOT:
+        held = qc.get('reserved_holdout', [])
+        if hashlib.sha256(json.dumps(sorted(held)).encode()).hexdigest() != PATCH_HOLDOUT_SHA256:
+            raise ValueError('unrecognized native patch holdout')
+        if dataset.memory_profile != wm.PATCH:
+            raise ValueError('native patch replay requires structured-v4-patch')
+        pool.holdout = set(held)
+    elif directory.name == GATED_ROOT:
         holdout = (directory / 'holdout.jsonl').read_bytes()
         if hashlib.sha256(holdout).hexdigest() != GATED_HOLDOUT_SHA256:
             raise ValueError('unrecognized v3 holdout')
@@ -302,6 +324,19 @@ def load_pool(root: Path, base_name: str, base_rows: list[dict]) -> ReplayPool:
         else:
             with (directory / "train.jsonl").open() as file:
                 rows = [json.loads(line) for line in file if line.strip()]
+        if name == HOME_PATCH_VIEW:
+            manifest = (directory / 'manifest.json').read_bytes()
+            if hashlib.sha256(manifest).hexdigest() != HOME_PATCH_MANIFEST:
+                raise ValueError('unrecognized home Patch manifest')
+            meta = json.loads(manifest)
+            train = (directory / 'train.jsonl').read_bytes()
+            if (meta['source'] != PATCH_ROOT or meta['parent_sha256'] != CLEAN_ROOTS[PATCH_ROOT]
+                    or hashlib.sha256(train).hexdigest() != meta['sha256']['train.jsonl']
+                    or rows != list(map(json.loads, train.splitlines()))):
+                raise ValueError('home Patch source mismatch')
+            pool.lineage.append(name)
+            name = PATCH_ROOT
+            continue
         if name in CONFIG["trusted_replay_roots"]:
             pool.add(name, rows, None)
             break

@@ -278,9 +278,9 @@ class TimedRuntime(OsworldRuntime):
         super()._download_setup(sandbox_id, files)
         self.setup_times[sandbox_id]['download_and_upload'] += time.monotonic() - start
 
-    def _post(self, sandbox_id, path, payload):
+    def _post(self, sandbox_id, path, payload, **kwargs):
         start = time.monotonic()
-        result = super()._post(sandbox_id, path, payload)
+        result = super()._post(sandbox_id, path, payload, **kwargs)
         if path == '/setup/open_file':
             self.setup_times[sandbox_id]['open_file'] += time.monotonic() - start
         return result

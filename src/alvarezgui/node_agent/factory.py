@@ -67,7 +67,11 @@ def runtime_from_settings(settings: Settings) -> Runtime:
                 disk_size=settings.osworld_disk_size,
                 download_proxy=settings.osworld_download_proxy,
                 fixture_dir=settings.osworld_fixture_dir,
+                fixture_cache_dir=settings.osworld_fixture_cache_dir,
                 guest_proxy=settings.osworld_guest_proxy,
+                desktop_proxy=settings.osworld_desktop_proxy,
+                offline_vscode=settings.osworld_offline_vscode,
+                grading_proxy=settings.osworld_grading_proxy,
             )
         )
     if settings.runtime_backend != "firecracker":

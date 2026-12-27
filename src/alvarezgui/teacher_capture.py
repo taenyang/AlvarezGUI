@@ -43,6 +43,30 @@ def _loading_ring(image) -> bool:
     return orange >= 32
 
 
+# Full VLC Video loading page observed in 23 independent failed captures and
+# both successful demos. Only the clock, orange arc and Loading… dots vary.
+_VLC_VIDEO_LOADING = 'f4619add00b52ac55a3bb4348866d9378825069732ee476e7c995dc9ceccb273'
+
+
+def _playlist_loading_frame(data: bytes) -> bool:
+    with Image.open(io.BytesIO(data)) as image:
+        if image.size != (1080, 2400) or image.mode not in ('RGB', 'RGBA'):
+            return False
+        if image.mode == 'RGBA' and image.getchannel('A').getextrema() != (255, 255):
+            return False
+        rgb = image.convert('RGB')
+        if not _loading_ring(rgb) or hashlib.sha256(rgb.crop(_VLC_LOADING).tobytes()).hexdigest() not in _VLC_LABELS:
+            return False
+        # A rotating arc can extend one antialiased pixel beyond the ring.
+        for y in (298, 352):
+            if any(rgb.getpixel((x, y)) not in ((255, 255, 255), (255, 215, 194)) for x in range(537, 543)):
+                return False
+            rgb.paste(0, (537, y, 543, y + 1))
+        for box in (_VLC_RING, (617, 1214, 652, 1221), (30, 14, 119, 49)):
+            rgb.paste(0, box)
+        return hashlib.sha256(rgb.tobytes()).hexdigest() == _VLC_VIDEO_LOADING
+
+
 def caret_change(original: bytes, current: bytes) -> bool:
     """A reason to re-observe, never permission to accept a changed frame."""
     with Image.open(io.BytesIO(original)) as a, Image.open(io.BytesIO(current)) as b:
@@ -90,8 +114,48 @@ def matches_review(task, original: bytes, current: bytes, *, ordinary=False) -> 
         return hashlib.sha256(toolbar).hexdigest() == _VLC_TOOLBAR and _loading_ring(a) and _loading_ring(b)
 
 
+# AOSP Clock, running stopwatch only. Fingerprint includes the selected tab,
+# pause/lap controls and all static pixels outside the clock and elapsed digits.
+_RUNNING_STOPWATCH = 'a07275370cbc3c93130ae4172fc49a7e6b275dcfdaa5fe93c80b9f5b8fcba7ad'
+_STOPWATCH_DIGITS = (388, 1070, 705, 1222)
+
+
+def _running_stopwatch(data: bytes) -> bool:
+    with Image.open(io.BytesIO(data)) as image:
+        if image.size != (1080, 2400) or image.mode not in ('RGB', 'RGBA'):
+            return False
+        if image.mode == 'RGBA' and image.getchannel('A').getextrema() != (255, 255):
+            return False
+        rgb = image.convert('RGB')
+        # Only white digits antialiased against the indigo clock face.
+        colors = rgb.crop(_STOPWATCH_DIGITS).getcolors(2048)
+        if not colors or not 2000 <= sum(n for n, c in colors if c == (255, 255, 255)) <= 12000:
+            return False
+        for _, (r, g, b) in colors:
+            if (r < 26 or g < 35 or b < 126 or abs((255-r)*220 - (255-g)*229) > 229
+                    or abs((255-r)*129 - (255-b)*229) > 229):
+                return False
+        rgb.paste(0, (30, 14, 119, 49))
+        rgb.paste(0, _STOPWATCH_DIGITS)
+        return hashlib.sha256(rgb.tobytes()).hexdigest() == _RUNNING_STOPWATCH
+
+
 # All 11 archived Audio Recorder stop frames share this RGB control strip.
 _AUDIO_CONTROLS = 'fb5dc891fbb6392cf37b970b87917fab120334b85758db846798faa24edc3d15'
+_AUDIO_READY_HEADER = '8247de0e2a52d90ac86a6dfb32dc7e4df80756b261be2d9f8366473ead9d35ee'
+
+
+def audio_header_settling(data: bytes) -> bool:
+    """Wait out the initial recording notification before inference, not before dispatch."""
+    with Image.open(io.BytesIO(data)) as image:
+        if image.size != (1080, 2400) or image.mode not in ('RGB', 'RGBA'):
+            return False
+        controls = image.crop((0, 1950, 1080, 2280)).convert('RGB').tobytes()
+        if hashlib.sha256(controls).hexdigest() != _AUDIO_CONTROLS:
+            return False
+        header = image.crop((0, 0, 1080, 320)).convert('RGB')
+        header.paste(0, (30, 14, 119, 49))
+        return hashlib.sha256(header.tobytes()).hexdigest() != _AUDIO_READY_HEADER
 
 
 _CAMERA_PHOTO_UPPER = '4d6c2a8fd2ea0ed78040ddd4eac283a6ec000581faf32e8e71dcf7630d9417dd'
@@ -203,6 +267,91 @@ _VLC_BROWSE_LABELS = {
 }
 
 
+# Only re-observe these overlays; never dispatch on a changed frame. Fingerprint
+# the search controls, not the variable query or its blinking insertion point.
+_VLC_PLAYLIST_MENU = '12f46763fbd0a66378d04205d76f148e41d4b2ca657b0424956245463b9b2a2e'
+_VLC_SEARCH_LEFT = 'c8b2e47152abd3772ba2a1fb0dbc4b4e5450393d940e9920eb7c640b1dcb07ad'
+_VLC_SEARCH_RIGHT = {
+    'fb92d5c0e7a135bd41e90d53ccce737cd42e752f50cc82e329fa261ca8b76762',
+    '062e4d458efb63881c4a55b8d2d88ac1252dd419e6d5b66c46a4487a7e51316c',
+}
+
+
+def _vlc_search_toolbar(image):
+    def digest(box):
+        return hashlib.sha256(image.crop(box).convert('RGB').tobytes()).hexdigest()
+    return (digest((0, 72, 180, 280)) == _VLC_SEARCH_LEFT
+            and digest((900, 72, 1080, 280)) in _VLC_SEARCH_RIGHT)
+
+
+def _vlc_search_caret(a, b, box):
+    # After accounting for the dots and clock, only a solid orange caret on
+    # white may differ. Text edits, cursor moves and changed controls fail.
+    left, top, right, bottom = box
+    if not (180 <= left and right <= 900 and right - left == 3 and (top, bottom) == (103, 166)):
+        return False
+    colors = [im.crop(box).convert('RGB').getcolors(1) for im in (a, b)]
+    return all(colors) and {c[0][1] for c in colors} == {(255, 136, 0), (255, 255, 255)}
+
+
+# SystemUI dialogs may have no resumed package. Pin the entire measured dialog,
+# including the switch, status text and Done button. Outside it compare both frames.
+_BT_DIALOG = 'b3f20d7159baec7861c4d0d194c75894dadee30ffea2350f0dd7e8b24361de56'
+_BT_STRIP = (330, 1039, 750, 1050)
+
+
+def _bluetooth_progress(original, current):
+    with Image.open(io.BytesIO(original)) as a, Image.open(io.BytesIO(current)) as b:
+        if a.size != (1080, 2400) or a.size != b.size or a.mode != b.mode or a.mode not in ('RGB', 'RGBA'):
+            return False
+        for frame in (a, b):
+            if frame.mode == 'RGBA' and frame.getchannel('A').getextrema() != (255, 255):
+                return False
+            rgb = frame.convert('RGB')
+            bar = rgb.crop(_BT_STRIP)
+            line = bar.crop((0, 0, bar.width, 1))
+            if line.tobytes() * bar.height != bar.tobytes():
+                return False
+            pixels = [line.getpixel((x, 0)) for x in range(bar.width)]
+            if pixels[:11] + pixels[-10:] != [(250, 248, 255)] * 21:
+                return False
+            # Flat indigo and gray, with at most two antialiased boundary pixels.
+            colors = pixels[11:-10]
+            if sum(x != y for x, y in zip(colors, colors[1:])) > 4:
+                return False
+            for r, g, blue in colors:
+                if not (73 <= r <= 232 and abs((r-73)*138 - (g-93)*159) <= 200
+                        and abs((r-73)*93 - (blue-146)*159) <= 200):
+                    return False
+            rgb.paste(0, _BT_STRIP)
+            if hashlib.sha256(rgb.crop((0, 650, 1080, 1880)).tobytes()).hexdigest() != _BT_DIALOG:
+                return False
+        diff = ImageChops.difference(a, b)
+        diff.paste(0, _BT_STRIP)
+        return diff.getbbox(alpha_only=False) is None
+
+
+def retry_progress_frame(task, original, current, package, action):
+    """Permit a fresh observation, NOT execution, for these two measured animations."""
+    if action.get('type') not in ('tap', 'wait', 'terminate'):
+        return False
+    if task == 'SystemBluetoothTurnOn' and package in (None, 'com.android.systemui'):
+        region = (48, 1038, 1032, 1051)  # Quick Settings discovery progress bar
+    elif task in _VLC_TASKS and package == 'org.videolan.vlc':
+        region = (863, 764, 898, 771)  # Media library folders loading dots
+    else:
+        return False
+    with Image.open(io.BytesIO(original)) as a, Image.open(io.BytesIO(current)) as b:
+        if a.size != (1080, 2400) or a.size != b.size or a.mode != b.mode or a.mode not in ('RGB', 'RGBA'):
+            return False
+        diff = ImageChops.difference(a, b)
+        diff.paste(0, (30, 14, 119, 49))
+        if not diff.crop(region).getbbox(alpha_only=False):
+            return False
+        diff.paste(0, region)
+        return not diff.getbbox(alpha_only=False)
+
+
 def retry_vlc_loading(task, original, current, package):
     """Recognized animation permits another screenshot, never a new action exemption."""
     return (task in _VLC_TASKS and package == 'org.videolan.vlc' and original != current
@@ -216,6 +365,7 @@ def _vlc_loading_dots(original, current, action):
         if a.size != (1080, 2400) or a.size != b.size or a.mode != b.mode or a.mode not in ('RGB', 'RGBA'):
             return False
         toolbar = hashlib.sha256(a.crop((0, 72, 1080, 280)).convert('RGB').tobytes()).hexdigest()
+        search = action is None and _vlc_search_toolbar(a)
         if toolbar == _VLC_BROWSE_TOOLBAR:
             if action is not None and (action.get('type') != 'tap' or not (50 <= x <= 320 and 140 <= y <= 475)):
                 return False
@@ -226,7 +376,8 @@ def _vlc_loading_dots(original, current, action):
                     break
             else:
                 return False
-        elif toolbar == 'dff39de2addb778c30af11b5489018adc7333c55755aefad31e23133ab5eb61a':
+        elif (toolbar == 'dff39de2addb778c30af11b5489018adc7333c55755aefad31e23133ab5eb61a'
+              or (action is None and toolbar == _VLC_PLAYLIST_MENU) or search):
             if (action is not None and action.get('type') != 'wait'
                     and not (action.get('type') == 'tap' and 875 <= y <= 950)):
                 return False
@@ -239,7 +390,8 @@ def _vlc_loading_dots(original, current, action):
         diff = ImageChops.difference(a, b)
         diff.paste(0, dots)
         diff.paste(0, (30, 14, 119, 49))
-        return not diff.getbbox(alpha_only=False)
+        remaining = diff.getbbox(alpha_only=False)
+        return not remaining or (search and _vlc_search_caret(a, b, remaining))
 
 
 def _transcription_prompt(original, current, action, package):
@@ -308,6 +460,11 @@ def match_capture(task, original: bytes, current: bytes, action: dict, *, interv
         return 'exact'
     if matches_review(task, original, current, ordinary=not intervention):
         return 'review_match'
+    if (intervention and task == 'VlcCreatePlaylist' and foreground_package == 'org.videolan.vlc'
+            and (action.get('type') == 'wait' or (action.get('type') == 'tap'
+                 and 430 <= action.get('x', -1) <= 570 and 890 <= action.get('y', -1) <= 945))
+            and _playlist_loading_frame(original) and _playlist_loading_frame(current)):
+        return 'vlc_playlist_loading'  # Only wait or the static bottom Browse tab.
     if (not intervention and foreground_package == 'org.videolan.vlc'
             and (task in _VLC_TASKS or task == 'MarkorTranscribeVideo')
             and action.get('type') in ('tap', 'wait') and _vlc_loading_dots(original, current, action)):
@@ -343,6 +500,15 @@ def match_capture(task, original: bytes, current: bytes, action: dict, *, interv
                        and 250 <= action['y1'] <= 750 and abs(action['y2'] - action['y1']) < 100)
         if _camera_preview_only(original, current, action, photo_done=photo_done, video_swipe=video_swipe):
             return 'camera_preview'
+    if (not intervention and task == 'SystemBluetoothTurnOn' and foreground_package in (None, 'com.android.systemui')
+            and (action.get('type') == 'wait' or (action.get('type') == 'tap'
+                 and 800 <= action.get('x', -1) <= 845 and 563 <= action.get('y', -1) <= 581))
+            and _bluetooth_progress(original, current)):
+        return 'bluetooth_progress'
+    if (not intervention and task == 'ClockStopWatchRunning' and foreground_package == 'com.android.deskclock'
+            and action == {'type': 'terminate', 'reason': 'done'}
+            and _running_stopwatch(original) and _running_stopwatch(current)):
+        return 'stopwatch_running'
     # Ordinary teacher only. The elapsed time and waveform never freeze. Restrict
     # this exception to a tap inside the known stop control on an active recording.
     if (intervention or task not in ('AudioRecorderRecordAudio', 'AudioRecorderRecordAudioWithFileName')

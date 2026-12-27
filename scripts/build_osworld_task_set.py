@@ -79,6 +79,11 @@ def official(tasks_dir: Path) -> tuple[list[str], list[str]]:
     return default, drive
 
 
+# A smoke run can reach the grader even when an input file is unusable. Remove this
+# hold only after the upstream MP3 (currently a Google Drive HTML page) is repaired.
+FIXTURE_HOLDS = frozenset({'multi_apps/3f05f3b9-29ba-4b6b-95aa-2204697ffc06'})
+
+
 def pending_from_report(report: Path, entries: list[str]) -> list[str]:
     """Freeze the no-Drive failures. Never infer a pass from an absent or ambiguous row."""
     results: dict[str, bool] = {}
@@ -92,7 +97,7 @@ def pending_from_report(report: Path, entries: list[str]) -> list[str]:
         results[task] = row["ok"]
     if set(results) != set(entries):
         raise ValueError("smoke report must cover exactly test_nogdrive.json")
-    return [entry for entry in entries if not results[entry]]
+    return [entry for entry in entries if not results[entry] or entry in FIXTURE_HOLDS]
 
 
 def main() -> None:

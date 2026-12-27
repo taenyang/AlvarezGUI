@@ -41,8 +41,21 @@ def painted(frame, settings: bool = False) -> bool:
     return not settings or _edges(frame.crop((150, 45, 440, 240))) >= 250
 
 
+def reference_code_painted(frame, settings: bool) -> bool:
+    # Under load the search bar and left tree can be stable while the actual
+    # settings form is still empty. Exclude both, and the scrollbar, from this ROI.
+    return painted(frame, settings) and (not settings or _edges(frame.crop((220, 125, 395, 230))) >= 600)
+
+
+def stable_frames(previous, current) -> bool:
+    from PIL import ImageChops
+
+    # Ignore small changes (caret, clock), but not document layout.
+    return sum(ImageChops.difference(current, previous).histogram()[16:]) < 650
+
+
 def wait_for_paint(wm_class: str, opening_image: bool, timeout: float = 15) -> bool:
-    from PIL import ImageChops, ImageGrab
+    from PIL import ImageGrab
 
     deadline = time.monotonic() + timeout
     previous = None
@@ -57,8 +70,7 @@ def wait_for_paint(wm_class: str, opening_image: bool, timeout: float = 15) -> b
             frame = ImageGrab.grab(xdisplay='').resize((480, 270)).convert('L')
             settings = wm_class == 'code.Code' and 'Settings - Visual Studio Code' in listing
             if painted(frame, settings):
-                # Ignore small changes (caret, clock), but not document layout.
-                if previous is not None and sum(ImageChops.difference(frame, previous).histogram()[16:]) < 650:
+                if previous is not None and stable_frames(previous, frame):
                     stable += 1
                     if stable >= 3:
                         return True

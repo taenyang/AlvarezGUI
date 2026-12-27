@@ -144,13 +144,15 @@ def build(episodes: dict[str, list[dict]], steps: int, allow_unfinished: bool,
             for out, fmt, history, content in (
                 (action_rows, "action-v1", plain, actions[index]),
                 (thought_rows, fmt_thought, rich, {"thought": thought,
-                    **({'memory_update': row['memory_update']} if memory_protocol else {}),
+                    **({'memory_update': wm.target_update(row['memory_update'], profile)} if memory_protocol else {}),
                     **actions[index]} if thought else None),
             ):
                 if content is None:
                     continue
+                if fmt == wm.FORMAT and profile in wm.V4:
+                    content = wm.v4_target(before, content, profile)
                 text = json.dumps(content, separators=(",", ":"), ensure_ascii=False)
-                parse_policy_output(text, fmt)  # Never write a row serving would reject.
+                parse_policy_output(text, fmt, memory_profile=profile if fmt == wm.FORMAT else None)
                 out.append({key: value for key, value in row.items() if key not in ("mistake", "corrects_step", "intervention", "capture", "sft_weight", "foreground_package", "episode_uid", "memory", "memory_update", "memory_profile")}
                            | {"output_format": fmt, "instruction": instruction, "history": history,
                               **({"thought": thought} if fmt == fmt_thought else {}),

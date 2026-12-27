@@ -114,7 +114,7 @@ class SglangAdapterTest(unittest.TestCase):
                 self.assertEqual(response.output_format, "desktop-action-v1")
                 self.assertEqual(response.action["type"], "double_click")
                 self.assertIn('"type":"hotkey"', prompt)
-                self.assertIn('"x":320,"y":640', prompt)
+                self.assertNotIn('Example syntax only', prompt)
                 self.assertNotIn('"type":"back"', prompt)
                 # The same base model on a phone task keeps the phone protocol and rejects desktop actions.
                 with self.assertRaises(InvalidActionOutputError):
@@ -296,10 +296,32 @@ class StartRetryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(sglang_adapter.subprocess, "Popen", popen), \
                 patch.object(sglang_adapter, "_wait_ready", wait_ready), \
-                patch.object(sglang_adapter, "_free_port", side_effect=[1111, 2222]):
+                patch.object(sglang_adapter, "_free_port", side_effect=[1111, 25111, 2222, 25222]):
             current = []
             url = sglang_adapter._start("/model", Path(directory, "sglang.log"), current)
         self.assertEqual((launched, url, current[0].returncode), (["1111", "2222"], "http://127.0.0.1:2222", None))
+
+    def test_tcpstore_bind_failure_is_reported_even_after_sigkill(self):
+        from unittest.mock import Mock
+        from alvarezgui import sglang_adapter
+
+        launched = []
+
+        def popen(args, stdout, **_):
+            http, nccl = (args[args.index(flag) + 1] for flag in ("--port", "--nccl-port"))
+            launched.append((http, nccl))
+            stdout.write(f"DistNetworkError: port: {nccl}, name: EADDRINUSE, message: address already in use\n".encode())
+            stdout.flush()
+            return Mock(returncode=-9, **{"poll.return_value": -9})
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(sglang_adapter.subprocess, "Popen", popen), \
+                patch.object(sglang_adapter, "_free_port", side_effect=[20111, 25111, 20222, 25222]), \
+                patch.object(sglang_adapter, "_kill") as kill:
+            with self.assertRaisesRegex(sglang_adapter.PortInUse, "port: 25222.*EADDRINUSE"):
+                sglang_adapter._start("/model", Path(directory, "sglang.log"), [], attempts=2, extra=("--tp-size", "2"))
+            kill.assert_not_called()
+        self.assertEqual(launched, [("20111", "25111"), ("20222", "25222")])
 
     def test_live_server_that_lost_its_port_is_killed_and_retried(self):
         """eval_423508c1: uvicorn fails to bind but the scheduler keeps the process (and GPU memory) alive."""
@@ -343,7 +365,7 @@ class StartRetryTest(unittest.TestCase):
             with patch.object(sglang_adapter.subprocess, "Popen", popen), \
                     patch.object(sglang_adapter, "_wait_ready", wait_ready), \
                     patch.object(sglang_adapter, "urlopen", urlopen), \
-                    patch.object(sglang_adapter, "_free_port", side_effect=[1111, 2222]), \
+                    patch.object(sglang_adapter, "_free_port", side_effect=[1111, 25111, 2222, 25222]), \
                     patch.object(sglang_adapter.os, "killpg", lambda pid, sig: killed.append((pid, sig))), \
                     patch.object(sglang_adapter.time, "sleep", lambda _: None):
                 current = []
@@ -632,6 +654,17 @@ class ResidentSwapTest(unittest.TestCase):
 
 
 class FreePortTest(unittest.TestCase):
+    def test_tcpstore_checks_all_interfaces_and_does_not_fall_back_to_bind_zero(self):
+        from alvarezgui import sglang_adapter
+
+        with patch.object(sglang_adapter, "_reserved_ports", return_value={25000}), \
+                patch.object(sglang_adapter.socket, "socket") as socket:
+            sock = socket.return_value.__enter__.return_value
+            sock.bind.side_effect = OSError("occupied")
+            with self.assertRaisesRegex(RuntimeError, "25000-25001"):
+                sglang_adapter._free_port(25000, 25001)
+            sock.bind.assert_called_once_with(("0.0.0.0", 25001))
+
     def test_random_port_outside_reserved_and_below_sglang_derived_range(self):
         """H800 nodes: bind(0) kept returning 18001-18015 (eval_423508c1); reserved ports must be skipped."""
         from alvarezgui import sglang_adapter

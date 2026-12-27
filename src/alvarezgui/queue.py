@@ -15,6 +15,14 @@ def stream_for_backend(runtime_backend: str) -> str:
     if runtime_backend not in RUNTIME_BACKENDS:
         raise ValueError(f"unsupported runtime backend: {runtime_backend}")
     return f"alvarez:tasks:{runtime_backend}"
+
+
+def osworld_node_stream(node_id: str) -> str:
+    if not node_id:
+        raise ValueError('missing OSWorld node id')
+    return f"{stream_for_backend('osworld')}:node:{node_id}"
+
+
 TASK_ID_FIELD = "task_id"
 EPISODE_ID_FIELD = "episode_id"
 

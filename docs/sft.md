@@ -176,8 +176,8 @@ RSI 将 `teacher-rsi-<轮次标识前8位>` 的四张源表、清单、`train.js
 {"thought":"The first item is saved. Return to the source.","memory_update":{"set":{"completed":"item A"},"delete":["draft"]},"type":"back"}
 ```
 
-- 每个 episode 从 `{}` 开始。`memory_update` 只能是 `{}` 或包含 `set`、`delete` 的增量，键为 1–32 位小写蛇形标识，值是非空字符串。同一键不能同时修改和删除。历史只携带动作和说明；记忆由框架单独维护，不执行为设备动作。核心模型和 SGLang 共用提示与解析。模型主动输出的记忆不代表判分事实。
-- 当前行的目标增量**只影响下一步**，执行失败、被拒提议及重试不写入。评测在 `steps.model_output` 随动作落库，按 episode 读取前一步快照。训练重建时包含错误步、学生前缀等仅历史步骤，先按步号验证再应用采样顺序。检查点固定 64 词、384 输出 tokens、512 记忆 tokens。分词预算按模型 tokenizer 核实，不截断已执行动作。v1/桌面协议的提示和窗口不变。
+- 每个 episode 从 `{}` 开始。`memory_update` 可以是 `{}` 或包含 `set`、`delete` 的增量；`structured-v3` 还支持下文的平铺写入，键为 1–32 位小写蛇形标识，值是非空字符串。同一键不能同时修改和删除。历史只携带动作和说明；记忆由框架单独维护，不执行为设备动作。核心模型和 SGLang 共用提示与解析。模型主动输出的记忆不代表判分事实。
+- 当前行的目标增量**只影响下一步**，执行失败、被拒提议及重试不写入。评测在 `steps.model_output` 随动作落库，按 episode 读取前一步快照。训练重建时包含错误步、学生前缀等仅历史步骤，先按步号验证再应用采样顺序。检查点固定 64 词、384 输出 tokens、512 记忆 tokens。录制、推理校验和训练均按模型 tokenizer 对回答 JSON 正文计数（不添加特殊符号），模板追加的 EOS、换行保留在监督序列中，不计入正文预算。推理生成上限仍为 384。H800 Launcher 的 `.venv` 需安装 `tokenizers`（本次验证 0.23.3，无需在控制机安装 Transformers 或加载模型权重）。Launcher 在分配训练卡前用实际训练目录（续训时为适配器目录）的 `tokenizer.json` 全量核验正文和更新前后记忆；不截断已执行动作。v1/桌面协议的提示和窗口不变。
 - `memory_visibility` 只标记目标中长随机串在任务、历史和记忆里均不可见的训练行，供对照截图人工复核，不自动删行。旧版迁移只从当步已有说明抽取候选观察（`memory_source=extractive-v1`），不获取后续目标、隐藏答案或判分器；错误步、仅动作监督步及终止步不生成推断更新。新录制增量标记为 `recorded`。迁移标注未做独立视觉审核，不等同于模型原生的记忆示范，也不会把旧说明扩写到 64 词。
 
 已发布的 `teacher-clean-skills-memory-v1` 可直接用于[训练计划预览](#用已发布混合集预览)，不必重新转换。要复核迁移，用 `.venv` 安装 `tokenizers`，指定同级**未使用的新目录**。脚本不改源文件，不登记或启动训练；转换后仍引用 `teacher-clean-skills-v2/images/`，不能删除原图。
@@ -208,11 +208,26 @@ PYTHONPATH=scripts:src .venv/bin/python scripts/build_memory_dataset.py \
 - 完整监督平均分配说明 20%、动作含 EOS 55%、记忆格式与内容 10%（非空时单独分 5% 给首个槽位）、写入决策 15%。以同一前缀空/非空两种分词的第一个不同 token 作为写入决策；按实际加权曝光，对空状态和非空状态分别平衡写入/跳过。保留 `action_only` 掩码，不改变在线强化学习的 loss。
 - 训练前核对 tokenizer 和实际分叉位置，先关闭自动评测（`eval_trials=0`），合并后用留出集分别统计是否写入、槽位、内容、清空后重建与误写率。服务读取新配置前需加载对应版本的代码。
 
-#### Memory v3.1：仅评测兼容平铺更新
+#### Memory v3：平铺写入与旧数据兼容
 
-对照实验使用独立的完整权重目录，仅在兼容版 `policy_config.json` 中设置 `"eval_memory_compat":"flat-set-v1"`。必须是 `structured-v3`，只在带 `eval_id` 的评测服务中生效，不要使用已上线常驻端点代替。HF、SGLang 均先严格解析，拒绝后仅将完全由合法槽位和非空字符串组成的平铺更新包装为 `{"set": ...}`，保留原始输出并重新校验动作、记忆和 token 上限。重复键、缺失动作、越界槽位和空值不补全；兼容组重试时另提示动作、槽位和删除语法。首轮提示、训练和在线 RL 仍为原协议。SFT 从兼容版续训时，所选完整权重的兼容标记随新检查点、合并模型和注册指标保留；评测不会复用严格模式的常驻端点。
+`structured-v3` 在教师录制、SFT、RL、HF 和 SGLang 评测中使用相同语法。新提示和纯写入监督直接列出变化的槽位，例如：
 
-服务日志 `memory_flat_set`、新版消费者的 `model_output.memory_normalized` 标记成功归一化。混合版本节点请比较原始 `raw_output` 内的更新与实际 `memory_update`，并核对仅多出一层 `set`。分别报告归一化步数、重试恢复、剩余非法试次及环境判分；格式通过不等于任务成功。
+```json
+{"thought":"Saved.","memory_update":{"progress":"First item saved."},"type":"back"}
+```
+
+- `{}` 表示不更新，`{"delete":["blocker"]}` 显式删除。旧版 `{"set":{"progress":"Saved."}}` 仍有效。同时写入并删除时使用 `{"set":{"progress":"Saved."},"delete":["blocker"]}`，不允许平铺槽位和操作键混用。重复键、未知槽位、空值、增删冲突、超预算及非法动作仍拒绝。其他记忆模板不接受平铺语法。
+- 新轨迹清单为 `android-structured-v3-flat`。旧 `android-structured-v3` 仍能按原提示和目标重建，保留校验和。新 SFT 在校验旧数据后仅在内存中转换提示与纯写入目标；不修改已发布文件。续训使用原运行的代码快照，不要在同一训练中途更换协议。
+- `eval_memory_compat=flat-set-v1` 仅作为旧检查点和续训溯源元数据，不启用纠错提示或重试。原始输出保留在 `raw_output`，实际执行的增量统一为 `set`/`delete`，`memory_normalized` 标记平铺写入。比较新旧模型时应使用同一版本推理服务；与旧严格解析的历史指标不能直接对比。
+
+#### Memory v4：完整状态与增量字段对照
+
+两个实验 profile 都输出 `{"thought":"...","memory":{...},"type":"..."}`，不生成 `set`、`delete` 或 `memory_update`。**以检查点的 `memory_profile` 区分语义，不能从回答猜测**：
+
+- `structured-v4-full`：返回更新后的全部记忆，遗漏的字段即删除，`{}` 清空全部记忆，禁止 `null`。
+- `structured-v4-patch`：只写变化的字段，`null` 删除，`{}` 保持原记忆。例：`{"progress":"Saved.","blocker":null}`。
+
+`scripts/build_memory_pair.py <v3目录> <输出根目录> --tokenizer <续训目录/tokenizer.json>` 从同一 v3 轨迹、重建视图和留出集生成两份导出，逐条检查动作和更新后状态。底层轨迹保留原增量，模型服务把预测转换成 Consumer 已有的增量协议；原文不变。两组采用相同的 16 步历史、8 步说明、12 槽位、384 正文与 512 记忆 token 上限。完整监督分别分配 20% 给说明、25% 给记忆、55% 给动作，保持两组相同，不启用 v3 的写入门控加权。仅动作样本仍屏蔽说明和记忆。正式对比须在同一评测请求中跑两组，不以训练 loss 直接判断优劣。
 
 ### 掩码怎么做的
 
@@ -432,7 +447,7 @@ PY
 
 ### RSI 提交的训练配方
 
-未选版本时，[脚本中的 `RECIPE`](../scripts/rsi_round.py) 使用 LoRA + merger、`thought-memory-action-v2`、学习率 `2e-5`、1 epoch、`batch_size=1`、`gradient_accumulation=32`，开启预处理缓存和梯度检查点，每 10 次更新保存恢复状态。学习率、epoch 和回放配比来自[RSI 迭代配置](../src/alvarezgui/rsi_policy.json)。训练器函数默认值、控制台表单默认值和 RSI 实际提交值不是一回事；复现实验要看该 run 的 `config` 和 `metrics.json`。
+新轮未选配方时，按[RSI 自动配方规则](rsi.md#自动训练配方)生成 LoRA + merger、`thought-memory-action-v2` 的自适应课程；训练前以实际导出行重算计划。`diagnosis.auto_recipe` 和 `qc.json.auto_recipe` 保存依据、具体配置、推荐原因和采样摘要。已有轮次不追溯更改；无自动配方标记的历史轮仍沿用冻结配方或旧默认。训练器函数默认值、手动表单示例和 RSI 实际提交值不是一回事；复现实验要看该 run 的 `config` 和 `metrics.json`。
 
 **跨轮继续训练 LoRA 与同一 run 的故障恢复不同。** RSI 新建 run，继承可训练的 adapter 权重，使用新数据集和新的训练进度；不会接着上一轮的 optimizer 或 batch 游标训练。下面第 6 节描述的是同一 run 被抢占后的恢复。
 
@@ -459,8 +474,8 @@ PY
 
 首次未设置时使用 launcher 的 `ALVAREZ_H800_POOL` 默认值（例如 `2,2`，每项代表一个 Pod 的卡数），未指定则关闭。Console 保存后优先于环境默认值，含显式的 0。各规格默认最多 8 个 Pod，若环境已指定更高数量则以该数量为上限。
 
-- 新建离线训练和逐模型评测按卡数精确匹配。每个评测模型单独占一个槽位；只有一个空位时另一模型仍可申请独立 Deployment。无匹配、尚未就绪或池同步失败时走原调度。之后若有匹配空位，launcher 会复查专属 Pod：仅在单副本仍为 Pending、未绑定节点、未启动容器且任务脚本一致时，前台删除专属 Deployment 并确认旧 Pod 退出，再分配池槽。已绑定节点（包括拉镜像中）、已发布服务、在线 RL、合并和常驻模型不迁移。
-- 只复用 Running、Ready 且空闲心跳新鲜的 Pod，独占租约保存在 `${ALVAREZ_CFS_ROOT}/alvarez-pool/<cluster>/<slot>/lease.json`。每个集群运行一个 launcher。任务结束后容器退出，Kubernetes 在同一 Pod 中重启容器，清理旧进程；重启退避期间不接新任务。被抢占的 Pod 由 Deployment 补建，保留原任务租约；SFT 仍按断点恢复。**省去命中时的排队和镜像冷启动，不缓存 GPU 权重，也不保证不被抢占。**
+- 新建离线训练、在线 RL 常驻训练与采样、逐模型评测和 [RSI 临时学生推理](rsi.md#同状态教师纠错v16-引入v23-默认开启) 按卡数精确匹配。每个评测模型单独占一个槽位；只有一个空位时另一模型仍可申请独立 Deployment。无匹配、尚未就绪或池同步失败时走原调度。之后若有匹配空位，launcher 会复查专属 Pod：仅在单副本仍为 Pending、未绑定节点、未启动容器且任务脚本一致时，前台删除专属 Deployment 并确认旧 Pod 退出，再分配池槽。已绑定节点（包括拉镜像中）、已发布服务、合并和手动上线的常驻模型不迁移。
+- 只复用 Running、Ready 且空闲心跳新鲜的 Pod，独占租约保存在 `${ALVAREZ_CFS_ROOT}/alvarez-pool/<cluster>/<slot>/lease.json`。每个集群运行一个 launcher。任务结束后容器退出，Kubernetes 在同一 Pod 中重启容器，清理旧进程；重启退避期间不接新任务。被抢占的 Pod 由 Deployment 补建。原槽位只有一个未终止的 Pending Pod 时，池内 SFT 和尚未发布端点的逐模型评测可迁往同卡数的健康空槽。SFT 还要求补建 Pod 未绑定节点、无容器状态。launcher 必须先取得旧槽位的 `worker.lock`，复核租约和结束标记后才转移；旧 worker 未退出或暂无合适空槽时仍保留原租约。SFT 沿用原 run 目录和最新完整断点，断点之后未保存的步骤会重算。**省去命中时的排队和镜像冷启动，不缓存 GPU 权重，也不保证不被抢占。**
 - 用 `kubectl --kubeconfig <当前集群配置> get pods -l alvarez-pool=1 -o wide` 查看 Pod；节点心跳 `resources.pod_pool` 中的 `starting`、`idle`、`busy` 表示启动或恢复中、可分配、已接单。评测还需通过带令牌的模型健康检查才会发布地址。
 
 ## 6. 断点续训
@@ -478,6 +493,19 @@ H800 是 best-effort 资源，Pod 随时可能被抢占，所以 SFT 必须能�
 目前断言在多 Accelerate 进程下不支持：`checkpoint_dir` 和 `batch_size > 1` 都要求单进程。
 
 ### 训练进度与指标排障
+
+**SFT 指标不依赖课程配方。** 新训练的横轴为实际曝光样本步，包括乱序、重复采样和恢复后的累计步数。旧 run 仅显示当时已记录的曲线，不回填。所有监控只观察训练，不影响采样、权重或优化器。
+
+| 指标 | 口径 |
+|---|---|
+| Loss、平滑 Loss | `train/loss` 是实际加权值；`train/loss_smooth` 为最近 50 个样本的算术平均，开始时使用已有样本。 |
+| 进度、优化器更新、样本权重 | 无训练计划也上报。进度按已曝光 / 总计划曝光，`loss_weight` 是归一化行权重，无加权时为 1，不混入记忆字段的 token 权重。课程阶段仅在有计划时显示。 |
+| 梯度范数、裁剪触发率 | 每个梯度同步窗口末步记录裁剪前有限范数。仅配置阈值时记录 `train/grad_clip_rate`，即范数超过阈值的窗口占比；恢复时沿用相同阈值下已保存的计数。 |
+| 难度与来源 Loss | `train/loss_bucket/*` 与训练计划共用五类分桶逻辑，缺标签按轨迹长度分类；`train/loss_source/new` 包含新增示范和教师接管，`replay` 包含普通和保护回放。H800 使用 CFS `sampling.jsonl` 的清单校验和、样本 ID 和 `step_uid` 对齐，记忆视图沿用原步来源。无可靠来源时省略此组。两类分组均除去行权重，保留 token 级权重，按实际曝光上报，不代表独立评测成功率。 |
+| 吞吐和 ETA | H800 从首个已完成微批开始，按最近最多 100 个微批的样本数和墙钟时间估算；包含期间保存断点的开销，不含模型加载、前置缓存、合并和评测。恢复后重新计时。 |
+| GPU | H800 Pod 后台约每 5 秒调用一次 `nvidia-smi`，记录可见卡平均利用率和合计已用显存（MiB，页面换算 GiB），在后续微批末步上报最新读数。卡数不符或无法读取时省略相应指标，不用零代替。 |
+
+请求 `max_points` 时 Loss 等观测值分段取均值，进度、更新计数、课程阶段、累计裁剪率和 ETA 取段末值。
 
 **`RUNNING` 只表示 launcher 已认领 run，不代表模型已开始更新参数。** 打开「训练实验」中的对应 run，先看页底「训练日志」，再看曲线。RSI 用户可从第四步的训练链接进入。以下针对 H800 离线 SFT。
 
@@ -531,7 +559,7 @@ journalctl -u alvarez-h800-launcher --since '2 hours ago' --no-pager | grep -F -
 | `finetuning_method` | `lora` / `full`；决定服务端是否要先合并 |
 | `train_merger_mlp` | 记录配方，便于审计 |
 | `visual_views` | `full` |
-| `history_steps` | 服务端回放多少步历史；缺省表示这个 checkpoint 不看历史 |
+| `history_steps` | 训练和非评测服务回放的历史步数，缺省为 0；专用评测服务统一使用最多 16 步，再按记忆模板投影 |
 | `history_outcomes` | 历史里是否带当前前台包名的注解；只在训练时见过才开 |
 
 `history_outcomes` 是踩过坑的开关：12-01 给一个从没见过注解的 checkpoint 下发前台包名，模型学会把注解抄进回复（84 个 episode 里 22 个）。现在默认关闭，需要显式训练过才启用。
@@ -539,6 +567,8 @@ journalctl -u alvarez-h800-launcher --since '2 hours ago' --no-pager | grep -F -
 `metrics.json` 记录了 loss、样本数、更新次数、吞吐、峰值显存、预处理/训练耗时、base model、配方全部字段。launcher 注册模型时读它，控制台按它展示。
 
 ## 8. 训练后自动评测
+
+全 AndroidWorld 评测可在训练请求的 `config` 设置 `eval_home_open_app: true`。合并后自动将新模型和 `eval_baseline`（若有）全部列入 `home_open_app_versions`，两者都从桌面起步，`open_app` 每次占一步。此项只决定评测，不改变训练行或预算；默认为 `false`，沿用预开应用的旧协议。要让模型学习启动动作，训练行也需按该协议构造。
 
 只有 `eval_trials > 0` 且 `eval_tasks` 非空才发起自动评测。`eval_set` 会在创建时展开到 `eval_tasks`。API 默认 `eval_trials=4`、`eval_step_budget=fixed`；SFT 固定预算为 50 步，不读取 rollout 的 `config.max_steps`。`official` 对 AndroidWorld 才按题应用。自动评测使用 `temperature=0`，起始 `eval_seed` 留空时沿用训练 `seed`，后端为 `auto`；若用于 RSI 建轮，必须从 0 开始连续跑 4 次。训练选择 `firecracker` 不会把设备题强制派到 Firecracker。
 
@@ -603,7 +633,8 @@ v8 的成功不能脱离梯度裁剪单独归因于新数据。同一份 v8 数�
 
 ## 10. 设计取舍
 
-- **严格解析，不修复输出**。评测可以提示重问，但不会代填字段；重问耗尽才记 `invalid_output`，RL 不使用这类提示。代价是分数难看，收益是分数线可信、训练信号干净。
+- **严格解析，不修复输出**。正式评测直接解析完整 JSON，拒绝前置解释、重复键和非法动作。首次非法输出即记 `invalid_output`，不重问、不执行、不提交记忆。基础设施故障仍独立重试。教师采集、Device Lab 不属于正式评测。
+- **同协议配对**。H800 专用评测中，未带输出协议的 Base 与一种训练协议同场时使用对方的输出格式和记忆模板，包括只补跑 Base 的情况。多个训练协议无法唯一确定 Base 协议时拒绝启动。仅比较已训练模型时不改写各自协议；比较权重须另外确认模板、起点及动作集一致。正式推理不附加前台包名或纠错提示；按动作、思考动作、记忆协议分别固定为 128、256、384 输出 tokens。旧成绩须按原协议解读。
 - **一行一个决策步，不是一条轨迹**。SFT 不需要 episode 结构，teacher forcing 天然对齐；代价是 loss 看不出多步一致性。
 - **数据侧硬校验而不是文档约定**。评测 seed、thought 长度、mistake 目标这些如果只写在 README 里，一定会被绕过；写在 `load_dataset` 里绕过不了。
 - **单进程多卡而不是数据并行**。省掉分布式通信和故障点，代价是吞吐上限；对 100 题规模的训练够用。

@@ -1,7 +1,8 @@
 {
-  "version": "teacher-data-policy-v22",
-  "stage_versions": {"record": 11, "assemble": 21, "gate3": 11, "planning": 10},
-  "initial_champion": "sft-clean-memory-v3.1-compat-merged",
+  "version": "teacher-data-policy-v24",
+  "stage_versions": {"record": 12, "assemble": 22, "gate3": 12, "planning": 11},
+  "visual_review": {"teacher": "gpt-6.3-astra"},
+  "initial_champion": "sft-qwen36-v41-patch-home-open-app-final-merged",
   "stages": [
     {
       "key": "record",
@@ -49,6 +50,7 @@
         "regression_task_margin": 5,
         "eval_trials": 4,
         "max_timeout_growth": 1.1,
+        "max_repeat_timeout_growth": 1.1,
         "max_old_rate_drop": 0.02,
         "infra_batch_trials": 20,
         "score_cliff": 0.20

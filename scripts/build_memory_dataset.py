@@ -147,13 +147,13 @@ def convert(source: Path, output: Path, tokenizer_path: Path, *, structured: boo
         old = by_step[new['episode_id'], new['step_id']]
         content = new['conversations'][-1]['content']
         target = json.loads(content)
-        delta = target.pop('memory_update')
+        delta = wm.operations(target.pop('memory_update'), profile)
         if (target != json.loads(old['conversations'][-1]['content']) or new['history'][-8:] != old['history']
                 or any(old.get(k) != new.get(k) for k in ('episode_id', 'step_id', 'image', 'instruction',
                                                           'reward', 'done', 'sft_bucket', 'sft_weight', 'sft_supervision'))):
             raise ValueError(f"source supervision changed: {old['id']}")
         wm.check_tokens(new['memory'], tokenizer, content)
-        wm.check_tokens(wm.apply(new['memory'], delta), tokenizer)
+        wm.check_tokens(wm.apply(new['memory'], delta, profile=profile), tokenizer)
         max_memory = max(max_memory, len(tokenizer.encode(wm.encode(new['memory']), add_special_tokens=False).ids))
         max_completion = max(max_completion, len(tokenizer.encode(content, add_special_tokens=False).ids))
         if structured:

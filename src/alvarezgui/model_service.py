@@ -21,9 +21,9 @@ from urllib.request import Request, urlopen
 from alvarezgui.action import COORDINATE_SPACE
 from alvarezgui.model_families import model_family
 from alvarezgui import working_memory as wm
-from alvarezgui.policy_output import (FORMAT_ACTION_SPACES, MAX_TOKENS, OUTPUT_FORMATS, THOUGHT_FORMATS,
+from alvarezgui.policy_output import (FORMAT_ACTION_SPACES, MAX_HISTORY, MAX_TOKENS, OUTPUT_FORMATS, THOUGHT_FORMATS,
                                       format_for, history_steps, parse_policy_output,
-                                      policy_history_outcomes, policy_instruction, recent, wrap_flat_memory)
+                                      policy_history_outcomes, policy_instruction, recent)
 from alvarezgui.model import (
     InferenceRequest,
     InferenceResponse,
@@ -95,7 +95,8 @@ def _request_format(version: str, policy: dict[str, Any], action_space: str) -> 
     return format_for(action_space, output_format in THOUGHT_FORMATS)
 
 
-def _parse_action(raw_output: str, output_format: str = "action-v1") -> dict[str, Any]:
+def _parse_action(raw_output: str, output_format: str = "action-v1", *,
+                  memory_profile: str | None = None, allow_open_app: bool = False) -> dict[str, Any]:
     decoder = json.JSONDecoder()
     stripped = raw_output.strip()
     # Exactly one JSON object may carry leading prose ("Next action: {...}"). Two or more top-level objects
@@ -127,54 +128,61 @@ def _parse_action(raw_output: str, output_format: str = "action-v1") -> dict[str
             raise ValueError("non-integer coordinate")
         # One parser for both formats: it enforces the thought a thought checkpoint must emit and
         # rejects one from an action-v1 checkpoint, so neither can silently serve the other's shape.
-        return parse_policy_output(raw_output if output_format == wm.FORMAT else json.dumps(value), output_format)
+        return parse_policy_output(raw_output if output_format == wm.FORMAT else json.dumps(value), output_format,
+                                   memory_profile=memory_profile, allow_open_app=allow_open_app)
     except (TypeError, ValueError) as exc:
         raise InvalidActionOutputError(
             "model output did not contain a valid Android action; "
             f"raw_output_preview={raw_output[:160]!r}") from exc
 
 
-def eval_memory_compat(policy: dict, evaluation: bool) -> bool:
-    """The alias opts in only for dedicated evaluation services, never training rollouts."""
+def legacy_memory_marker(policy: dict) -> bool:
+    """Validate the legacy v3 marker for archive/continuation checks. It never enables hints."""
     mode = policy.get('eval_memory_compat')
     if mode is None:
         return False
     if (mode != 'flat-set-v1' or policy.get('memory_profile') != wm.GATED
             or policy.get('output_format') != wm.FORMAT):
         raise ValueError('flat-set-v1 requires structured-v3')
-    return evaluation
+    return True
 
 
-def memory_retry_hint(hint: str | None, compat: bool) -> str | None:
-    if not compat or not hint:
-        return hint
-    return (hint + '\nInclude a flat top-level action with type after memory_update. '
-            'Use only source_1 through source_8 for source text. Never set empty values; '
-            'use {"delete":["blocker"]} only if a blocker was resolved.')
+def serving_input(request: InferenceRequest, fmt: str, *, evaluation: bool, history_steps: int,
+                  history_outcomes: bool, memory_profile: str | None, max_tokens: int | None) -> tuple[str, int]:
+    """Share the same evaluation policy across HF and SGLang, independent of checkpoint defaults."""
+    if evaluation:
+        history_steps = MAX_HISTORY
+        history_outcomes = False
+        budget = MAX_TOKENS[fmt]
+    else:
+        budget = request.max_tokens or max_tokens or MAX_TOKENS[fmt]
+    if fmt == wm.FORMAT:
+        budget = min(budget, wm.OUTPUT_TOKENS)
+    prompt = policy_instruction(
+        request.instruction, fmt, recent(request.history, history_steps), None if evaluation else request.hint,
+        history_outcomes=history_outcomes, memory=request.memory, memory_profile=memory_profile,
+        allow_open_app=request.allow_open_app,
+    )
+    return prompt, budget
 
 
 def parse_served_action(raw: str, fmt: str, request: InferenceRequest, profile: str | None,
-                        tokenizer: Any, compat: bool) -> tuple[dict, bool]:
+                        tokenizer: Any, *, evaluation: bool = False) -> tuple[dict, bool]:
     """Keep the original completion for auditing and the token limit. Never repair actions."""
-    repaired = False
-    try:
-        action = _parse_action(raw, fmt)
-    except InvalidActionOutputError:
-        if not (compat and fmt == wm.FORMAT and profile == wm.GATED and not request.trace_rollout):
-            raise
-        wrapped = wrap_flat_memory(raw)
-        if wrapped is None:
-            raise
-        action = _parse_action(wrapped, fmt)
-        repaired = True
-    if fmt == wm.FORMAT:
-        after = wm.apply(request.memory, action['memory_update'], profile=profile)
-        wm.check_tokens(after, tokenizer, raw)
-    if repaired:
-        # Also available on mixed-version fleets whose consumers predate the optional response flag.
-        print(json.dumps(dict(event='memory_flat_set', request_id=request.request_id,
-                              model_version=request.model_version)), flush=True)
-    return action, repaired
+    if evaluation:
+        # Parse the entire response, including duplicate keys and any leading prose.
+        action = parse_policy_output(raw, fmt, memory_profile=profile, allow_open_app=request.allow_open_app)
+    else:
+        action = _parse_action(raw, fmt, memory_profile=profile, allow_open_app=getattr(request, 'allow_open_app', False))
+    if fmt != wm.FORMAT:
+        return action, False
+    # Keep the wire text and sampled tokens untouched; consumers only see validated operations.
+    update = action['memory_update']
+    delta = wm.decode_update(request.memory, update, profile)
+    after = wm.apply(request.memory, delta, profile=profile)
+    wm.check_tokens(after, tokenizer, raw)
+    action['memory_update'] = delta
+    return action, profile == wm.GATED and delta is not update
 
 
 Resolver = Callable[[str], str]
@@ -259,9 +267,10 @@ class PolicyModelService:
         max_loaded: int = 2,
         loader: Loader = load_pretrained,
         output_format: str | None = None,
-        *, evaluation: bool = False,
+        *, evaluation: bool = False, base_memory_profile: str | None = None,
     ) -> None:
         self.evaluation = evaluation
+        self.base_memory_profile = base_memory_profile
         if max_loaded < 1:
             raise ValueError("max_loaded must be at least 1")
         if output_format is not None and output_format not in OUTPUT_FORMATS:
@@ -317,7 +326,9 @@ class PolicyModelService:
             raise ValueError("invalid checkpoint token budget")
         window = wm.WINDOW if not trained and output_format == wm.FORMAT else history_steps(policy)
         outcomes = policy_history_outcomes(policy)
-        compat = eval_memory_compat(policy, self.evaluation)
+        legacy_memory_marker(policy)
+        profile = policy.get('memory_profile') if trained else self.base_memory_profile
+        wm.validate_profile(output_format, profile)
         while len(self.models) >= self.max_loaded:
             self._evict()
         model, processor, self.torch = self.loader(path)
@@ -328,8 +339,7 @@ class PolicyModelService:
             # A base model's budget follows the format it is prompted in; a checkpoint keeps its own.
             "max_tokens": max_tokens if "max_tokens" in policy else None,
             "history_steps": window,
-            "memory_profile": policy.get("memory_profile"),
-            "memory_compat": compat,
+            "memory_profile": profile,
             "history_outcomes": outcomes,
         }
         return model, processor
@@ -379,27 +389,21 @@ class PolicyModelService:
             policy = self.policy_configs[request.model_version]
             output_format = _request_format(request.model_version, policy, request.action_space)
             content = [{"type": "image", "image": image}]
-            history = recent(request.history, policy["history_steps"])
             if output_format == wm.FORMAT:
                 wm.check_tokens(request.memory, processor.tokenizer)
-                request = request.model_copy(update={'max_tokens': min(request.max_tokens or wm.OUTPUT_TOKENS,
-                                                                       wm.OUTPUT_TOKENS)})
-            compat = policy.get('memory_compat', False) and not request.trace_rollout
-            hint = memory_retry_hint(request.hint, compat)
-            content.append({"type": "text",
-                            "text": policy_instruction(request.instruction, output_format, history, hint, memory=request.memory,
-                                                      memory_profile=policy.get('memory_profile'),
-                                                      history_outcomes=policy["history_outcomes"],
-                                                      base_model=not policy["trained"])})
+            prompt, budget = serving_input(
+                request, output_format, evaluation=self.evaluation, history_steps=policy["history_steps"],
+                history_outcomes=policy["history_outcomes"], memory_profile=policy["memory_profile"],
+                max_tokens=policy["max_tokens"],
+            )
+            content.append({"type": "text", "text": prompt})
             messages = [{"role": "user", "content": content}]
-            if request.max_tokens is None:
-                request = request.model_copy(
-                    update={"max_tokens": policy["max_tokens"] or MAX_TOKENS[output_format]})
+            request = request.model_copy(update={"max_tokens": budget})
             raw_output, entropy = self._generate(model, processor, messages, request)
         self.requests += 1
         try:
             action, normalized = parse_served_action(raw_output, output_format, request, policy.get('memory_profile'),
-                                                     getattr(processor, 'tokenizer', None), compat)
+                                                     getattr(processor, 'tokenizer', None), evaluation=self.evaluation)
         except (InvalidActionOutputError, ValueError, TypeError) as exc:
             self.rejected += 1
             raise InvalidActionOutputError(

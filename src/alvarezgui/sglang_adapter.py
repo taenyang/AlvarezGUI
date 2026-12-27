@@ -28,13 +28,13 @@ from urllib.request import Request, urlopen
 
 from alvarezgui.h800_launcher import H800_PYTHON, SGLANG_MEMORY
 from alvarezgui.model_service import (PolicyModelService, _read_image, _static_resolver, check_coordinate_space,
-                                      eval_memory_compat, memory_retry_hint, parse_served_action, serve)
+                                      legacy_memory_marker, parse_served_action, serve, serving_input)
 from alvarezgui.model import (InferenceRequest, InferenceResponse, InvalidActionOutputError,
                               ModelVersionNotFoundError, RolloutTrace, rollout_input_digest)
 from alvarezgui.model_families import model_family
 from alvarezgui import working_memory as wm
-from alvarezgui.policy_output import (FORMAT_ACTION_SPACES, MAX_TOKENS, THOUGHT_FORMATS, format_for, history_steps,
-                                      policy_history_outcomes, policy_instruction, recent)
+from alvarezgui.policy_output import (FORMAT_ACTION_SPACES, THOUGHT_FORMATS, format_for, history_steps,
+                                      policy_history_outcomes)
 
 TOP_LOGPROBS = 20  # OpenAI-compatible maximum.
 HF_MEMORY = 0.05  # Share of an 80 GB H800 a 1B HF model takes (~4 GB).
@@ -62,7 +62,8 @@ def _data_uri(image: Any) -> str:
 
 class SglangService:
     def __init__(self, version: str, path: str, sglang_url: str, output_format: str | None = None,
-                 *, evaluation: bool = False, route_dir: Path | None = None, trace_dir: Path | None = None) -> None:
+                 *, evaluation: bool = False, base_memory_profile: str | None = None,
+                 route_dir: Path | None = None, trace_dir: Path | None = None) -> None:
         self.trace_dir = trace_dir if not evaluation else None
         self.version, self.path, self.url = version, path, sglang_url.rstrip("/")
         self.route_dir = route_dir if not evaluation else None
@@ -85,8 +86,10 @@ class SglangService:
             raise ValueError("unsupported checkpoint visual views")
         self.history_steps = wm.WINDOW if not self.trained and self.output_format == wm.FORMAT else history_steps(policy)
         self.history_outcomes = policy_history_outcomes(policy)
-        self.memory_profile = policy.get('memory_profile')
-        self.memory_compat = eval_memory_compat(policy, evaluation)
+        self.memory_profile = policy.get('memory_profile') if self.trained else base_memory_profile
+        wm.validate_profile(self.output_format, self.memory_profile)
+        legacy_memory_marker(policy)
+        self.evaluation = evaluation
         self.max_tokens = policy.get("max_tokens")
         if self.output_format == wm.FORMAT:
             from tokenizers import Tokenizer
@@ -122,21 +125,18 @@ class SglangService:
         if image is None:
             image = _read_image(request.image_uri, request.timeout_ms / 1000)
         content: list[dict[str, Any]] = [{"type": "image_url", "image_url": {"url": _data_uri(image)}}]
-        history = recent(request.history, self.history_steps)
         if output_format == wm.FORMAT:
             wm.check_tokens(request.memory, self.memory_tokenizer)
-        hint = memory_retry_hint(request.hint, self.memory_compat and not request.trace_rollout)
-        content.append({"type": "text",
-                        "text": policy_instruction(request.instruction, output_format, history, hint, memory=request.memory,
-                                                  memory_profile=self.memory_profile,
-                                                  history_outcomes=self.history_outcomes, base_model=not self.trained)})
+        prompt, budget = serving_input(
+            request, output_format, evaluation=self.evaluation, history_steps=self.history_steps,
+            history_outcomes=self.history_outcomes, memory_profile=self.memory_profile, max_tokens=self.max_tokens,
+        )
+        content.append({"type": "text", "text": prompt})
         body = {"model": "default", "messages": [{"role": "user", "content": content}],
                 "temperature": request.temperature,
-                "max_tokens": request.max_tokens or self.max_tokens or MAX_TOKENS[output_format],
+                "max_tokens": budget,
                 "logprobs": True, "top_logprobs": TOP_LOGPROBS,
                 "chat_template_kwargs": self.family.chat_template_kwargs}
-        if output_format == wm.FORMAT:
-            body['max_tokens'] = min(body['max_tokens'], wm.OUTPUT_TOKENS)
         if request.temperature > 0:  # Sampling knobs mean nothing under greedy decoding.
             if self.top_p is not None:
                 body["top_p"] = self.top_p
@@ -197,7 +197,7 @@ class SglangService:
                 raise RuntimeError('failed to save rollout trace') from exc
         try:
             action, normalized = parse_served_action(raw_output, output_format, request, self.memory_profile,
-                                                     getattr(self, 'memory_tokenizer', None), self.memory_compat)
+                                                     getattr(self, 'memory_tokenizer', None), evaluation=self.evaluation)
         except (InvalidActionOutputError, ValueError, TypeError) as exc:
             self.rejected += 1
             raise InvalidActionOutputError(
@@ -227,7 +227,7 @@ def _reserved_ports() -> set[int]:
 
 
 def _free_port(low: int = 20000, high: int = 29000, attempts: int = 64) -> int:
-    """A free port for sglang's HTTP server, picked at random from ``low``-``high``, outside reserved ports.
+    """A free HTTP or TCPStore port, picked at random from ``low``-``high``, outside reserved ports.
 
     ``bind(0)`` hands out the lowest free ephemeral port. On the H800 nodes (host network, ephemeral range
     10000-61000 with 6676-18000 and 30000-61000 reserved) that is 18001-18015 almost every time, the same few
@@ -240,13 +240,11 @@ def _free_port(low: int = 20000, high: int = 29000, attempts: int = 64) -> int:
     for port in random.sample(candidates, min(attempts, len(candidates))):
         with socket.socket() as sock:
             try:
-                sock.bind(("127.0.0.1", port))
+                sock.bind(("0.0.0.0", port))  # TCPStore listens on all interfaces, not just loopback.
             except OSError:
                 continue
             return port
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    raise RuntimeError(f"no available unreserved port found in {low}-{high}")
 
 
 # sglang's HTTP server fails to bind but its scheduler keeps the process alive (2026-11-24, eval_423508c1):
@@ -255,7 +253,7 @@ PORT_IN_USE = b"address already in use"
 
 
 class PortInUse(RuntimeError):
-    """sglang could not bind its port; the process is still alive and must be killed before a retry."""
+    """sglang could not bind an HTTP or distributed port, possibly exiting before the next poll."""
 
 
 def _wait_ready(url: str, process: subprocess.Popen, timeout: float = 900, log_path: Path | None = None,
@@ -263,13 +261,16 @@ def _wait_ready(url: str, process: subprocess.Popen, timeout: float = 900, log_p
     """Return once ``url`` answers. ``log_path`` from ``log_offset`` on is this process's own output."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError(f"sglang exited with status {process.returncode} before it was ready")
+        status = process.poll()
         if log_path is not None:
             with log_path.open("rb") as log:
                 log.seek(log_offset)
-                if PORT_IN_USE in log.read():
-                    raise PortInUse(f"{url}: port already in use")
+                # TCPStore bind errors trigger SGLang's SIGQUIT handler, which kills the parent (-9).
+                for line in log:
+                    if PORT_IN_USE in line.lower() or b"EADDRINUSE" in line:
+                        raise PortInUse(f"{url}: {line.decode(errors='replace').strip()[-500:]}")
+        if status is not None:
+            raise RuntimeError(f"sglang exited with status {status} before it was ready")
         try:
             with urlopen(f"{url}/health", timeout=5) as response:
                 if response.status == 200:
@@ -304,12 +305,17 @@ def _start(path: str, log_path: Path, current: list[subprocess.Popen], attempts:
     # missed the 900 s ready limit); prefetching splits the shards across ranks into the page cache in parallel.
     prefetch = ("--weight-loader-prefetch-checkpoints",)
     for attempt in range(1, attempts + 1):
-        port = _free_port()
+        # H800's ephemeral range starts at 10000, so SGLang's get_free_port_below_ephemeral()
+        # falls back to bind(0). TCPStore binds much later and can lose that port (eval_edf91d5c).
+        port = _free_port(20000, 23999)
+        nccl_port = _free_port(25000, 29000)  # Separate from HTTP and its derived ports.
+        print(f"sglang attempt {attempt}: HTTP port {port}, NCCL port {nccl_port}", flush=True)
         with log_path.open("ab") as log:
             offset = log.tell()
             process = subprocess.Popen(
                 [H800_PYTHON, "-m", "sglang.launch_server", "--model-path", path, "--host", "127.0.0.1",
-                 "--port", str(port), "--trust-remote-code", "--mem-fraction-static", f"{memory:.3f}",
+                 "--port", str(port), "--nccl-port", str(nccl_port),
+                 "--trust-remote-code", "--mem-fraction-static", f"{memory:.3f}",
                  *prefetch, *extra],
                 stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
         current.append(process)
@@ -317,13 +323,14 @@ def _start(path: str, log_path: Path, current: list[subprocess.Popen], attempts:
         try:
             _wait_ready(url, process, log_path=log_path, log_offset=offset)
             return url
-        except PortInUse:
-            # Its scheduler holds GPU memory: kill the whole process group before the next attempt.
-            _kill(process)
+        except PortInUse as exc:
+            # A live scheduler can still hold GPU memory after an HTTP bind error.
+            if process.poll() is None:
+                _kill(process)
             if attempt == attempts:
                 raise
             current.remove(process)
-            print(f"sglang attempt {attempt} could not bind port {port}; retrying on another port", flush=True)
+            print(f"sglang attempt {attempt} bind failure ({exc}); retrying with new ports", flush=True)
         except RuntimeError:
             if process.poll() is None or attempt == attempts:
                 raise  # Hung (timeout) or out of attempts.
@@ -489,12 +496,14 @@ def run(work: Path) -> None:
                          extra=tuple(spec.get("sglang_args", ())))  # e.g. --enable-deterministic-inference
             services[version] = SglangService(version, path, url, spec.get("output_format"),
                                               evaluation=bool(spec.get('eval_id')),
+                                              base_memory_profile=spec.get('base_memory_profile'),
                                               trace_dir=Path(spec['trace_dir']) if spec.get('trace_dir') else None,
                                               route_dir=Path(spec['route_dir']) if spec.get('route_dir') else None)
             print(f"serving {version} from {path} via sglang at {url}", flush=True)
         if hf:
             service = PolicyModelService(_static_resolver(hf), max_loaded=len(hf),
-                                         output_format=spec.get("output_format"), evaluation=bool(spec.get('eval_id')))
+                                         output_format=spec.get("output_format"), evaluation=bool(spec.get('eval_id')),
+                                         base_memory_profile=spec.get('base_memory_profile'))
             for version in hf:
                 service.load(version)  # No trial should wait for a checkpoint load.
                 services[version] = service

@@ -85,7 +85,7 @@ def deployment(env_file: Path, control_plane: str, version: str) -> tuple[str, s
     )
     with urllib.request.urlopen(request, timeout=30) as response:
         deployments = json.load(response)
-    row = next((row for row in deployments if row["model_version"] == version), None)
+    row = next((row for row in deployments if row["model_version"] == version and row.get('rsi_owner') is None), None)
     if row is None:
         raise ValueError(f"{version} has no H800 deployment; put it online first")
     if row.get("error"):

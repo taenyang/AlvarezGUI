@@ -578,7 +578,11 @@ class DockerEmulatorRuntime(AndroidRuntime):
             "GET", "/task/goal", params={"task_type": name, "task_idx": 0}, base_url=base_url
         )["goal"]
         # OpenApp lists every candidate app; launching the first (camera) would pre-satisfy the goal.
-        app_names = () if name == "OpenAppTaskEval" else android_world_tasks.task_registry()[name].app_names
+        if task.home_open_app:
+            self._request("POST", "/reset", params={"go_home": True}, base_url=base_url)
+            self._wait_for_home(sandbox_id)
+        app_names = (() if task.home_open_app or name == "OpenAppTaskEval"
+                     else android_world_tasks.task_registry()[name].app_names)
         self._android_world[sandbox_id] = (SimpleNamespace(interaction_cache=""), remote)
         self._tasks[sandbox_id] = task
         shutter = None
@@ -611,6 +615,11 @@ class DockerEmulatorRuntime(AndroidRuntime):
             "foreground_package": foreground,
         }
 
+    def _open_app(self, sandbox_id: str, name: str) -> None:
+        self._request("POST", "/execute_action", base_url=self._slot_for[sandbox_id].base_url,
+                      json={"action_type": "open_app", "app_name": name})
+        time.sleep(2)
+
     def observe(self, sandbox_id: str) -> dict[str, Any]:
         observation = super().observe(sandbox_id)
         feedback = self._feedback.get(sandbox_id)
@@ -632,7 +641,7 @@ class DockerEmulatorRuntime(AndroidRuntime):
                 feedback.after_input(action["type"])
             screen = self._screens.get(sandbox_id)
             if screen is not None:
-                screen.transition = action["type"] in ("home", "back")
+                screen.transition = action["type"] in ("home", "back", "open_app")
         return result
 
     def _adb_once(self, sandbox_id: str, args: tuple[str, ...] | list[str],

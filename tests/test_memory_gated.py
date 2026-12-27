@@ -8,7 +8,7 @@ from alvarezgui import working_memory as wm
 from alvarezgui.policy_output import policy_instruction
 from alvarezgui.policy_training import (
     DatasetValidationError, _action_start, _gate_scales, _gated_loss_weights,
-    _sft_sample_losses, memory_rebuild, validate_rows,
+    _sft_sample_losses, flat_sft_row, memory_rebuild, validate_rows,
 )
 from alvarezgui.trajectory import contract
 
@@ -29,7 +29,8 @@ def test_v3_profile_and_fixed_slots():
     assert 'seen7.' not in prompt and 'seen8.' in prompt and '"x":0,' in prompt
     assert 'seen0.' in policy_instruction('Go.', wm.FORMAT, history)
     assert 'schedule' in prompt and 'obsolete_key' not in prompt
-    assert contract(wm.FORMAT, wm.GATED)['prompt_version'] == 'android-structured-v3'
+    assert contract(wm.FORMAT, wm.GATED)['prompt_version'] == 'android-structured-v3-flat'
+    assert 'directly in memory_update' in prompt
     for delta in [{'set': {'hour': '4'}}, {'delete': ['source_9']}, {'set': {}}]:
         wm.apply({}, delta, profile=wm.COMPACT)
         with pytest.raises(ValueError):
@@ -55,7 +56,24 @@ def test_rebuild_requires_exact_canonical_view_and_preserves_state():
     repeated = row({'progress': 'Name entered.'})
     new = memory_rebuild(repeated, 'reset')
     assert json.loads(repeated['conversations'][-1]['content'])['memory_update'] == {}
-    assert json.loads(new['conversations'][-1]['content'])['memory_update'] == {'set': {'progress': 'Name entered.'}}
+    assert json.loads(new['conversations'][-1]['content'])['memory_update'] == {'progress': 'Name entered.'}
+
+
+def test_legacy_v3_sft_conversion_is_isolated_and_rebuilds_exactly():
+    old = row({'schedule': '14:00', 'progress': 'Old.'})
+    user = old['conversations'][0]
+    user['content'] = user['content'].removesuffix(wm.GATED_RULES) + wm.LEGACY_GATED_RULES
+    reset = memory_rebuild(old, 'reset')
+    assert validate_rows([old, reset], wm.FORMAT, 'sft') == (False, 16)
+    new = flat_sft_row(old)
+    assert memory_rebuild(new, 'reset') == flat_sft_row(reset)
+    assert new == flat_sft_row(new)
+    assert '"set":' in old['conversations'][-1]['content'] and '"set":' not in new['conversations'][-1]['content']
+    assert user['content'].endswith(wm.LEGACY_GATED_RULES)
+    assert validate_rows([new, flat_sft_row(reset)], wm.FORMAT, 'sft') == (False, 16)
+    combined = {'set': {'progress': 'Saved.'}, 'delete': ['blocker']}
+    assert wm.target_update(combined, wm.GATED) == combined
+    assert wm.apply({'blocker': 'error'}, combined, profile=wm.GATED) == {'progress': 'Saved.'}
 
 
 def test_balance_uses_weighted_exposure_and_ignores_action_only():
@@ -78,7 +96,7 @@ class PieceTokenizer:
         return dict(input_ids=ids, offset_mapping=spans)
 
 
-@pytest.mark.parametrize('delta', [{}, {'set': {'schedule': '14:00'}}, {'set': {'source_1': 'x'*70}},
+@pytest.mark.parametrize('delta', [{}, {'progress': 'Saved.'}, {'source_8': 'abc'}, {'set': {'schedule': '14:00'}}, {'set': {'source_1': 'x'*70}},
                                    {'delete': ['blocker']}, {'set': {'progress': 'Saved.'}, 'delete': ['blocker']}])
 def test_gate_mass_independent_of_length_and_action_gradient(delta):
     torch = pytest.importorskip('torch')

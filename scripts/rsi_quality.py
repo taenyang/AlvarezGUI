@@ -102,7 +102,8 @@ def _validate(eid: str, rows: list[dict], expected: tuple[str, str] | None = Non
 
 
 def raw_examples(raw: dict, historical: dict | set[str], tasks: set[str], *, plans: list[dict] | None = None,
-                 interventions: dict[str, tuple[str, str]] | None = None, settings: dict = ASSEMBLE) -> tuple[dict, dict]:
+                 interventions: dict[str, tuple[str, str]] | None = None, settings: dict = ASSEMBLE,
+                 review=None) -> tuple[dict, dict]:
     """Reserve space for a verified intervention first, then pack complete short demonstrations."""
     kept, dropped, seen = {}, {}, {}
     # The recording may predate seed preview or come from a different source round.
@@ -133,6 +134,10 @@ def raw_examples(raw: dict, historical: dict | set[str], tasks: set[str], *, pla
             continue
         if counts[task] + len(targets) > settings["max_new_rows_per_task"]:
             dropped[eid] = "per-task row cap"
+            continue
+        # A quarantined example must not consume capacity needed by the next candidate.
+        if review is not None and (reason := review(eid, raw[eid], targets, processed=len(kept) + len(dropped))):
+            dropped[eid] = reason
             continue
         counts[task] += len(targets)
         kept[eid] = targets

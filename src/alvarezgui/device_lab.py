@@ -402,7 +402,7 @@ class DeviceLab:
             return  # Explicit test injection uses the same in-process service as /phone/infer.
         with connect(self.settings) as connection:
             online = connection.execute(
-                "SELECT 1 FROM model_deployments WHERE model_version = %s AND endpoint IS NOT NULL",
+                "SELECT 1 FROM model_deployments WHERE model_version = %s AND rsi_owner IS NULL AND endpoint IS NOT NULL",
                 (version,),
             ).fetchone()
         if online is None:
@@ -642,7 +642,7 @@ class DeviceLab:
     def _deployment(self, version: str) -> ModelService:
         with connect(self.settings) as connection:
             row = connection.execute(
-                "SELECT endpoint, token FROM model_deployments WHERE model_version = %s AND endpoint IS NOT NULL",
+                "SELECT endpoint, token FROM model_deployments WHERE model_version = %s AND rsi_owner IS NULL AND endpoint IS NOT NULL",
                 (version,),
             ).fetchone()
         if row is None:

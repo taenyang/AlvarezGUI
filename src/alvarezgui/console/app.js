@@ -65,7 +65,7 @@ const STATUS = {
   RUNNING: ["running", "运行中"], running: ["running", "运行中"], RUNNING_ENV: ["running", "执行动作"],
   WAITING_MODEL: ["running", "等待模型"], ALLOCATING: ["running", "分配中"], EVALUATING: ["running", "评测中"],
   PAUSED: ["warning", "已暂停"], DIAGNOSING: ["running", "自动诊断中"], DIAGNOSED: ["", "待录制"], RECORDING: ["running", "录制中"], RECORDED: ["warning", "待构建"],
-  REVIEWING: ["running", "旧版处理中"], REVIEWED: ["warning", "待构建"],
+  REVIEWING: ["running", "自动质量审核"], REVIEWED: ["warning", "待构建"],
   BUILDING: ["running", "构建数据"], BUILT: ["", "待训练"], SUBMITTED: ["running", "训练/合并中"],
   QUEUED: ["", "排队"], queued: ["", "排队"],
   unsuccessful: ["warning", "未完成任务"], max_steps: ["warning", "超过步数"], invalid_output: ["serious", "非法输出"],
@@ -469,8 +469,7 @@ function modelTable(models, byRun, { grouped = false, noun = "模型" } = {}) {
       : m.metrics?.merged_from ? `合并自 ${m.metrics.merged_from}` : "导入") },
     { label: "注册状态", render: (m) => modelBadge(m.status) },
     { label: "H800", detail: m => m.h800_error || m.h800_endpoint || (m.h800_requested_at ? "部署中" : "未上线"), render: (m) => {
-      // A resident H800 service the console keeps for this version; evaluations of the version
-      // reuse it instead of deploying a pod.
+      // Only public deployments appear here, never experimental services.
       if (grouped) return h("span", { class: "muted" }, "–");
       if (m.h800_error) return h("span", { class: "badge critical", title: m.h800_error }, "启动失败");
       if (m.h800_endpoint) return h("span", { class: "badge good", title: m.h800_endpoint }, "已上线");
@@ -482,14 +481,13 @@ function modelTable(models, byRun, { grouped = false, noun = "模型" } = {}) {
       if (isCheckpoint(m) && m.status !== "RETIRED") buttons.push(actionButton(
         "设为正式模型", `把 ${m.version} 设为实验 ${fmt.short(m.run_id)} 的正式模型？原正式模型会移到 LoRA / Checkpoint 栏。`,
         () => promote(m), undefined, "primary"));
-      // 上线到 H800 keeps a pod of its own: it serves this version's evaluations and rollout rounds.
       // Full checkpoints are served on demand. LoRA adapters must be merged before evaluation.
       if (m.status !== "RETIRED" && !grouped) {
         const deployed = Boolean(m.h800_requested_at);
         buttons.push(actionButton(
           deployed ? "下线 H800" : "上线到 H800",
-          deployed ? `下线 ${m.version} 的 H800 常驻服务？正在用它评测的 trial 会失败。`
-            : `在 H800 上常驻 ${m.version}？会占一张卡，直到手动下线；之后该版本的评测和 rollout 直接用它。`,
+          deployed ? `下线 ${m.version} 的公共服务？正在使用它的交互和录制会中断，不影响独立的评测和 RL。`
+            : `在 H800 上常驻 ${m.version}？公共服务会持续占用 GPU，供交互和明确选用它的录制使用。评测和 RL 将另行分配资源。`,
           () => api(`/api/v1/model-versions/${encodeURIComponent(m.version)}/${deployed ? "offline" : "online"}`,
             { method: "POST" }),
           undefined,
@@ -875,13 +873,28 @@ const METRIC_LABELS = {
   "rollout/reward_mean": ["每轮 reward 均值", "round"],
   "rollout/success_rate": ["每轮任务成功率", "round", fmt.pct],
   "rollout/invalid_output_rate": ["每轮非法输出率", "round", fmt.pct],
+  "rollout/flat_set_rate": ["平铺记忆写入占比（按生成步）", "round", fmt.pct],
   "rollout/reward_std": ["每轮 reward 标准差", "round"],
   "rollout/mean_steps": ["每轮平均步数", "round"],
   "rollout/zero_variance_groups": ["零方差组数（终局 reward 相同）", "round"],
   "rollout/adjacent_repeat_rate": ["相邻相同动作比例", "round", fmt.pct],
   "rollout/stuck_episode_rate": ["含无进展重复动作的轨迹比例", "round", fmt.pct],
   "rollout/entropy": ["每轮采样熵 nats/token（按采样 temperature / top-k / top-p）", "round", (v) => fmt.num(v, 3)],
-  "train/loss": ["loss（样本步）", "样本步"],
+  "train/loss": ["Loss（样本步）", "样本步"],
+  "train/loss_smooth": ["平滑 Loss（最近 50 个样本）", "样本步"],
+  "train/grad_norm": ["梯度范数（裁剪前）", "样本步"],
+  "train/grad_clip_rate": ["梯度裁剪触发率（累计）", "样本步", v => `${(100 * v).toFixed(1)}%`],
+  "train/samples_per_second": ["训练吞吐量（样本/秒）", "样本步", v => fmt.num(v, 2)],
+  "train/eta_seconds": ["预计剩余训练时间", "样本步", v => v < 60 ? `${Math.max(0, Math.round(v))} 秒` : `${fmt.num(v / 60, 1)} 分`],
+  "train/loss_bucket/basic": ["基础操作 Loss", "样本步"],
+  "train/loss_bucket/standard": ["常规操作 Loss", "样本步"],
+  "train/loss_bucket/hard": ["复杂操作 Loss", "样本步"],
+  "train/loss_bucket/recovery": ["错误恢复 Loss", "样本步"],
+  "train/loss_bucket/correction": ["接管纠错 Loss", "样本步"],
+  "train/loss_source/new": ["新增示范 Loss", "样本步"],
+  "train/loss_source/replay": ["历史回放 Loss", "样本步"],
+  "gpu/sft_utilization_percent": ["GPU 平均利用率", "样本步", v => `${fmt.num(v, 1)}%`],
+  "gpu/sft_memory_used_mib": ["GPU 总显存占用（GiB）", "样本步", v => fmt.num(v / 1024, 2)],
   "train/entropy": ["策略熵 nats/token（样本步）", "样本步", (v) => fmt.num(v, 3)],
   "train/ratio": ["策略比 ratio（样本步，更新窗口内共享同一权重）", "样本步"],
   "train/clipped": ["clip 率（样本步，按更新窗口均值）", "样本步", (v) => `${(v * 100).toFixed(1)}%`],
@@ -909,7 +922,7 @@ const COMPONENT_KNOBS = ["advantage_std", "drop_zero_variance_groups", "clip_eps
 const ALGORITHM_KNOBS = {
   // RL inherits output_format from the sampling checkpoint and keeps rollout order; neither is a free RL knob.
   sft: ["finetuning_method", "output_format", "shuffle", "train_merger_mlp", ...SHARED_KNOBS, "resume_every_updates"],
-  grpo: ["finetuning_method", "max_steps", "rounds", "tasks_per_round", "group_size", "mixed_group_resamples", "temperature", "route_replay", "clip_epsilon", ...SHARED_KNOBS, ...COMPONENT_KNOBS],
+  grpo: ["finetuning_method", "max_steps", "rounds", "tasks_per_round", "group_size", "adaptive_group_size", "mixed_group_resamples", "temperature", "route_replay", "clip_epsilon", ...SHARED_KNOBS, ...COMPONENT_KNOBS],
 };
 ALGORITHM_KNOBS.dapo = ALGORITHM_KNOBS.dr_grpo = ALGORITHM_KNOBS.gigpo = ALGORITHM_KNOBS.grpo;
 // Shown next to each component: what blank means for the chosen algorithm. Mirrors ALGORITHM_PRESETS.
@@ -1155,6 +1168,16 @@ function sftPlanEditor(supportsAdaptive, recipeOnly) {
   } };
 }
 
+function samplingBudget(groups, size, refills, adaptive) {
+  if (!Number.isInteger(groups) || groups < 1 || groups > 16 || !Number.isInteger(size) || size < 2 || size > 16
+      || !Number.isInteger(refills) || refills < 0 || refills > 3) return "请填写有效的采样参数";
+  const full = groups * size;
+  const rules = adaptive
+    ? `首轮 ${full} 条，后续每轮初采 ${groups * 2}–${full} 条。未见或成功率 (0, 80%] 每组 ${size} 条，零成功 ${Math.min(size, 4)} 条，超过 80% 采 2 条。`
+    : `每轮初采 ${groups} 组 × ${size} 条 = ${full} 条。`;
+  return rules + (refills ? `含补采每轮最多 ${full * (1 + refills)} 条。` : "") + "不含环境重试。";
+}
+
 function runForm(catalog, recipes, onRecipeSaved = null, memoryOnly = false) {
   const recipeOnly = !!onRecipeSaved;
   const supportsAdaptive = catalog.sft_sampling_modes?.includes("adaptive");
@@ -1200,6 +1223,7 @@ function runForm(catalog, recipes, onRecipeSaved = null, memoryOnly = false) {
     rounds: h("input", { type: "number", min: 1, max: 100, value: 20 }),
     tasks_per_round: h("input", { type: "number", min: 1, max: 16, value: 8 }),
     group_size: h("input", { type: "number", min: 2, max: 16, value: 8 }),
+    adaptive_group_size: yesNo(false),
     mixed_group_resamples: h("input", { type: "number", min: 0, max: 3, value: 0 }),
     route_replay: yesNo(false),
     temperature: h("input", { type: "number", min: 0, max: 2, step: 0.1, value: 1.0 }),
@@ -1268,6 +1292,7 @@ function runForm(catalog, recipes, onRecipeSaved = null, memoryOnly = false) {
     });
     const config = Object.fromEntries(knobs);
     if (!config.route_replay) delete config.route_replay; // Compatible with control planes predating R³.
+    if (!config.adaptive_group_size) delete config.adaptive_group_size;
     return { ...config, sft_plan: planEditor.config() };
   }
   function recipeConfig() {
@@ -1372,12 +1397,23 @@ function runForm(catalog, recipes, onRecipeSaved = null, memoryOnly = false) {
     };
     return body;
   }
+  const budgetHint = h("div", { class: "wide hint", role: "status" });
+  function updateBudget() {
+    const selected = trainSets.find(s => inputs.data.value === `set:${s.name}`);
+    budgetHint.hidden = inputs.adaptive_group_size.disabled || !selected;
+    if (budgetHint.hidden) return;
+    const groups = Math.min(selected.tasks.length, Number(inputs.tasks_per_round.value || selected.tasks.length));
+    budgetHint.textContent = samplingBudget(groups, Number(inputs.group_size.value),
+      Number(inputs.mixed_group_resamples.value), inputs.adaptive_group_size.value === "true");
+  }
   const rollout = settingsGroup("在线采集",
     field("Runtime", inputs.runtime_backend, "仅用于训练采集，评测按题路由"),
     knob("rounds", "轮数", "每轮采集一批题目并更新策略"),
     knob("tasks_per_round", "每轮题目数", "按 seed 洗牌，遍历一轮后再重复"),
-    knob("group_size", "每组 rollout 数 (group size)", "同一题的采样次数"),
-    knob("mixed_group_resamples", "零方差组补采次数", "0 关闭；奖励全相同时尝试补采"),
+    knob("group_size", "每组 rollout 数 (group size)", "开启自适应后为每组初采上限"),
+    knob("adaptive_group_size", "自适应采样", "按本实验历史成功率分配；AndroidWorld 同题型跨 seed 共享历史"),
+    knob("mixed_group_resamples", "零方差组补采次数", "0 关闭；奖励全相同时按实际组大小补采"),
+    budgetHint,
     knob("temperature", "采样 temperature", "训练采样温度，评测固定为 0"),
     knob("route_replay", "完整 MoE 路由回放（R³）", "实验功能，仅专属 SGLang 的 Qwen3.6 MoE；要求温度 1、微批量 1"),
     knob("max_steps", "每条 rollout 最大步数", "达到上限时按超长轨迹规则处理"),
@@ -1419,7 +1455,7 @@ function runForm(catalog, recipes, onRecipeSaved = null, memoryOnly = false) {
     knob("cache_preprocessed", "缓存预处理输入", "复用预处理结果，占用 CPU 内存"),
     knob("gradient_checkpointing", "梯度检查点", "以重新计算换取显存空间"),
     knob("resume_every_updates", "续训状态保存间隔", "每 N 次更新保存最新断点，留空只在 epoch 末保存"),
-    knob("checkpoint_every", "checkpoint 保存间隔", "每 N 个 epoch 或在线轮保留模型，留空只保留最终模型")),
+    knob("checkpoint_every", "checkpoint 保存间隔", "每 N 个 epoch 或在线轮留档，留空不定期留档。在线 RL 还会滚动保留最新 1 份权重")),
   savePanel,
   recipeOnly ? null : [evaluation, h("div", { class: "row run-submit" }, message, submit)]);
   planEditor.bind(form, requestBody);
@@ -1440,7 +1476,10 @@ function runForm(catalog, recipes, onRecipeSaved = null, memoryOnly = false) {
   const syncAlgorithm = () => {
     const visible = new Set(ALGORITHM_KNOBS[inputs.algorithm.value]);
     if (inputs.finetuning_method.value !== "lora") visible.delete("train_merger_mlp");
-    if (!inputs.data.value.startsWith("set:")) visible.delete("route_replay");
+    if (!inputs.data.value.startsWith("set:")) {
+      visible.delete("route_replay");
+      visible.delete("adaptive_group_size");
+    }
 
     // Disabled controls skip validation, so a hidden knob can never block submit.
     for (const [key, label] of Object.entries(knobLabels)) label.hidden = inputs[key].disabled = !visible.has(key);
@@ -1455,7 +1494,11 @@ function runForm(catalog, recipes, onRecipeSaved = null, memoryOnly = false) {
     }
     onlineSets.disabled = inputs.algorithm.value === "sft";
     if (inputs.data.selectedOptions[0]?.parentElement.disabled) inputs.data.value = "";
+    updateBudget();
   };
+  for (const input of [inputs.group_size, inputs.tasks_per_round, inputs.mixed_group_resamples, inputs.adaptive_group_size]) {
+    input.addEventListener("input", updateBudget);
+  }
   inputs.algorithm.addEventListener("change", syncAlgorithm);
   inputs.finetuning_method.addEventListener("change", syncAlgorithm);
   inputs.data.addEventListener("change", syncAlgorithm);
@@ -1489,7 +1532,8 @@ function runForm(catalog, recipes, onRecipeSaved = null, memoryOnly = false) {
     const trainSet = run.config.train_set ?? legacy;
     const wanted = { algorithm: run.algorithm, base_model: run.base_model,
       data: run.dataset_version ? `ds:${run.dataset_version}` : trainSet && `set:${trainSet}`,
-      runtime_backend: run.runtime_backend, route_replay: false, ...run.config, eval_set: run.config.eval_set ?? legacy,
+      runtime_backend: run.runtime_backend, route_replay: false, adaptive_group_size: false, ...run.config,
+      eval_set: run.config.eval_set ?? legacy,
       eval_baseline: run.config.eval_baseline ?? "", eval_seed: run.config.eval_seed ?? "",
       eval_step_budget: run.config.eval_step_budget ?? "fixed" };  // runs before 12-16 evaluated at fixed steps
     const missing = [];
@@ -1517,6 +1561,38 @@ function runForm(catalog, recipes, onRecipeSaved = null, memoryOnly = false) {
   return details;
 }
 
+function samplingPanel(run, series, active) {
+  if (run.algorithm === "sft" || run.dataset_version) return null;
+  const adaptive = run.config.adaptive_group_size;
+  const slots = series["sampling/slots"];
+  if (!slots?.length && !(adaptive && active)) return null;
+  const header = h("h3", {}, `采样效率 · ${adaptive ? "自适应" : "固定组大小"}`);
+  if (!slots?.length) return [header, h("div", { class: "card muted" }, "等待首轮采集和训练样本筛选完成…")];
+  // Join by round rather than array index: e.g. a round with no model steps has no step rate.
+  const rows = new Map(slots.map(([round, count]) => [round, { round, slots: count }]));
+  for (const [name, points] of Object.entries(series)) {
+    if (!name.startsWith("sampling/")) continue;
+    for (const [round, value] of points) {
+      if (rows.has(round)) rows.get(round)[name.slice(9)] = value;
+    }
+  }
+  const percent = value => value == null ? "–" : `${(100 * value).toFixed(1)}%`;
+  return [header, h("div", { class: "card" },
+    table([
+      { label: "轮次", key: "round", num: true },
+      { label: "固定初采预算", key: "fixed_budget", num: true },
+      { label: "实际采样", key: "slots", num: true },
+      { label: "尝试总数", key: "attempts", num: true },
+      { label: "节省率", render: r => percent(r.savings), num: true },
+      { label: "平均组大小", render: r => fmt.num(r.mean_group_size), num: true },
+      { label: "有效组占比", render: r => percent(r.mixed_group_rate), num: true },
+      { label: "入训步数", key: "train_rows", num: true },
+      { label: "入训步占比", render: r => percent(r.train_step_rate), num: true },
+      { label: "入训步 / 尝试", render: r => fmt.num(r.rows_per_attempt), num: true },
+    ], [...rows.values()].reverse(), { key: `sampling:${run.run_id}` }),
+    h("p", { class: "hint" }, "实际采样含补采，尝试总数另含环境重试。节省率相对固定初采预算，负值表示超出预算。有效组指有不同非负得分的组；入训步占比按每条轨迹最后一次尝试的模型步计算。"))];
+}
+
 function k3Chart(run, points, active) {
   if (run.algorithm === "sft") return null;
   const [title, xLabel, format] = METRIC_LABELS["rollout/k3"];
@@ -1530,6 +1606,22 @@ function k3Chart(run, points, active) {
   const chart = lineChart(title, points || [], { xLabel, format, empty: "等待首轮 old logprob 复算结果…" });
   chart.append(h("div", { class: "hint" }, "每轮复算后更新 · 仅统计与采样端对齐的 Token，不是 PPO 更新幅度"));
   return chart;
+}
+
+function sftMonitorNote(run, series) {
+  if (run.algorithm !== 'sft' || !series['train/loss']?.length) return null;
+  const notes = [];
+  if (!series['train/loss_smooth']) notes.push('旧版训练未采集扩展指标，不补算历史数据。');
+  else {
+    notes.push('分组 Loss 去除样本权重，按实际训练顺序展示；只显示有样本的分组。');
+    if (!series['train/loss_source/new'] && !series['train/loss_source/replay'])
+      notes.push('暂无可核对的新增 / 回放来源。');
+    if (!series['gpu/sft_utilization_percent'] || !series['gpu/sft_memory_used_mib'])
+      notes.push('GPU 采样尚未到达或设备未提供完整读数。');
+    if (series['train/eta_seconds']) notes.push('剩余时间按近期吞吐估算，不含合并与评测。');
+  }
+  if (run.config.max_grad_norm == null) notes.push('未启用梯度裁剪，不统计触发率。');
+  return h('p', {class:'hint'}, notes.join(' '));
 }
 
 async function runDetailPage(runId) {
@@ -1555,7 +1647,7 @@ async function runDetailPage(runId) {
     }
     const k3 = k3Chart(run, series["rollout/k3"], active);
     const names = Object.keys(METRIC_LABELS).filter((name) => name !== "rollout/k3" && series[name]);
-    const extra = Object.keys(series).filter((name) => !METRIC_LABELS[name]);
+    const extra = Object.keys(series).filter((name) => !METRIC_LABELS[name] && !name.startsWith("sampling/"));
     root.replaceChildren(
       h("div", { class: "row" }, h("h2", {}, `${algorithmLabel(run.algorithm)} 实验 ${fmt.short(run.run_id)}`), badge(run.status), h("div", { class: "spacer" }),
         runActions(run, "#/runs")),
@@ -1573,8 +1665,10 @@ async function runDetailPage(runId) {
         h("dt", {}, "产出模型"), h("dd", {}, run.metrics.model_version || "–"),
         h("dt", {}, "checkpoint"), h("dd", { class: "mono" }, run.checkpoint_uri || "–"),
         run.metrics.error ? [h("dt", {}, "错误"), h("dd", { class: "error-text" }, run.metrics.error)] : null)),
-      run.metrics.sft_plan ? h("details", { class: "card" }, h("summary", {}, "实际训练计划"), planReport(run.metrics.sft_plan)) : null,
+      ...(run.metrics.sft_plan ? [h("details", { class: "card" }, h("summary", {}, "实际训练计划"), planReport(run.metrics.sft_plan))] : []),
+      ...(samplingPanel(run, series, active) || []),
       h("h3", {}, "指标监控"),
+      sftMonitorNote(run, series),
       k3 || names.length + extra.length
         ? (() => {
           const chart = (name) => { const [title, xLabel, format] = METRIC_LABELS[name] || [name]; return lineChart(title, series[name], { xLabel, format }); };
@@ -1776,6 +1870,7 @@ async function qcReport(version) {
         h("dt", {}, "待补录老题"), h("dd", {}, qc.replay_pool.missing_tasks.join("、") || "无"),
         h("dt", {}, "历史未收录"), h("dd", {}, Object.entries(qc.replay_pool.excluded).map(([k, v]) => `${k}: ${v}`).join("；") || "无")] : null,
       h("dt", {}, "来源"), h("dd", {}, count(qc.added.map((a) => ({ k: `${a.round}/${a.teacher || a.source}` })), "k")),
+      qc.visual_review ? [h('dt', {}, '自动视觉审核'), h('dd', {}, `${qc.visual_review.teacher}：审核 ${Object.keys(qc.visual_review.episodes).length} 条，入集 ${qc.added.length} 条`)] : null,
       raw ? [h("dt", {}, "选样"), h("dd", {}, `保留原文，每题最多 ${qc.max_new_rows_per_task} 行，不重复`)]
         : [h("dt", {}, "第一关"), h("dd", {}, count(qc.added, "gate1")), h("dt", {}, "第二关"), h("dd", {}, count(qc.added, "gate2"))],
       qc.corrections ? [h("dt", {}, "同状态纠错加权"), h("dd", {}, `${Object.keys(qc.corrections).length} 个接管步骤；未覆盖靶题：${qc.uncovered_targets.join("、") || "无"}`)] : null,
@@ -2627,25 +2722,26 @@ const RSI_NEXT = { PAUSED: "record", DIAGNOSED: "record", RECORDED: "build", REV
 const RSI_STEPS = [
   ["第一步", "选择模型与评测", "选择基座模型和已结束的正式评测，诊断并新建一轮。"],
   ["第二步", "诊断与核对靶题", "核对需要补强的技能和示范数。没有修改就可以直接开始录制。"],
-  ["第三步", "教师录制", "录制结束后自动校验原始轨迹、构建数据集并提交训练。"],
-  ["第四步", "构建、训练与合并", "从原始示范构建训练集，训练并合并完整权重。"],
-  ["第五步", "同场评测", "等待各模型在同一请求中完成评测。"],
-  ["第六步", "裁决与采纳", "按题比较底座和新模型；对照实验不替换底座。"],
+  ["第三步", "教师录制", "录制完成后自动进入质量审核。"],
+  ["第四步", "自动质量审核", "先校验轨迹，再由单个教师逐步审核候选示范，无需人工审批。"],
+  ["第五步", "构建、训练与合并", "从通过审核的示范构建训练集，训练并合并完整权重。"],
+  ["第六步", "同场评测", "等待各模型在同一请求中完成评测。"],
+  ["第七步", "裁决与采纳", "按题比较底座和新模型；对照实验不替换底座。"],
 ];
-const RSI_NEXT_LABEL = { record: "第三步：开始录制", build: "第四步：构建并提交训练", train: "第四步：提交训练及评测", follow: "继续跟踪训练与评测" };
+const RSI_NEXT_LABEL = { record: "第三步：开始录制", build: "第四步：自动审核并继续构建", train: "第五步：提交训练及评测", follow: "继续跟踪训练与评测" };
 
 function rsiStep(r) {
   if (!r) return 1;
-  if (r.status === "EVALUATING") return r.evaluation_finished && !r.decision?.invalid && !r.decision?.old_recheck ? 6 : 5;
+  if (r.status === "EVALUATING") return r.evaluation_finished && !r.decision?.invalid && !r.decision?.old_recheck ? 7 : 6;
   return ({ DIAGNOSING: 2, DIAGNOSED: 2, RECORDING: 3, PAUSED: 3, RECORDED: 4, REVIEWING: 4,
-    REVIEWED: 4, BUILDING: 4, BUILT: 4, SUBMITTED: 4, PROMOTED: 7, ROLLED_BACK: 7 })[r.status] ?? null;
+    REVIEWED: 4, BUILDING: 5, BUILT: 5, SUBMITTED: 5, PROMOTED: 8, ROLLED_BACK: 8 })[r.status] ?? null;
 }
 
 function rsiFlow(r) {
   const current = rsiStep(r);
   const message = r?.status === "PAUSED" ? "录制已暂停，可以从断点恢复。"
     : r?.status === "DIAGNOSING" ? "正在诊断失败轨迹，请等待诊断完成后核对靶题。"
-    : r?.status === "RECORDED" ? "录制已完成，正在转入构建。若中断，可点击第四步继续。"
+    : r?.status === "RECORDED" ? "录制已完成，正在转入自动质量审核。若中断，可点击第四步继续。"
     : r?.status === "EVALUATING" && r.decision?.old_recheck ? "旧题保护：需手动同场复验一次，或取消本轮。"
     : r?.status === "EVALUATING" && r.decision?.invalid ? "评测无效，排障后需重跑成对评测。"
     : r?.status === "FAILED" ? "本轮失败，请查看下方原因并选择重试阶段。"
@@ -2655,9 +2751,10 @@ function rsiFlow(r) {
   return h("section", { class: "card", "aria-label": "RSI 迭代步骤" },
     h("ol", { class: "rsi-flow" }, RSI_STEPS.map(([number, label], index) => {
       const active = current === index + 1;
-      const done = current > index + 1;
+      const missing = index === 3 && current > 4 && !r.diagnosis?.visual_progress?.finished && !r.diagnosis?.review_sha256;
+      const done = current > index + 1 && !missing;
       return h("li", { class: done ? "done" : "", "aria-current": active ? "step" : null },
-        h("span", {}, number, done ? " ✓" : active ? " · 当前" : ""), h("strong", {}, label));
+        h("span", {}, number, missing ? " · 无记录" : done ? " ✓" : active ? " · 当前" : ""), h("strong", {}, label));
     })), h("div", { class: "secondary" }, message));
 }
 
@@ -2682,6 +2779,19 @@ async function rsiPage() {
       { label: "创建时间", render: (r) => fmt.time(r.created_at) },
     ], rounds, { onClick: r => { location.hash = `#/rsi/${r.round_id}`; } }));
   }, 5000);
+}
+
+function autoRecipeSummary(inputs, result) {
+  const previous = inputs.previous;
+  return h('div', {class:'recipe-overview'},
+    h('strong', {}, result ? '自动配方 · 已冻结' : '自动配方 · 质检后生成'),
+    h('p', {class:'hint'}, previous ? ['底座训练：', h('a', {href:`#/runs/${previous.run_id}`}, previous.run_id),
+      ` · 峰值 ${previous.learning_rate ?? '未知'} · ${previous.epochs ?? '未知'} epoch · ${previous.schedule}`] : '未找到可继承的底座 SFT，使用保守起点。'),
+    h('p', {class:'hint'}, `完整计分 ${inputs.tasks} 题，成功 ${inputs.successes}/${inputs.trials} 次，${inputs.zero_tasks} 题全错。`,
+      inputs.history_ids.length ? `历史同场对照 ${inputs.history_ids.length} 组，${inputs.regressed_tasks} 道旧题累计丢失至少两次成功。` : '暂无有效历史对照。'),
+    result ? [h('p', {}, `新增 ${result.new_rows} 行，最终训练 ${result.rows} 行。${result.reasons.join('；')}。`),
+      rsiRecipeSummary(result.config), h('details', {}, h('summary', {}, '查看曝光、难度分布和学习率曲线'), planReport(result.plan))]
+      : h('p', {class:'hint'}, '按实际新增量和难度分布决定 1–2 轮、峰值学习率和分阶段采样。余弦衰减，全行覆盖，梯度裁剪不超过 1。'));
 }
 
 function rsiRecipeSummary(c) {
@@ -2720,19 +2830,20 @@ const strategyLabels = {
 };
 const strategyPercents = new Set(['replay_fraction', 'protected_rows_per_new_row']);
 const strategyLabel = s => s.version ? `#${s.version} · ${s.name}` : '内置分级策略';
-function strategyValue(key, value) {
-  if (key === 'recipe') return value ? recipeLabel(value) : '默认 LoRA 续训';
+function strategyValue(key, value, automatic = false) {
+  if (key === 'recipe') return value ? recipeLabel(value) : automatic ? '自动生成' : '默认 LoRA 续训';
   if (strategyPercents.has(key)) return `${fmt.num(value * 100, 4)}%`;
   return typeof value === 'boolean' ? (value ? '开启' : '关闭') : String(value);
 }
-function strategyDiff(before, after) {
+function strategyDiff(before, after, automatic) {
   return Object.entries(strategyLabels).filter(([key]) => key === 'recipe'
     ? strategyValue(key, before[key]) !== strategyValue(key, after[key]) : before[key] !== after[key])
-    .map(([key, name]) => `${name}：${strategyValue(key, before[key])} → ${strategyValue(key, after[key])}`);
+    .map(([key, name]) => `${name}：${strategyValue(key, before[key], automatic)} → ${strategyValue(key, after[key], automatic)}`);
 }
 function gateText(g) {
   return `净涨至少 ${g.regression_task_margin} 题，超时不超过底座 ${g.max_timeout_growth}×，允许剔除 ${fmt.pct(g.max_dropped_task_rate)}。` +
-    `靶题净涨须为正，旧题成功率下降不超过 ${fmt.pct(g.max_old_rate_drop)}，检查 4/4 变 0/4。`;
+    `靶题净涨须为正，旧题成功率下降不超过 ${fmt.pct(g.max_old_rate_drop)}，检查 4/4 变 0/4。` +
+    (g.max_repeat_timeout_growth ? `连续重复 ≥5 / ≥10 步的超时次数均不得超过底座 ${g.max_repeat_timeout_growth}×。` : '');
 }
 function strategyPreview(plan) {
   const tiers = ['P0', 'P1', 'P2'].map((tier, i) => {
@@ -2744,11 +2855,13 @@ function strategyPreview(plan) {
     h('div', {class: 'row'}, h('strong', {}, `${plan.targets.length} 道题需要补强`),
       h('span', {}, `计划录制 ${plan.planned} 条示范`)),
     h('div', {class: 'rsi-tiers'}, tiers),
+    h('p', {}, plan.config.same_state ? `同状态教师纠错已开启 · ${plan.targets.filter(t=>t.repeat_timeout).length} 道重复超时题优先。录制时需确认学生服务和历史共享。` : '仅录制普通教师与主动恢复示范，不调用学生。'),
+    plan.recipe_inputs ? autoRecipeSummary(plan.recipe_inputs) : null,
     h('details', {}, h('summary', {}, '查看题目、分级依据与回放数据'),
       h('p', {}, plan.sources.length === 2 ? '两场评测中所有模型都没做对的题，按有无合格示范分为 P1 和 P0。其余为 P2。' : '缺少两场完整关联评测，按 P2 分配。',
         plan.sources.map(s => [' ', h('a', {href:`#/evaluations/${s.eval_id}`}, fmt.short(s.eval_id))])),
       h('p', {}, `${plan.dataset} · ${plan.replay_tasks} 题，${plan.replay_episodes} 条可回放，已排除 ${plan.holdout} 条留出轨迹。`),
-      h('p', {}, `记忆模板：${plan.memory_profile || '常规'} · 评测解析：${plan.eval_memory_compat || '严格'}。实际入集量以质检为准。`),
+      h('p', {}, `记忆模板：${plan.memory_profile || '常规'} · 旧版协议标记：${plan.eval_memory_compat || '无'}。实际入集量以质检为准。`),
       table([{label:'优先级', key:'priority'}, {label:'题型',key:'task'}, {label:'合格回放',key:'replay_count',num:true},
         {label:'计划示范',key:'seeds',num:true}, {label:'环境',render:t=>runtimeLabel(t.runtime_backend)}], plan.targets)));
 }
@@ -2786,15 +2899,19 @@ function rsiForm(models, evaluations, champion, recipes, catalog, policies) {
     settingsGroup('教师与重试', ...['primary','fallback','attempts_per_seed','failed_seeds','workers','emulator_workers'].map(setting)),
     settingsGroup('回放与新增样本', ...['replay_fraction','protected_rows_per_new_row','max_new_rows_per_task','correction_weight'].map(setting)),
     h('label', {class:'row'}, memory, '重建记忆视图（仅 structured-v3）'),
-    h('label', {class:'row'}, sameState, '同状态教师纠错（需底座在线）'),
-    h('p', {class:'hint'}, '启用纠错后每题占用一个直接示范名额，教师会收到截图、学生提议和历史。'));
+    h('label', {class:'row'}, sameState, '同状态教师纠错（录制时可按需部署 H800）'),
+    h('p', {class:'hint'}, '约一半直接名额尝试纠错，重复超时题先尝试。教师会收到截图、学生提议和历史。'));
   const result = h('div'), message = h('div', {role:'status'});
-  const version = select => versions.find(s => String(s.version) === select.value);
+  const patchRecorder = () => formal.find(m => m.version === base.value)?.metrics?.memory_profile === 'structured-v4-patch';
+  const version = select => {
+    const strategy = versions.find(s => String(s.version) === select.value);
+    return patchRecorder() ? {...strategy, config:{...strategy.config, same_state:false, memory_rebuild:false}} : strategy;
+  };
   let editor, compatible, plan = null, busy = false, missing = false;
   function setupRecipes(ref) {
     const model = formal.find(m => m.version === base.value);
     compatible = rsiRecipeChoices(recipes || [], model);
-    recipe.replaceChildren(h('option', {value:''}, '默认 LoRA 续训'), compatible.map(recipeOption));
+    recipe.replaceChildren(h('option', {value:''}, policies.auto_recipe_version ? '自动生成 · 质检后确定' : '默认 LoRA 续训'), compatible.map(recipeOption));
     recipe.value = ref ? recipeLabel(ref) : '';
     missing = !!ref && !recipe.value;
     if (missing) recipe.prepend(h('option', {selected:true, disabled:true, value:'missing'}, '原配方不可用，请重新选择'));
@@ -2829,9 +2946,9 @@ function rsiForm(models, evaluations, champion, recipes, catalog, policies) {
   function sync() {
     const cfg = settings(), active = version(selected);
     const dirty = strategyDiff(active.config, cfg).length > 0;
-    const changes = strategyDiff(version(compare).config, cfg);
+    const changes = strategyDiff(version(compare).config, cfg, policies.auto_recipe_version);
     const editing = editor?.open || editor?.querySelector('form').inert;
-    state.textContent = `${strategyLabel(active)} · ${missing ? '原配方不可用' : strategyValue('recipe', cfg.recipe)}${dirty ? ' · 未保存' : ''}`;
+    state.textContent = `${strategyLabel(active)} · ${missing ? '原配方不可用' : strategyValue('recipe', cfg.recipe, policies.auto_recipe_version)}${dirty ? ' · 未保存' : ''}`;
     diff.replaceChildren(...(changes.length ? changes.map(line => h('div', {}, line)) : ['与对比版本相同']));
     save.disabled = busy || editing || missing || !dirty;
     reset.disabled = busy || editing || (!dirty && !missing);
@@ -2852,7 +2969,9 @@ function rsiForm(models, evaluations, champion, recipes, catalog, policies) {
     result.replaceChildren();
     message.replaceChildren();
     const current = compatible.find(r => recipeLabel(r) === recipe.value);
-    recipeSummary.replaceChildren(missing ? '所选配方与当前模型不兼容或未加载。' : rsiRecipeSummary(current?.config || policies.training));
+    recipeSummary.replaceChildren(missing ? '所选配方与当前模型不兼容或未加载。' :
+      !current && policies.auto_recipe_version ? '建轮时固定历史依据，质检完成后自动生成训练计划；选择已有配方可手动覆盖。' :
+      rsiRecipeSummary(current?.config || policies.training));
     sync();
   }
   function load() {
@@ -2866,7 +2985,15 @@ function rsiForm(models, evaluations, champion, recipes, catalog, policies) {
     if (!preview.disabled) action('preview');
   }
   function refreshEvals() {
-    roundType.textContent = base.value === champion.version ? '当前基线' : '实验轮 · 不替换基线';
+    const patch = patchRecorder();
+    if (patch || sameState.disabled) {
+      const cfg = version(selected).config;
+      sameState.checked = cfg.same_state;
+      memory.checked = cfg.memory_rebuild;
+    }
+    sameState.disabled = memory.disabled = patch;
+    roundType.textContent = (base.value === champion.version ? '当前基线' : '实验轮 · 不替换基线') +
+      (patch ? ' · 原生 Patch 仅教师示范，不重建记忆' : '');
     const usable = evaluations.filter(e => e.model_versions.includes(base.value) && e.status === 'FINISHED' && e.step_budget === 'official'
       && e.temperature === 0 && e.trials_per_task === policies.gate.eval_trials && e.task_set.every(t => t.task_type === 'android_world'));
     evalSelect.replaceChildren(...(usable.length ? usable.map(e => h('option', {value:e.eval_id}, e.name || fmt.short(e.eval_id))) : [h('option', {value:''}, '没有可用评测')]));
@@ -2954,52 +3081,106 @@ async function rsiDetailPage(roundId) {
     const solved = r.targets.reduce((n, t) => n + (r.recording?.[t.task]?.solved?.length || 0), 0);
     const total = r.targets.reduce((n, t) => n + t.seeds, 0);
     const current = h('section', {class:'card rsi-current'},
-      h('div', {class:'row'}, rsiStep(r) === 6 ? h('span', {class:'badge warning'}, '待裁决') : badge(r.status), h('strong', {}, r.base_version),
+      h('div', {class:'row'}, rsiStep(r) === 7 ? h('span', {class:'badge warning'}, '待裁决') : badge(r.status), h('strong', {}, r.base_version),
         r.run_id && h('a', {href:`#/runs/${r.run_id}`}, '查看训练'),
         r.eval_id && h('a', {href:`#/evaluations/${r.eval_id}`}, '查看评测')),
-      progress ? h('p', {}, `已录制 ${solved} / ${total} 条示范`) : null,
+      progress ? h('p', {}, `已收集 ${solved} / ${total} 条示范`) : null,
+      r.diagnosis?.clean_reuse ? h('p', {class:'secondary'}, `其中复用 ${r.diagnosis.clean_reuse.episodes} 条普通示范（质检前），不占用纠错名额。来源：`,
+        h('a', {href:`#/rsi/${r.diagnosis.clean_reuse.round_id}`}, r.diagnosis.clean_reuse.round_id)) : null,
       r.note && h('p', {class:r.status === 'FAILED' ? 'error-text' : 'secondary'}, r.note),
-      review && h('p', {}, '核对下方的题目和示范数。开始录制后会自动训练、合并并评测。'), actions);
-    body.replaceChildren(...[rsiFlow(r), current, review, rsiDecision(r, open),
+      review && h('p', {}, '核对下方的题目和示范数。录制后会将候选示范的截图、动作、说明和记忆发给审核教师，自动筛选后再训练、合并并评测。'), actions);
+    body.replaceChildren(...[rsiFlow(r), current, review, rsiAudit(r), rsiDecision(r, open),
       review ? null : rsiTargets(r, open), rsiRecordings(r, open), rsiBuckets(r, open),
       keptDetails(open, 'config', {class:'card'}, h('summary', {}, '本轮设置与关联记录'), rsiSummary(r))].filter(Boolean));
   }, 5000);
 }
 
+const RSI_AUDIT_LABELS = {keep:'保留', recovery:'有效恢复', redundant:'冗余操作', wrong:'错误动作',
+  memory_error:'记忆错误', note_error:'说明错误', uncertain:'证据不足'};
+
+function rsiAuditStats(p) {
+  const episodes = Object.values(p.episodes);
+  const issues = {};
+  let isolated = 0;
+  for (const episode of episodes) {
+    if (Object.keys(episode.issues).length) isolated++;
+    for (const [label, count] of Object.entries(episode.issues)) issues[label] = (issues[label] || 0) + count;
+  }
+  return { reviewed: episodes.length, passed: episodes.length - isolated, isolated,
+    skipped: p.processed - episodes.length, pending: p.total - p.processed, issues };
+}
+
+function rsiAudit(r) {
+  const p = r.diagnosis?.visual_progress;
+  if (!p) {
+    if (r.status !== 'REVIEWING' && !r.dataset_version) return null;
+    return h('section', {class:'card'}, h('strong', {}, '第四步 · 自动质量审核'),
+      h('p', {class:'secondary'}, r.status === 'REVIEWING' ? '正在校验候选轨迹…' :
+        r.diagnosis?.review_sha256 ? '本轮有审核摘要，详见数据集质检报告。' : '本轮无自动审核记录。'));
+  }
+  const a = rsiAuditStats(p);
+  const running = r.status === 'REVIEWING' && !p.finished;
+  const fields = [['教师已审', a.reviewed], ['通过', a.passed], ['隔离', a.isolated], ['未送审', a.skipped],
+    [running ? '待处理' : '未处理', a.pending], ['通过率', a.reviewed ? `${(100*a.passed/a.reviewed).toFixed(1)}%` : '–']];
+  return h('section', {class:'card rsi-audit', 'aria-label':'自动质量审核'},
+    h('div', {class:'row'}, h('strong', {}, '第四步 · 自动质量审核'),
+      h('span', {class:`badge ${running ? 'running' : p.finished ? 'good' : 'warning'}`},
+        running ? '审核中' : p.finished ? '筛选结束' : '审核中断')),
+    h('p', {class:'secondary'}, `${p.teacher} · 单教师自动审核 · 只读`),
+    h('div', {class:'row', role:'status'}, h('span', {}, `候选处理进度 ${p.processed} / ${p.total}`),
+      p.current && h('span', {class:'secondary'}, `${running ? '当前' : '中断于'} ${p.current.episode_id} · 已审 ${p.current.completed} / ${p.current.total} 步`)),
+    h('progress', {max:Math.max(p.total,1), value:p.processed, 'aria-label':'候选处理进度'}),
+    h('div', {class:'rsi-audit-counts'}, fields.map(([name,value]) => h('div', {}, h('span', {class:'secondary'}, name), h('strong', {}, value)))),
+    h('div', {class:'rsi-audit-issues'}, h('strong', {}, '问题步骤'),
+      Object.entries(a.issues).map(([key,n]) => h('span', {class:'badge warning'}, `${RSI_AUDIT_LABELS[key] || key} ${n}`)),
+      !a.isolated && h('span', {class:'secondary'}, a.reviewed ? '暂未发现' : '暂无结果')),
+    h('p', {class:'hint'}, '通过率按教师已审轨迹计算，不含硬校验、去重或名额限制排除的候选。展开「教师原始轨迹」查看逐步依据。'));
+}
+
 function rsiSummary(r) {
   const link = (href, text) => (text ? h("a", { href }, text) : "–");
+  const coverage = r.diagnosis?.correction_coverage;
+  const states = Object.values(r.recording || {});
+  const recorded = states.filter(s => Object.values(s.seed_lane || {}).includes('intervention')).length;
   return h("div", {}, h("dl", { class: "kv" },
     h("dt", {}, "基座模型"), h("dd", { class: "mono" }, r.base_version),
     r.diagnosis?.strategy ? [h('dt', {}, '冻结策略'), h('dd', {},
       h('details', {}, h('summary', {}, strategyLabel(r.diagnosis.strategy)),
-        Object.entries(strategyLabels).map(([key, label]) => h('div', {}, `${label}：${strategyValue(key, r.diagnosis.strategy.config[key])}`)),
+        Object.entries(strategyLabels).map(([key, label]) => h('div', {}, `${label}：${strategyValue(key, r.diagnosis.strategy.config[key], r.diagnosis.recipe_inputs)}`)),
         h('p', {class:'hint'}, gateText(r.diagnosis.strategy.gate))))] : null,
     h("dt", {}, "录制 / 训练协议"), h("dd", {}, r.diagnosis?.output_format || "thought-action-v1"),
     r.diagnosis?.memory_profile ? [h("dt", {}, "记忆模板"), h("dd", {}, r.diagnosis.memory_profile),
-      h("dt", {}, "同场评测解析"), h("dd", {}, r.diagnosis.eval_memory_compat || "严格模式")] : null,
-    r.diagnosis?.same_state ? [h("dt", {}, "同状态教师纠错"), h("dd", {}, "已启用，请在录制期间保持底座在线；学生步骤仅作为历史。 ")] : null,
+      h("dt", {}, "旧版协议标记"), h("dd", {}, r.diagnosis.eval_memory_compat || "无")] : null,
+    r.diagnosis?.same_state ? [h('dt', {}, '同状态教师纠错'), h('dd', {}, coverage ?
+      `计划 ${coverage.planned} 个名额，录成 ${coverage.recorded} 条，入集 ${coverage.accepted} 条；覆盖 ${coverage.covered}/${coverage.tasks} 题。未覆盖：${coverage.missing.join('、') || '无'}` :
+      `已启用 · 接管成功 ${recorded}/${r.targets.length} 题（质检前）。学生步骤仅作为历史。`)] : null,
     r.diagnosis?.reference_version ? [h("dt", {}, "对照实验（不晋级）"),
       h("dd", {}, r.diagnosis.reference_version, " · ", link(`#/rsi/${r.diagnosis.source_round}`, r.diagnosis.source_round))] : null,
     h("dt", {}, "第一步：诊断用评测"), h("dd", {}, link(`#/evaluations/${r.prev_eval_id}`, fmt.short(r.prev_eval_id))),
     (r.diagnosis?.invalid_evaluations || []).map((e) => [h("dt", {}, "无效评测"),
       h("dd", {}, link(`#/evaluations/${e.eval_id}`, fmt.short(e.eval_id)), ` ${e.decision.reasons.join("；")}`)]),
-    h("dt", {}, "训练配方"), h("dd", {}, r.diagnosis?.recipe ? recipeLabel(r.diagnosis.recipe) : "RSI 默认策略",
-      r.diagnosis?.strategy?.training ? rsiRecipeSummary(r.diagnosis.strategy.training) :
-        r.diagnosis?.recipe?.config ? rsiRecipeSummary(r.diagnosis.recipe.config) : null),
-    h("dt", {}, "第四步：数据集"), h("dd", {}, link(`#/data`, r.dataset_version)),
-    h("dt", {}, "第四步：训练"), h("dd", {}, link(`#/runs/${r.run_id}`, r.run_id)),
+    h("dt", {}, "训练配方"), h("dd", {}, r.diagnosis?.recipe ? [recipeLabel(r.diagnosis.recipe), rsiRecipeSummary(r.diagnosis.recipe.config)] :
+      r.diagnosis?.recipe_inputs ? autoRecipeSummary(r.diagnosis.recipe_inputs, r.diagnosis.auto_recipe) :
+      ['RSI 默认策略', r.diagnosis?.strategy?.training ? rsiRecipeSummary(r.diagnosis.strategy.training) : null]),
+    h("dt", {}, "第五步：数据集"), h("dd", {}, link(`#/data`, r.dataset_version)),
+    h("dt", {}, "第五步：训练"), h("dd", {}, link(`#/runs/${r.run_id}`, r.run_id)),
     h("dt", {}, "新模型"), h("dd", { class: "mono" }, r.model_version || "–"),
-    h("dt", {}, "第五步：同场评测"), h("dd", {}, link(`#/evaluations/${r.eval_id}`, r.eval_id && fmt.short(r.eval_id)))));
+    h("dt", {}, "第六步：同场评测"), h("dd", {}, link(`#/evaluations/${r.eval_id}`, r.eval_id && fmt.short(r.eval_id)))));
 }
 
 function rsiActions(r) {
   const id = encodeURIComponent(r.round_id);
   const buttons = [];
   const step = RSI_NEXT[r.status];
+  const live = s => s === 'record' && r.diagnosis?.same_state;
+  const auto = r.diagnosis?.stage_versions?.record >= 12;
+  const warning = s => !live(s) ? '' : `\n将向教师网关发送学生提议、截图和执行历史。${auto ? '复用已上线的底座，若无部署则申请临时 H800，录制结束后只释放本轮创建的服务。' : '需保持原底座在线，不自动申请 GPU。'}`;
+  const startStage = s => api(`/api/v1/rsi/rounds/${id}/start?step=${s}` +
+    (live(s) ? `&student=${auto ? 'auto' : 'online'}` : ''), {method: 'POST'});
   if (step) {
     const proceed = actionButton(r.status === "PAUSED" ? "恢复录制" : r.status === "DIAGNOSED" ? "开始录制并自动训练" : RSI_NEXT_LABEL[step],
-      `${RSI_NEXT_LABEL[step]}？将使用教师原始轨迹自动构建，提交 H800 训练及同场评测。`,
-      () => api(`/api/v1/rsi/rounds/${id}/start?step=${step}`, { method: "POST" }), null, "primary");
+      `${RSI_NEXT_LABEL[step]}？将按流程自动审核、构建并提交 H800 训练及同场评测。${warning(step)}`,
+      () => startStage(step), null, "primary");
     proceed.dataset.start = step;
     buttons.push(proceed);
   }
@@ -3015,20 +3196,20 @@ function rsiActions(r) {
   }
   if (r.status === "FAILED") {
     for (const s of (r.run_id ? ["follow"] : r.dataset_version ? ["train"] : ["record", "build"])) {
-      buttons.push(actionButton(`从「${RSI_NEXT_LABEL[s]}」重试`, s === "follow" ? "继续跟踪已有训练，不重新提交训练？" : "重试后将自动继续训练和评测，确定？",
-        () => api(`/api/v1/rsi/rounds/${id}/start?step=${s}`, { method: "POST" }), null, ""));
+      buttons.push(actionButton(`从「${RSI_NEXT_LABEL[s]}」重试`, s === "follow" ? "继续跟踪已有训练，不重新提交训练？" : "重试后将自动继续训练和评测，确定？" + warning(s),
+        () => startStage(s), null, ""));
     }
   }
   if (r.status === "EVALUATING") {
-    if (r.decision?.old_recheck) buttons.push(actionButton("第五步：复验旧题回归", "重新提交完整成对评测，消耗 H800 资源。若仍触发旧题保护，本轮不晋级。",
+    if (r.decision?.old_recheck) buttons.push(actionButton("第六步：复验旧题回归", "重新提交完整成对评测，消耗 H800 资源。若仍触发旧题保护，本轮不晋级。",
       () => api(`/api/v1/rsi/rounds/${id}/reevaluate`, { method: "POST" })));
-    if (r.decision?.invalid) buttons.push(actionButton("第五步：重跑同场评测", "已排查环境问题？将重新提交本轮所有模型的全部验收题，消耗 H800 资源。",
+    if (r.decision?.invalid) buttons.push(actionButton("第六步：重跑同场评测", "已排查环境问题？将重新提交本轮所有模型的全部验收题，消耗 H800 资源。",
       () => api(`/api/v1/rsi/rounds/${id}/reevaluate`, { method: "POST" })));
     if (r.decision?.infra_warning && r.diagnosis?.invalid_evaluations?.length) {
-      buttons.push(actionButton("第六步：已核实环境，重新裁决", "仅在补跑后确认环境正常时继续。仍会执行完整性、剔除率、超时和净涨题数门槛。",
+      buttons.push(actionButton("第七步：已核实环境，重新裁决", "仅在补跑后确认环境正常时继续。仍会执行完整性、剔除率、超时和净涨题数门槛。",
         () => api(`/api/v1/rsi/rounds/${id}/verdict?infra_checked=true`, { method: "POST" })));
     }
-    if (r.evaluation_finished && !r.decision?.invalid && !r.decision?.old_recheck) buttons.push(actionButton("第六步：裁决", r.diagnosis?.reference_version ? "完成三模型对照分析，保留原底座？" : "按本轮策略裁决？" + (r.diagnosis?.strategy ? gateText(r.diagnosis.strategy.gate) : "正式验收不允许缺少判分，来源于后端验收规则。"),
+    if (r.evaluation_finished && !r.decision?.invalid && !r.decision?.old_recheck) buttons.push(actionButton("第七步：裁决", r.diagnosis?.reference_version ? "完成三模型对照分析，保留原底座？" : "按本轮策略裁决？" + (r.diagnosis?.strategy ? gateText(r.diagnosis.strategy.gate) : "正式验收不允许缺少判分，来源于后端验收规则。"),
       () => api(`/api/v1/rsi/rounds/${id}/verdict`, { method: "POST" }), null, "primary"));
   }
   const destructive = [];
@@ -3082,7 +3263,8 @@ function rsiReview(r, actions) {
       t.rules ? h('p', {}, `教师规则（修改技能后重新生成）：${t.rules}`) : null,
       h('div', {class:'form'}, field('其中恢复示范数', recovery, '至少保留一条直接示范'), field('恢复技能', skill, '录制恢复示范时请写清误操作、可见症状和纠正方法。')));
     const card = h('div', {class:'rsi-review-item'}, h('div', {class:'row'}, t.priority && h('span', {class:'badge'}, t.priority),
-      h('strong', {}, t.task), h('span', {class:'spacer'}), quota), gap, more);
+      h('strong', {}, t.task), r.diagnosis?.same_state && t.repeat_timeout ? h('span', {class:'badge'}, '重复超时 · 优先纠错') : null,
+      h('span', {class:'spacer'}), quota), gap, more);
     return {card, gap, more, recovery};
   });
   const payload = list => list.filter(t => t.seeds).map(t => ({task:t.task, seeds:t.seeds, gap:(t.gap || '').trim(),
@@ -3134,6 +3316,8 @@ function rsiTargets(r, open) {
     { label: "录制环境", render: t => t.runtime_backend ? runtimeLabel(t.runtime_backend) : "历史未记录" },
     ...(r.diagnosis?.strategy ? [{ label: "优先级", key: "priority" }] : []),
     { label: "合格回放", render: t => t.replay_count == null ? "待核对" : t.replay_count ? `${t.replay_count} 条 · 技能缺口` : "0 条 · 覆盖缺口" },
+    ...(r.diagnosis?.same_state ? [{label:'接管成功 / 名额', render:t=>
+      `${Object.values(t.rec?.seed_lane || {}).filter(x=>x==='intervention').length} / ${t.rec?.intervention_slots ?? '–'}`}] : []),
     { label: "官方成功 / 计划", num: true, render: t => t.counts.success,
         detail: t => `官方判分成功 / 原计划：${t.counts.success}\n成功 seed：${t.rec?.solved?.join(", ") || "无"}` },
       { label: "教师尝试次数", num: true, render: t => t.counts.attempts },
@@ -3187,6 +3371,27 @@ function rsiTargets(r, open) {
     table(columns, rows, { key: "rsi-targets" }));
 }
 
+function auditStep(s, outcome) {
+  if (s.mistake || s.actor === 'student') return null;
+  const verdict = s.visual_review;
+  if (!verdict) return outcome ? h('div', {class:'secondary'}, '审核依据缺失或原始轨迹已变化') : null;
+  const ok = ['keep', 'recovery'].includes(verdict.label);
+  return h('div', {class:`rsi-evidence${ok ? '' : ' flagged'}`},
+    h('span', {class:`badge ${ok ? 'good' : 'serious'}`}, RSI_AUDIT_LABELS[verdict.label] || verdict.label),
+    h('div', {}, verdict.evidence));
+}
+
+function auditOutcome(p, eid) {
+  if (!p) return '无审核记录';
+  if (p.current?.episode_id === eid) return `已审 ${p.current.completed} / ${p.current.total} 步`;
+  const result = p.episodes[eid];
+  if (!result) return p.finished ? '未送审' : '暂无结果';
+  const issues = Object.entries(result.issues);
+  return issues.length ? h('div', {}, h('span', {class:'badge serious'}, '隔离'), ' ',
+    issues.map(([key,n]) => `${RSI_AUDIT_LABELS[key] || key} ${n}`).join(' · ')) :
+    h('span', {class:'badge good'}, `通过 · ${result.steps} 步`);
+}
+
 async function rsiEpisodeDialog(id, e) {
   const path = `/api/v1/rsi/rounds/${id}/episodes/${encodeURIComponent(e.eid)}`;
   const { dialog, title, content } = detailDialog(e.eid);
@@ -3199,19 +3404,24 @@ async function rsiEpisodeDialog(id, e) {
   content.replaceChildren(
     h("strong", {}, "题目内容（录制时的实际指令）"),
     h("p", { class: goal ? "cell-text" : "error-text" }, goal || "未找到原始题面。"),
-    h("div", { class: "frames" }, steps.map(s => h("figure", {},
+    h("div", { class: "frames review-frames" }, steps.map(s => h("figure", {},
       h("img", { src: `${path}/frames/${s.step_id}`, loading: "lazy", alt: `第 ${s.step_id} 步截图` }),
       h("figcaption", {}, h("strong", {}, `#${s.step_id}`, s.actor === "student" ? "（学生，仅历史）" : s.actor === "correction" ? "（教师接管）" : s.mistake ? "（误操作，仅进入历史）" : ""),
         s.proposal ? h("div", { class: "mono muted" }, `未执行的学生提议：${JSON.stringify(s.proposal)}`) : null,
         s.evidence ? h("div", {}, `纠错依据${s.error_type ? `（${s.error_type}）` : ""}：${s.evidence}`) : null,
-        h("div", {}, s.thought), h("div", { class: "mono muted" }, s.action || ""))))));
+        auditStep(s, e.outcome),
+        h("div", {}, s.thought), h("div", { class: "mono muted" }, s.action || ""),
+        s.memory != null && h('details', {}, h('summary', {}, '记忆与更新'),
+          h('div', {class:'mono'}, '执行前：', JSON.stringify(s.memory)),
+          h('div', {class:'mono'}, '本步更新：', JSON.stringify(s.memory_update))))))));
 }
 
 function rsiRecordings(r, open) {
   const id = encodeURIComponent(r.round_id);
   const rows = Object.entries(r.recording || {}).flatMap(([task, state]) => (state.solved || []).map(seed =>
-    ({ eid: `${task}:${seed}`, teacher: state.seed_teacher?.[seed] })));
+    ({ eid: `${task}:${seed}`, teacher: state.seed_teacher?.[seed], reused: !!state.reused?.[seed] })));
   if (!rows.length) return null;
+  const progress = r.diagnosis?.visual_progress;
   const summary = h("summary", {}, h("strong", {}, `教师原始轨迹 · ${rows.length} 条`));
   const content = h("div");
   const render = report => {
@@ -3221,8 +3431,9 @@ function rsiRecordings(r, open) {
     }));
     for (const d of Array.isArray(report.dropped) ? report.dropped : []) status.set(d.episode_id, `未入集 · ${d.reason}`);
     content.replaceChildren(table([
-      { label: "查看题面与截图", render: e => h("button", { onclick: () => rsiEpisodeDialog(id, e) }, e.eid) },
-      { label: "录制教师", key: "teacher" },
+      { label: "查看题面与截图", render: e => h("button", { onclick: () => rsiEpisodeDialog(id, {...e, outcome:progress?.episodes[e.eid]}) }, e.eid) },
+      { label: "录制教师", render: e => e.reused ? `${e.teacher} · 复用普通示范` : e.teacher },
+      { label: "自动质量审核", render: e => auditOutcome(progress, e.eid) },
       { label: "构建结果", render: e => status.get(e.eid) || (r.dataset_version ? "见数据集质检报告" : "尚未构建") },
     ], rows));
   };
@@ -3237,7 +3448,7 @@ function rsiDecision(r, open) {
   if (!d?.verdict) return null;  // no verdict yet, or one made before the policy-based rule
   const t = d.tasks;
   const ref = d.reference_comparison;
-  return h("div", { class: "card" }, h("h3", {}, `第六步：裁决结果 · ${d.verdict} → ${d.invalid || d.old_recheck ? "待重跑（未裁决）" : d.promote ? "采纳（替换底座）" : "回滚（底座不变）"}`),
+  return h("div", { class: "card" }, h("h3", {}, `第七步：裁决结果 · ${d.verdict} → ${d.invalid || d.old_recheck ? "待重跑（未裁决）" : d.promote ? "采纳（替换底座）" : "回滚（底座不变）"}`),
     h("dl", { class: "kv" },
       ref ? [h("dt", {}, "原复核版 → 原文版"), h("dd", {}, `${ref.tasks.compared} 题可比，涨 ${ref.tasks.up} / 掉 ${ref.tasks.down} / 持平 ${ref.tasks.same}，${fmt.pct(ref.base.rate)} → ${fmt.pct(ref.new.rate)}`)] : null,
       ...Object.entries(d.by_runtime || {}).map(([name, group]) => [
@@ -3251,6 +3462,8 @@ function rsiDecision(r, open) {
       d.reference_eval_id ? [h("dt", {}, "复现性参照"), h("dd", {}, h("a", { href: `#/evaluations/${d.reference_eval_id}` }, d.reference_eval_id))] : null,
       h("dt", {}, "按题 McNemar"), h("dd", {}, `p = ${t.p}（参考，不作门槛）`),
       h("dt", {}, "超时"), h("dd", {}, `${d.timeouts.base} → ${d.timeouts.new}（上限底座 ${d.thresholds.max_timeout_growth}×）`),
+      Object.entries(d.repeat_timeouts || {}).map(([length, counts]) => [h('dt', {}, `连续重复 ≥${length} 步的超时`),
+        h('dd', {}, `${counts.base} → ${counts.new}（上限底座 ${d.thresholds.max_repeat_timeout_growth}×）`)]),
       h("dt", {}, "靶题"), h("dd", {}, d.targets.length ? d.targets.map((x) => `${x.task} ${x.base}→${x.new}${x.improved ? " ↑" : ""}`).join("，") : "–"),
       h("dt", {}, "trial 成功率"), h("dd", { class: "muted" }, `${fmt.pct(d.base.rate)} → ${fmt.pct(d.new.rate)}（只作参考：每题只有一组参数，trial 近似重跑）`),
       h("dt", {}, "不采纳原因"), h("dd", {}, d.reasons.length ? d.reasons.join("；") : "–")),

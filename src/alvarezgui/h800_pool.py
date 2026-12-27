@@ -25,6 +25,8 @@ log = logging.getLogger(__name__)
 LABEL = 'alvarez-pool'
 POOL_KEYS = {f'pool_{cards}g': cards for cards in (1, 2, 4, 8)}
 MAX_PER_SIZE = 8
+# For run_ owners, None denotes offline training; eval_ owners index their models separately.
+RL_TRAINER, RL_ROLLOUT = 0, 1
 
 
 def slots(config: str) -> dict[str, int]:
@@ -63,8 +65,12 @@ def work_dir(root: Path, lease: dict) -> Path:
     index = lease['index']
     if not re.fullmatch(r'[a-zA-Z0-9_.-]+', owner):
         raise ValueError('invalid pool owner')
-    if index is None and owner.startswith('run_'):
-        return root / 'alvarez-runs' / owner
+    if owner.startswith('run_'):
+        run = root / 'alvarez-runs' / owner
+        if index is None or (type(index) is int and index == RL_TRAINER):
+            return run
+        if type(index) is int and index == RL_ROLLOUT:
+            return run / 'serve'
     if type(index) is int and index >= 0 and owner.startswith('eval_'):
         return root / 'alvarez-serving' / owner / 'models' / str(index)
     raise ValueError('invalid pool work type')
@@ -120,6 +126,15 @@ class PodPool:
                 (self.directory / name / 'lease.json').unlink(missing_ok=True)
                 log.info('pool %s: released %s index=%s', name, owner, job['index'])
 
+    def restart(self, name: str) -> None:
+        # Change the lease identity in place. The worker exits on a changed lease;
+        # kubelet cleans up the old process tree before starting its replacement.
+        path = self.directory / name / 'lease.json'
+        job = _read(path)
+        if not job:
+            raise RuntimeError(f'missing pool lease for {name}')
+        _write(path, {**job, 'id': secrets.token_hex(16)})
+
     def _ready(self, name: str, job_id: str | None) -> bool:
         pod = self.pods.get(name)
         if not pod:
@@ -135,13 +150,27 @@ class PodPool:
         return (report.get('uid') == pod['metadata']['uid'] and report.get('job') == job_id
                 and time.time() - report.get('time', 0) < 45)
 
+    def available(self, owner: str, index: int | None, cards: int):
+        leased = {slot for slot, _ in self.leases()}
+        for name, size in self.desired.items():
+            if name in leased:
+                continue
+            if size != cards or not self._ready(name, None):
+                continue
+            pod = self.pods[name]
+            # During a rolling update the Deployment may already point at the new
+            # worker while its old Pod still reports idle. It cannot parse RL leases.
+            if owner.startswith('run_') and index is not None:
+                command = [self.python, '-u', str(self.directory / name / self._script_name)]
+                if pod['spec']['containers'][0].get('command') != command:
+                    continue
+            yield name
+
     def claim(self, owner: str, index: int | None, cards: int, work: Path) -> str | None:
         current = self.find(owner, index)
         if current:
             return current
-        for name, size in self.desired.items():
-            if size != cards or not self._ready(name, None):
-                continue
+        for name in self.available(owner, index, cards):
             pod = self.pods[name]
             job = dict(owner=owner, index=index, id=secrets.token_hex(16), cards=cards,
                        uid=pod['metadata']['uid'], restarts=self._restarts(pod))
@@ -159,13 +188,13 @@ class PodPool:
     def _restarts(pod: dict) -> int:
         return max((s.get('restartCount', 0) for s in pod['status'].get('containerStatuses', [])), default=0)
 
-    def endpoint(self, name: str, work: Path, restart_limit: int) -> str | None:
+    def endpoint(self, name: str, work: Path, restart_limit: int | None) -> str | None:
         job = _read(self.directory / name / 'lease.json')
         pod = self.pods.get(name)
         if not job or not pod:
             return None
         baseline = job['restarts'] if job['uid'] == pod['metadata']['uid'] else 0
-        if self._restarts(pod) - baseline > restart_limit:
+        if restart_limit is not None and self._restarts(pod) - baseline > restart_limit:
             raise RuntimeError(f'{name} restarted too many times serving this lease')
         if not self._ready(name, job['id']):
             return None
@@ -212,8 +241,12 @@ class PodPool:
         wanted = {} if drain else dict(self.desired)
         for name, job in list(leases.items()):
             work = work_dir(self.launcher.root, job)
-            owner_dir = work if job['index'] is None else work.parents[1]
-            if (owner_dir / 'DONE').exists() or not (work / 'spec.json').exists():
+            if job['owner'].startswith('run_'):
+                owner_dir = self.launcher.root / 'alvarez-runs' / job['owner']
+            else:
+                owner_dir = work.parents[1]
+            spec = 'online.json' if _trainer(job) else 'spec.json'
+            if (owner_dir / 'DONE').exists() or not (work / spec).exists():
                 self.release(job['owner'], job['index'])
                 del leases[name]
                 continue
@@ -245,6 +278,10 @@ class PodPool:
                                      state=('busy' if job else 'idle') if ready else 'starting')
 
 
+def _trainer(job: dict) -> bool:
+    return job['owner'].startswith('run_') and job['index'] == RL_TRAINER
+
+
 def _healthy(work: Path) -> bool:
     try:
         port = _read(work / 'ready.json')['port']
@@ -265,7 +302,7 @@ def worker(directory: Path, uid: str, stop: threading.Event, interval: float = 2
 
 
 def _serve_one(directory: Path, uid: str, stop: threading.Event, interval: float, heartbeat: Path) -> None:
-    """Run exactly one staged pod.sh per container; restartPolicy Always keeps the GPU allocation."""
+    """Run exactly one staged script per container; restartPolicy Always keeps the GPU allocation."""
     root = directory.parents[2]
     child = None
     job = None
@@ -277,11 +314,21 @@ def _serve_one(directory: Path, uid: str, stop: threading.Event, interval: float
             if lease and child is None:
                 job = lease
                 work = work_dir(root, job)
-                if job['index'] is not None:
+                trainer = _trainer(job)
+                if job['index'] is not None and not trainer:
                     (work / 'ready.json').unlink(missing_ok=True)
-                child = subprocess.Popen(['/bin/bash', str(work / 'pod.sh')], start_new_session=True)
-                deadline = time.monotonic() + 900
-            if job and job['index'] is not None:
+                script = work / ('worker.sh' if trainer else 'pod.sh')
+                child = subprocess.Popen(['/bin/bash', str(script)], start_new_session=True)
+                deadline = time.monotonic() + (600 if trainer else 900)
+            if job and trainer:
+                # Preserve WORKER_PROBES: the pool's own heartbeat can't detect a stalled trainer.
+                try:
+                    deadline = time.monotonic() + 60 - (time.time() - Path('/tmp/alive').stat().st_mtime)
+                except FileNotFoundError:
+                    pass
+                if time.monotonic() > deadline:
+                    return
+            elif job and job['index'] is not None:
                 if _healthy(work):
                     deadline = time.monotonic() + 30
                 elif time.monotonic() > deadline:

@@ -161,10 +161,28 @@ class CompareTest(unittest.TestCase):
         base, new = paired({f"T{i}": 0 for i in range(20)},
                            {f"T{i}": 1 if i < 8 else 0 for i in range(20)},
                            timeouts_new={f"T{i}": 3 for i in range(8, 20)})
+        for trial in new:
+            if trial['state'] == 'timeout':
+                trial['max_repeat'] = 1
         verdict = compare(base, new)
+        self.assertFalse(verdict['invalid'])
         self.assertEqual(verdict["verdict"], "有些许提升")
         self.assertFalse(verdict["promote"])
         self.assertTrue(any("超时" in r for r in verdict["reasons"]))
+
+    def test_repeat_timeouts_gate_only_new_rounds_and_require_step_evidence(self):
+        base, new = paired({str(i): 0 for i in range(6)}, {str(i): 1 for i in range(6)})
+        for rows, longest in ((base, 5), (new, 10)):
+            rows[-1].update(state='timeout', max_repeat=longest)
+        d = compare(base, new)
+        self.assertEqual(d['repeat_timeouts'], {'5': {'base': 1, 'new': 1}, '10': {'base': 0, 'new': 1}})
+        self.assertFalse(d['promote'] or d['invalid'])
+        self.assertTrue(compare(base, new, gate_version=11)['promote'])
+        new[-1]['max_repeat'] = 9
+        self.assertTrue(compare(base, new)['promote'])
+        new[-1].pop('max_repeat')
+        self.assertTrue(compare(base, new)['invalid'])
+        self.assertTrue(compare(base, new, gate_version=11)['promote'])
 
     def test_single_missing_trial_blocks_formal_acceptance(self):
         base, new = paired({f'T{i}': 0 for i in range(116)}, {f'T{i}': 4 for i in range(116)})
@@ -451,12 +469,22 @@ class RoundQualityTest(unittest.TestCase):
         rnd.work = Path(tmp.name) / "rsi_case"
         rnd.work.mkdir()
         rnd.round_id = "rsi_case"
+        rnd.student_owner = None
         rnd.dry_run = False
         rnd.fallback = rsi_round.FALLBACK
         rnd.teacher_key, rnd.teacher_gateway = "test", "http://gateway.invalid"
         self.env = patch.dict("os.environ", TEACHER_API_KEY="test", TEACHER_GATEWAY="http://gateway.invalid")
         self.env.start()
         self.addCleanup(self.env.stop)
+        # No real gateway calls in build tests. Exercise the same coverage parser as production.
+        def approve(models, build, parse):
+            content = build(models[0])
+            ids = json.loads(content[1]['text'])['review_ids']
+            text = json.dumps({'steps': [dict(id=i, label='keep', evidence='visible progress') for i in ids]})
+            return models[0], parse(text), []
+        review = patch.object(self.r, 'ask_models', side_effect=approve)
+        self.review = review.start()
+        self.addCleanup(review.stop)
         rnd.row = {"recording": {}, "targets": [{"task": self.task, "seeds": 2, "gap": "gap", "rules": "Read the current screen carefully.",
                                                 "rules_for": "gap"}]}
         rnd.refresh = lambda: rnd.row
@@ -514,7 +542,7 @@ class RoundQualityTest(unittest.TestCase):
             config = dict(finetuning_method="lora", train_merger_mlp=True, output_format="thought-action-v1",
                           seed=42, epochs=3, learning_rate=5e-5, sft_plan=dict(schedule="cosine", warmup_ratio=.05,
                           sampling="curriculum", stages=[dict(percent=100, mix={"standard": 100})]))
-            rnd.row["diagnosis"] = {"recipe": {"name": "增量", "version": 2, "config": config}}
+            rnd.row["diagnosis"]["recipe"] = {"name": "增量", "version": 2, "config": config}
             rnd.train()
             submitted = cp.return_value.call.call_args.args[2]["config"]
             self.assertEqual(submitted["recipe"], {"name": "增量", "version": 2})
@@ -540,18 +568,118 @@ class RoundQualityTest(unittest.TestCase):
                 rnd.train()
             cp.return_value.call.assert_called_once()
 
+    def test_auto_recipe_is_frozen_at_build_rechecked_and_submitted(self):
+        import shutil
+        from alvarezgui.rsi_recipe import recipe_inputs
+        rnd = self.rnd
+        rnd.connection = unittest.mock.MagicMock()
+        rnd.store = unittest.mock.MagicMock()
+        rnd.store.champion.return_value = {'version': 'parent'}
+        rnd.cfg = {'POSTGRES_HOST': 'test', 'CONSOLE_PASSWORD': 'test'}
+        db = unittest.mock.MagicMock()
+        db.execute.return_value.fetchone.side_effect = [dict(merged_from='raw'), None,
+            dict(status='SUCCEEDED', algorithm='sft', run_id='parent-run', dataset_version='prior',
+                 config={'learning_rate': 9e-6, 'epochs': 2, 'seed': 77}), None]
+        inputs = recipe_inputs(db, 'parent', {'never': [dict(ok=0, n=4)]}, {})
+        inputs['template']['output_format'] = 'thought-action-v1'
+        strategy = dict(config=self.r.ASSEMBLE, training=inputs['template'], recipe_inputs=inputs, gate=self.r.GATE3)
+        rnd.row.update(base_version='parent', diagnosis=dict(recipe_inputs=inputs, strategy=strategy))
+        rnd.row['recording'][self.task] = {'seed_teacher': {'1': self.r.PRIMARY}}
+        rnd.solved_episodes = lambda: {self.task + ':1': self.trajectory(1)}
+        with patch.object(self.r, 'DATA', rnd.work / 'data'), patch.object(self.r, 'CFS', rnd.work / 'cfs'), \
+             patch.object(self.r.subprocess, 'run'), patch.object(self.r, 'RegistryStore') as registry, \
+             patch.object(self.r, 'ControlPlane') as cp:
+            rnd.build()
+            folder = rnd.row['dataset_version']
+            shutil.copytree(self.r.DATA / folder / 'images', self.r.CFS / folder / 'images')
+            path = self.r.CFS / folder / 'qc.json'
+            qc = json.loads(path.read_text())
+            rnd.row = json.loads(json.dumps(rnd.row))
+            self.assertEqual(qc['auto_recipe'], rnd.row['diagnosis']['auto_recipe'])
+            self.assertEqual(qc['auto_recipe']['plan']['updates'], 1)
+            registry.return_value.get_model_version.return_value = {'status': 'READY', 'adapter': False}
+            path.write_text(json.dumps({**qc, 'visual_review': {}}))
+            with self.assertRaisesRegex(SystemExit, '自动审核记录缺失'):
+                rnd.train()
+            cp.return_value.call.assert_not_called()
+            path.write_text(json.dumps(qc))
+            cp.return_value.call.return_value = {'run_id': 'trained'}
+            rnd.train()
+            cfg = cp.return_value.call.call_args.args[2]['config']
+            self.assertEqual((cfg['learning_rate'], cfg['seed'], cfg['max_grad_norm']), (9e-6, 77, 1))
+            self.assertEqual((cfg['eval_seed'], cfg['eval_trials'], cfg['eval_baseline']), (0, 4, 'parent'))
+            self.assertEqual(cfg['sft_plan']['sampling'], 'adaptive')
+            self.assertNotIn('recipe', cfg)
+            qc['auto_recipe']['config']['learning_rate'] = .001
+            path.write_text(json.dumps(qc))
+            with self.assertRaisesRegex(SystemExit, 'QC 不一致'):
+                rnd.train()
+            cp.return_value.call.assert_called_once()
+
     def trajectory(self, seed, x=100, *, frame=None):
         from PIL import Image
         eid = f"{self.task}:{seed}"
         rows = []
         for i, act in enumerate(({"type": "tap", "x": x, "y": 200}, {"type": "terminate", "reason": "done"})):
-            image = self.rnd.work / f"{seed}-{i}.png"
+            image = self.rnd.work / 'recording' / f"{seed}-{i}.png"
+            image.parent.mkdir(exist_ok=True)
             Image.new("RGB", (10, 10), (frame if frame is not None else seed, i, 0)).save(image)
             rows.append({"episode_id": eid, "group_id": self.task, "id": f"{eid}:{i}", "step_id": i, "thought": "playlist visible",
                          "reward": {"success": bool(i)}, "done": bool(i), "image": str(image),
                          "app_image": f"android_world:{eid}", "conversations": [{"content": "Create playlist"},
                                                                                 {"content": json.dumps(act)}]})
         return rows
+
+    def test_native_patch_replay_preserves_history_and_reserves_qc_holdout(self):
+        import hashlib
+        from unittest.mock import MagicMock
+        from alvarezgui import working_memory as wm, rsi_replay as replay
+
+        rnd = self.rnd
+        rnd.connection = MagicMock()
+        rnd.row.update(base_version='native', diagnosis=dict(output_format=wm.FORMAT, memory_profile=wm.PATCH))
+        eid, held = f'{self.task}:1', f'{self.task}:2'
+        rows = self.trajectory(1)
+        rows[0].update(memory_profile=wm.PATCH, memory={}, memory_update={'set': {'progress': 'Open'}})
+        rows[1].update(memory_profile=wm.PATCH, memory={'progress': 'Open'}, memory_update={'delete': ['progress']})
+        rnd.row['recording'][self.task] = {'seed_teacher': {'1': self.r.PRIMARY}}
+        rnd.solved_episodes = lambda: {eid: rows}
+        root = rnd.work / 'data'
+        with patch.object(self.r, 'DATA', root), patch.object(self.r, 'CFS', root), patch.object(self.r.subprocess, 'run'):
+            rnd.build()
+        directory = root / rnd.row['dataset_version']
+        exported = list(map(json.loads, (directory/'train.jsonl').read_text().splitlines()))
+        self.assertEqual(json.loads(exported[1]['conversations'][-1]['content'])['memory'], {'progress': None})
+        qc = directory / 'qc.json'
+        report = json.loads(qc.read_text())
+        digest = hashlib.sha256((directory / 'manifest.json').read_bytes()).hexdigest()
+        reserved = hashlib.sha256(json.dumps([held]).encode()).hexdigest()
+        with patch.object(replay, 'PATCH_ROOT', directory.name), patch.dict(replay.CLEAN_ROOTS, {directory.name: digest}), \
+             patch.object(replay, 'PATCH_HOLDOUT_SHA256', reserved):
+            with self.assertRaisesRegex(ValueError, 'holdout'):
+                replay.load_pool(root, directory.name, exported)
+            qc.write_text(json.dumps(dict(report, reserved_holdout=[held])))
+            pool = replay.load_pool(root, directory.name, exported)
+            self.assertEqual(pool.reserved, {eid, held})
+            self.assertEqual(pool.episodes[eid], exported)
+            # A derived home-start view must not supply synthetic teacher steps.
+            view = root / replay.HOME_PATCH_VIEW
+            view.mkdir()
+            synthetic = [{'source': 'derived-open-app'}]
+            data = json.dumps(synthetic[0]).encode()
+            (view / 'train.jsonl').write_bytes(data)
+            meta = json.dumps(dict(source=directory.name, parent_sha256=digest,
+                                   sha256={'train.jsonl': hashlib.sha256(data).hexdigest()})).encode()
+            (view / 'manifest.json').write_bytes(meta)
+            with patch.object(replay, 'HOME_PATCH_MANIFEST', hashlib.sha256(meta).hexdigest()):
+                pool = replay.load_pool(root, view.name, synthetic)
+                self.assertEqual(pool.episodes[eid], exported)
+                self.assertEqual(pool.sources[eid], directory.name)
+                self.assertEqual(pool.holdout, {held})
+                with self.assertRaisesRegex(ValueError, 'source mismatch'):
+                    replay.load_pool(root, view.name, [])
+            with self.assertRaisesRegex(ValueError, 'manifest'):
+                replay.load_pool(root, view.name, synthetic)
 
     def test_v3_round_preserves_views_and_isolates_holdout_across_generations(self):
         import hashlib
@@ -641,6 +769,116 @@ class RoundQualityTest(unittest.TestCase):
         self.assertFalse(good)
         self.assertIn("require name", bad[task + ":1"])
 
+    def test_v23_interleaves_interventions_and_prioritizes_looping_tasks(self):
+        from alvarezgui.rsi import STAGE_VERSIONS
+        from alvarezgui.rsi_strategy import Strategy
+        diagnosis = {'same_state': Strategy().same_state, 'stage_versions': STAGE_VERSIONS}
+        self.assertTrue(diagnosis['same_state'])
+        slots = self.r.intervention_slots
+        self.assertEqual(slots(diagnosis, {}, 6), (1, 3, 5))
+        self.assertEqual(slots(diagnosis, {}, 1), (0,))
+        self.assertEqual(slots({'same_state': True}, {}, 6), (5,))
+        self.assertEqual(slots(dict(diagnosis, same_state=False), {}, 4), ())
+        rnd = self.rnd
+        rnd.row.update(base_version='student', diagnosis=diagnosis)
+        rnd.row['targets'][0].update(seeds=5, repeat_timeout=True, recovery_count=1, recovery_skill='wrong tab')
+        rnd.seeds_for = lambda *args: [1,2,3,4,5]
+        with patch.object(rnd, 'bench', return_value={'solved': True}) as bench:
+            rnd.record()
+        self.assertEqual([call.kwargs for call in bench.call_args_list],
+                         [{'student': True}, {}, {'student': True}, {}, {'recovery': True}])
+        self.assertEqual(rnd.row['recording'][self.task]['intervention_slots'], 2)
+        report = self.r.correction_coverage({self.task, 'Other'}, rnd.row['recording'], {self.task + ':1': {}})
+        self.assertEqual(report, dict(planned=2, recorded=2, accepted=1, tasks=2, covered=1, missing=['Other']))
+
+    def test_reused_slots_preserve_all_interventions_and_recovery(self):
+        diagnosis = dict(same_state=True, stage_versions={'record': 12})
+        for direct in range(1, 7):
+            for loop in (False, True):
+                target = dict(repeat_timeout=loop)
+                original = self.r.intervention_slots(diagnosis, target, direct)
+                for n in range(direct - len(original) + 1):
+                    actual = self.r.intervention_slots(diagnosis, target, direct, {'reused': dict.fromkeys(range(n))})
+                    self.assertEqual(len(set(actual)), len(original))
+                    self.assertTrue(all(n <= slot < direct for slot in actual))
+        rnd = self.rnd
+        rnd.row.update(diagnosis=diagnosis, base_version='student')
+        rnd.row['targets'][0].update(seeds=5, recovery_count=1, recovery_skill='wrong tab')
+        rnd.row['recording'][self.task] = dict(solved=[1, 2], reused={'1':'a','2':'b'}, teachers={}, failed_seeds=[])
+        rnd.seeds_for = lambda *args: [3, 4, 5]
+        with patch.object(rnd, 'bench', return_value={'solved': True}) as bench:
+            rnd.record()
+        self.assertEqual([c.kwargs for c in bench.call_args_list], [{'student': True}, {'student': True}, {'recovery': True}])
+
+    def test_reuse_rechecks_v2_and_pins_original_round_without_importing_attempts(self):
+        import hashlib
+        from copy import deepcopy
+        from unittest.mock import MagicMock
+        import rsi_reuse
+        from alvarezgui.trajectory import TrajectoryDataset, jsonl
+        rnd = self.rnd
+        root = rnd.work.parent
+        source = 'rsi_' + 'a' * 16
+        target = 'rsi_' + 'b' * 16
+        rnd.round_id, rnd.work = source, root / source
+        rnd.connection, rnd.store = MagicMock(), MagicMock()
+        teacher = self.r.PRIMARY
+        rnd.row.update(base_version='base', recording={self.task: dict(solved=[1],seed_teacher={'1':teacher},seed_lane={'1':'clean'})})
+        path = rnd.work / 'recording' / teacher / (self.task + '-1')
+        path.mkdir(parents=True)
+        rows = self.trajectory(1)
+        for step in rows:
+            image = Path(step['image'])
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            step.update(image=str(image.rename(path / image.name)), episode_uid='ep_test',
+                        capture=dict(step_id=step['step_id'],input_sha256=digest,execution_sha256=digest, match='exact',flags=[]))
+        log = path / 'trajectory.jsonl'
+        log.write_text(jsonl(rows))
+        with patch.object(self.r, 'DATA', root), patch.object(self.r, 'CFS', root), patch.object(rsi_reuse, 'CFS', root), \
+                patch.object(self.r.subprocess, 'run'), patch.object(rsi_reuse, 'validate_recording'):
+            rnd.build()
+            old = dict(deepcopy(rnd.row), status='ROLLED_BACK')
+            rnd.round_id, rnd.work = target, root / target
+            rnd.row.update(status='DIAGNOSED', run_id=None, dataset_version=None, recording={},
+                           diagnosis=dict(same_state=True, stage_versions={'record': 12}))
+            rnd.store.get.side_effect = lambda rid, **kw: old if rid == source else deepcopy(rnd.row)
+            rnd.store.update.side_effect = lambda rid, **kw: rnd.row.update(kw)
+            self.assertEqual(rsi_reuse.prepare(rnd, source)['episodes'], 1)
+            self.assertFalse(rnd.work.exists())
+            log.write_text(jsonl([dict(rows[0], thought='changed'), rows[1]]))
+            with self.assertRaisesRegex(ValueError, 'V2'):
+                rsi_reuse.prepare(rnd, source)
+            log.write_text(jsonl(rows))
+            rsi_reuse.prepare(rnd, source, apply=True)
+            self.assertEqual(rnd.row['status'], 'PAUSED')
+            self.assertEqual(rnd.row['recording'][self.task]['solved'], [1])
+            self.assertFalse((rnd.work / 'recording/results.jsonl').exists())
+            self.assertTrue(Path(rnd.solved_episodes()[self.task + ':1'][0]['image']).is_relative_to(rnd.work))
+            rnd.build()
+            ds = TrajectoryDataset.load(root / rnd.row['dataset_version'])
+            self.assertEqual(ds.episodes[0]['provenance']['recording_round'], source)
+            self.assertEqual(ds.episodes[0]['provenance']['round_id'], target)
+            self.assertEqual(ds.sampling[0]['role'], 'new_demo')
+            self.assertFalse(ds.corrections)
+
+    def test_live_confirmation_and_resume_pending_fallback_without_gpu(self):
+        from argparse import Namespace
+        from unittest.mock import Mock
+        rnd = self.rnd
+        rnd.connection = Mock()
+        rnd.row.update(base_version='student', diagnosis={'same_state': True, 'stage_versions': {'record': 12}})
+        with self.assertRaisesRegex(SystemExit, 'student'):
+            self.r.run_steps(rnd, Namespace(start='record', student=None))
+        rnd.seeds_for = lambda *args: [1, 2]
+        rnd.row['recording'][self.task] = dict(solved=[1], failed_seeds=[], teachers={},
+                                               pending=dict(seed=2, lane='clean', failures=1))
+        with patch.object(self.r, 'recording_student') as service, patch.object(
+                rnd, 'bench', return_value={'solved': True}) as bench:
+            rnd.record(student='auto')
+        service.assert_not_called()
+        self.assertEqual(bench.call_args.kwargs, {})
+        self.assertEqual(rnd.row['recording'][self.task]['solved'], [1, 2])
+
     def test_same_state_record_uses_one_slot_and_preserves_recovery(self):
         rnd = self.rnd
         rnd.row.update(base_version="student", diagnosis={"same_state": True})
@@ -648,7 +886,7 @@ class RoundQualityTest(unittest.TestCase):
         rnd.seeds_for = lambda *args: [1, 2, 3]
         with patch.object(rnd, "bench", return_value={"solved": True}) as bench:
             rnd.record()
-        self.assertEqual([call.kwargs for call in bench.call_args_list], [{}, {"student": True}, {}])
+        self.assertEqual([call.kwargs for call in bench.call_args_list], [{}, {"student": True}, {"recovery": True}])
         self.assertEqual(rnd.row["recording"][self.task]["seed_lane"],
                          {"1": "clean", "2": "intervention", "3": "recovery"})
 
@@ -664,6 +902,51 @@ class RoundQualityTest(unittest.TestCase):
         state = rnd.row["recording"][self.task]
         self.assertEqual(state["seed_lane"], {"1": "clean", "2": "clean"})
         self.assertFalse(state["failed_seeds"])
+
+    def test_student_bench_pins_public_or_round_owner(self):
+        rnd = self.rnd
+        rnd.row['base_version'] = 'student'
+        for owner in (None, rnd.round_id):
+            rnd.student_owner = owner
+            with patch.object(self.r, 'run_bench', return_value='bench_failed: exit 75') as run:
+                result = rnd._attempt(self.task, 1, rnd.work / 'recording', '', student=True, step_limit=3)
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[cmd.index('--student-owner') + 1], owner or 'public')
+            self.assertEqual(result['end'], 'student_unavailable')
+
+    def test_reconnect_preserves_seed_and_teacher_failure_count(self):
+        from unittest.mock import MagicMock
+        rnd = self.rnd
+        rnd.row.update(base_version='student', diagnosis={'same_state': True})
+        rnd.seeds_for = lambda *args: [1,2,3]
+        rnd.connection = MagicMock()
+        rnd.connection_for_thread = MagicMock()
+        with patch.object(self.r, 'recording_student'), patch.object(self.r, 'wait_student') as wait, \
+                patch.object(rnd, 'bench', side_effect=[{'solved': True}, {'end':'student_unavailable'},
+                                                       {'solved':True}]) as bench:
+            rnd.record(student='auto')
+        self.assertEqual([x.args[1] for x in bench.call_args_list], [1,2,2])
+        self.assertTrue(any(x.kwargs.get('reconnect') for x in wait.call_args_list))
+        state = rnd.row['recording'][self.task]
+        self.assertEqual(state['solved'], [1,2])
+        self.assertFalse(state['failed_seeds'])
+        self.assertNotIn('infra_error', state)
+
+    def test_loading_has_its_own_deadline_and_stale_endpoint_does_not_resume(self):
+        from unittest.mock import Mock
+        from alvarezgui import rsi_correction as rc
+        db = Mock()
+        work = self.rnd.work / 'alvarez-deployments' / 'model'
+        work.mkdir(parents=True)
+        starting = dict(endpoint=None, error=None, rsi_owner='round')
+        ready = dict(starting, endpoint='http://student')
+        db.execute.return_value.fetchone.side_effect = [starting, starting, ready, ready]
+        with patch('alvarezgui.h800_launcher.CFS_ROOT', self.rnd.work), \
+                patch.object(rc.time, 'sleep', side_effect=lambda _: (work/'run.log').touch()), \
+                patch.object(rc.time, 'monotonic', side_effect=[0, 1190, 1198, 1199, 1250]), \
+                patch.object(rc, 'student_healthy', side_effect=[False, True]) as health:
+            rc.wait_student(db, 'model', 'round', reconnect=True, check_active=lambda: None)
+        self.assertEqual(health.call_count, 2)
 
     def test_student_offline_preserves_attempt(self):
         rnd = self.rnd
@@ -740,6 +1023,8 @@ class RoundQualityTest(unittest.TestCase):
             qc = json.loads((folder / "qc.json").read_text())
             text = (folder / "train.jsonl").read_text()
         self.assertEqual(qc["corrections"][eid]["step_id"], 0)
+        self.assertEqual(qc['correction_coverage']['accepted'], 1)
+        self.assertEqual(qc['correction_coverage'], rnd.row['diagnosis']['correction_coverage'])
         self.assertEqual(qc["new_rows"], 4)
         from alvarezgui.trajectory import TrajectoryDataset, assemble
         from rsi_replay import ReplayPool
@@ -923,10 +1208,85 @@ class RoundQualityTest(unittest.TestCase):
 
     def test_record_to_follow_does_not_wait_for_approval(self):
         from unittest.mock import Mock, call
-        rnd = Mock(dry_run=False)
+        rnd = Mock(dry_run=False, row={})
         with patch.object(self.r, "validate_recording"):
-            self.r.run_steps(rnd, Mock(start="record"))
-        self.assertEqual(rnd.method_calls, [call.record(), call.build(), call.train(), call.follow()])
+            self.r.run_steps(rnd, Mock(start="record", student=None))
+        self.assertEqual(rnd.method_calls, [call.record(student=None), call.build(), call.train(), call.follow()])
+
+    def test_shortening_hint_uses_only_action_patterns_not_answers_or_memory(self):
+        from rsi_guidance import shorter_route_hint
+        def step(kind, digest):
+            return dict(capture={'input_sha256': digest}, thought='private thought',
+                        conversations=[{'content': json.dumps({'type': kind, 'answer': 'private answer'})}])
+        rows = [step('tap', 'a'), step('back', 'b'), step('wait', 'a'), step('terminate', 'c')]
+        hint = shorter_route_hint(rows, 3)
+        self.assertIn('tap → back', hint)
+        self.assertIn('changing content', hint)
+        self.assertNotIn('private', hint)
+        rows[1]['memory_update'] = {'set': {'findings': 'private fact'}}
+        hint = shorter_route_hint(rows, 3)
+        self.assertNotIn('tap → back', hint)
+        self.assertNotIn('private', hint)
+
+    def test_short_route_is_a_new_official_attempt_and_only_qualified_success_is_linked(self):
+        import hashlib
+        rnd = self.rnd
+        rnd.row['base_version'] = 'student'
+        limit = self.r.official_max_steps(self.task)
+        for mode in ('success', 'failed', 'over', 'bad_capture', 'wrong_goal', 'invalid_reward', 'pause',
+                     'recovery', 'student', 'within'):
+            with self.subTest(mode=mode):
+                out = rnd.work / mode
+                attempts = []
+                def simulate(cmd, env):
+                    folder = Path(cmd[cmd.index('--out') + 1])
+                    short = bool(attempts)
+                    attempts.append(folder)
+                    self.assertEqual(cmd[cmd.index('--seed') + 1], '7')
+                    if short:
+                        self.assertEqual(int(cmd[cmd.index('--max-steps') + 1]), limit)
+                        rules_file = Path(cmd[cmd.index('--rules') + 1].split('=', 1)[1])
+                        self.assertIn('INCLUDING terminate', rules_file.read_text())
+                    else:
+                        self.assertGreater(int(cmd[cmd.index('--max-steps') + 1]), limit)
+                    teacher = self.r.FALLBACK if short else self.r.PRIMARY
+                    directory = folder / teacher / f'{self.task}-7'
+                    directory.mkdir(parents=True)
+                    start, end = self.trajectory(7)
+                    count = 2 if mode == 'within' or (short and mode != 'over') else limit + 1
+                    rows = []
+                    for i in range(count):
+                        row = dict(end if i == count - 1 else start, episode_uid=folder.name,
+                                   step_id=i, id=f'{self.task}:7:{i}')
+                        digest = hashlib.sha256(Path(row['image']).read_bytes()).hexdigest()
+                        row['capture'] = dict(step_id=i, input_sha256=digest, execution_sha256=digest, match='exact')
+                        rows.append(row)
+                    if short and mode == 'bad_capture':
+                        rows[0]['capture']['input_sha256'] = 'wrong'
+                    if short and mode == 'wrong_goal':
+                        for row in rows:
+                            row['conversations'][0]['content'] = 'different goal'
+                    if short and mode == 'invalid_reward':
+                        rows[-1]['reward']['success'] = False
+                    solved = not (short and mode == 'failed')
+                    if solved:
+                        (directory / 'trajectory.jsonl').write_text('\n'.join(map(json.dumps, rows)))
+                    (folder / 'results.jsonl').write_text(json.dumps(dict(solved=solved, model=teacher, end='done')))
+                    if mode == 'pause':
+                        (out / 'PAUSE').touch()
+                with patch.object(self.r, 'run_bench', side_effect=simulate), patch.object(rnd, 'teacher_steps', return_value=60):
+                    result = rnd.bench(self.task, 7, out, 'Use only the current screen.',
+                                       student=mode == 'student', recovery=mode == 'recovery')
+                expect_retry = mode not in ('within', 'pause', 'recovery', 'student')
+                self.assertEqual(len(set(attempts)), 2 if expect_retry else 1)
+                self.assertTrue(result['solved'])
+                self.assertEqual('shortening' in result, expect_retry)
+                if expect_retry:
+                    self.assertEqual(result['shortening']['accepted'], mode == 'success')
+                self.assertEqual(result['model'], self.r.FALLBACK if mode == 'success' else self.r.PRIMARY)
+                selected, = out.glob('*/*/trajectory.jsonl')
+                self.assertEqual(selected.resolve().parents[2], attempts[int(mode == 'success')])
+                self.assertTrue(next(attempts[0].glob('*/*/trajectory.jsonl')).is_file())
 
     def test_consecutive_over_budget_stop(self):
         rnd = self.rnd
@@ -1042,6 +1402,19 @@ class RoundQualityTest(unittest.TestCase):
         self.assertEqual(self.rnd.row["recording"][self.task]["solved"], [1, 2])
         self.assertEqual(len(self.rnd.solved_episodes()), 2)
 
+    def test_recording_worker_defaults_and_frozen_strategy(self):
+        rnd = self.rnd
+        rnd.seeds_for = lambda *args: [11, 12]
+        for settings, expected in [({}, [8, 2]), ({'workers': 4, 'emulator_workers': 1}, [4, 1])]:
+            with self.subTest(settings=settings):
+                rnd.row['recording'] = {}
+                rnd.row['diagnosis'] = {'strategy': {'config': settings}} if settings else {}
+                with patch.dict('os.environ', RSI_RECORD_WORKERS='', RSI_EMULATOR_WORKERS=''), \
+                     patch.object(self.r, 'ThreadPoolExecutor', wraps=self.r.ThreadPoolExecutor) as pools, \
+                     patch.object(rnd, 'bench', return_value={'solved': True, 'end': 'done'}):
+                    rnd.record()
+                self.assertEqual([call.args[0] for call in pools.call_args_list], expected)
+
     def test_mixed_runtime_recording_uses_independent_limits_and_preserves_device_attempt(self):
         import threading
         rnd = self.rnd
@@ -1153,10 +1526,11 @@ class RoundQualityTest(unittest.TestCase):
         rnd = self.rnd
         rnd.seeds_for = lambda *args: [11, 12]
         with patch.object(rnd, 'bench', return_value={'end': 'stale_frame'}) as bench:
-            with self.assertRaisesRegex(SystemExit, '11: infrastructure'):
+            with self.assertRaisesRegex(SystemExit, '12: infrastructure'):
                 rnd.record()
         state = rnd.row['recording'][self.task]
-        self.assertEqual(bench.call_count, 3)
+        self.assertEqual(bench.call_count, 12)  # two batches per seed; no third candidate
+        self.assertEqual(state['pending']['seed'], 12)
         self.assertEqual(state['pending']['failures'], 0)
         self.assertEqual(state['failed_seeds'], [])
         self.assertTrue(all(a['infra'] for a in state['attempt_log']))
@@ -1188,41 +1562,80 @@ class RoundQualityTest(unittest.TestCase):
         log = (self.rnd.work / "recording/results.jsonl").read_text().splitlines()
         self.assertEqual([json.loads(line)["sandbox_retry"] for line in log], [0, 0, 1, 2, 0])
 
-    def test_resume_replaces_repeated_screen_503_once_without_charging_teacher(self):
+    def test_resume_replaces_repeated_screen_503_without_charging_teacher(self):
         rnd = self.rnd
-        rnd.row["targets"][0].update(recovery_count=1, recovery_skill="correct the slip")
-        error = {"end": "observe_failed", "error": "screen bridge GET /screen returned 503"}
-        # The first seed succeeded. The second had one real failure before the bridge wedged.
+        rnd.row['targets'][0].update(recovery_count=1, recovery_skill='correct the slip')
+        error = {'end': 'observe_failed', 'error': 'screen bridge GET /screen returned 503'}
         rnd.seeds_for = lambda *args: [188, 974]
-        with patch.object(rnd, "bench", side_effect=[{"solved": True}, {"end": "done"}] + [error] * 3):
-            with self.assertRaisesRegex(SystemExit, "974: infrastructure"):
+        with patch.object(rnd, 'bench', side_effect=[{'solved': True}, {'end': 'done'}] + [error] * 6):
+            with self.assertRaisesRegex(SystemExit, '974: infrastructure'):
                 rnd.record()
         rnd.seeds_for = lambda *args: [189, 976]
-        for expected in (974, 189, 189, 189):
-            with patch.object(rnd, "bench", return_value=error) as bench:
-                with self.assertRaisesRegex(SystemExit, f"{expected}: infrastructure"):
-                    rnd.record()
-            self.assertEqual([c.args[1] for c in bench.call_args_list], [expected] * 3)
-        state = rnd.row["recording"][self.task]
-        self.assertEqual(state["replaced_screen_seed"], {"seed": 974, "lane": "recovery", "failures": 1})
-        self.assertEqual(state["pending"], {"seed": 189, "lane": "recovery", "failures": 0})
-        self.assertEqual(state["failed_seeds"], [])
-        self.assertIn("503", state["voided_seeds"]["974"])
-        with patch.object(rnd, "bench", return_value={"solved": True}):
+        with patch.object(rnd, 'bench', return_value={'solved': True}) as bench:
             rnd.record()
-        self.assertEqual(rnd.row["recording"][self.task]["solved"], [188, 189])
+        self.assertEqual([c.args[1] for c in bench.call_args_list], [189])
+        state = rnd.row['recording'][self.task]
+        self.assertEqual(state['replaced_screen_seed'], {'seed': 974, 'lane': 'recovery', 'failures': 1})
+        self.assertEqual(state['seed_lane']['189'], 'recovery')
+        self.assertEqual(state['failed_seeds'], [])
+        self.assertIn('503', state['voided_seeds']['974'])
+        self.assertEqual(state['solved'], [188, 189])
+
+    def test_local_faults_rotate_and_isolate_without_consuming_teacher_quota(self):
+        rnd = self.rnd
+        rnd.seeds_for = lambda *args: [11, 12, 13, 14]
+        with patch.object(rnd, 'bench', return_value={'end': 'stale_frame'}) as bench:
+            rnd.record()
+            rnd.record()  # no repeated work on routine resumes
+        self.assertEqual([c.args[1] for c in bench.call_args_list], [11]*6 + [12]*6 + [13]*6)
+        state = rnd.row['recording'][self.task]
+        self.assertTrue(state['infra_isolated'])
+        self.assertEqual(set(state['infra_seeds']), {'11', '12', '13'})
+        self.assertFalse(state['failed_seeds'])
+        self.assertNotIn('pending', state)
+        self.assertNotIn('infra_error', state)
+        with self.assertRaisesRegex(SystemExit, '覆盖不足'):
+            rnd.check_partial_coverage(set())
+        rnd.seeds_for = lambda *args: [14, 15]
+        with patch.object(rnd, 'bench', return_value={'solved': True}):
+            rnd.record()
+        state = rnd.row['recording'][self.task]
+        self.assertEqual(state['solved'], [14, 15])
+        self.assertNotIn('infra_isolated', state)
+        self.assertEqual(len(state['past_isolations']), 1)
+        with self.assertRaisesRegex(SystemExit, '覆盖不足'):
+            rnd.check_partial_coverage(set())  # rejected new episodes cannot bypass the gate
+
+    def test_recovered_seed_is_not_counted_against_isolation(self):
+        rnd = self.rnd
+        rnd.seeds_for = lambda *args: [11, 12, 13, 14]
+        stale, ok = {'end': 'stale_frame'}, {'solved': True}
+        with patch.object(rnd, 'bench', side_effect=[stale]*3 + [ok] + [stale]*12 + [ok]):
+            rnd.record()
+        state = rnd.row['recording'][self.task]
+        self.assertEqual(state['solved'], [11, 14])
+        self.assertEqual(set(state['infra_seeds']), {'12', '13'})
+        self.assertNotIn('infra_isolated', state)
+
+    def test_partial_coverage_counts_qualified_targets_only(self):
+        recording = {'T': {'infra_isolated': True, 'infra_seeds': {'1': {}, '2': {}, '3': {}}}}
+        tasks = set('TABCD')
+        with self.assertRaisesRegex(ValueError, '3/5'):
+            self.r.partial_coverage(recording, tasks, ['A', 'A', 'B', 'C', 'replay'])
+        report = self.r.partial_coverage(recording, tasks, set('ABCD'))
+        self.assertEqual((report['covered'], report['total'], report['minimum_percent']), (4, 5, 80))
+        self.assertIsNone(self.r.partial_coverage({}, tasks, {'A'}))
 
     def test_mixed_observation_errors_do_not_replace_seed(self):
         rnd = self.rnd
         rnd.seeds_for = lambda *args: [974, 189]
         error = {"end": "observe_failed", "error": "screen bridge GET /screen returned 503"}
-        with patch.object(rnd, "bench", side_effect=[{"end": "observe_failed"}] + [error] * 5):
-            for _ in range(2):
-                with self.assertRaisesRegex(SystemExit, "974: infrastructure"):
-                    rnd.record()
-        with patch.object(rnd, "bench", return_value={"solved": True}) as bench:
+        with patch.object(rnd, 'bench', side_effect=[{'end': 'observe_failed'}] + [error] * 5 + [{'solved': True}] * 2) as bench:
+            with self.assertRaisesRegex(SystemExit, '974: infrastructure'):
+                rnd.record()
             rnd.record()
-        self.assertEqual([c.args[1] for c in bench.call_args_list], [974, 189])
+        # The mixed batch must not be combined with the next three matching errors.
+        self.assertEqual([c.args[1] for c in bench.call_args_list], [974] * 7 + [189])
 
     def test_sandbox_exhaustion_keeps_checkpoint_and_pause_is_honored(self):
         self.rnd.seeds_for = lambda *args: [974, 975]
@@ -1317,6 +1730,149 @@ class RoundQualityTest(unittest.TestCase):
         with patch.object(rnd, "bench", return_value={"solved": True}) as bench:
             rnd.record()
         self.assertEqual([c.args[1] for c in bench.call_args_list], [4, 5])
+
+    def test_automatic_visual_review_single_model_cache_and_quarantine(self):
+        rnd = self.rnd
+        rnd.connection = unittest.mock.MagicMock()
+        rnd.row.update(base_version='base', recording={self.task: {'seed_teacher': {
+            '1': self.r.PRIMARY, '2': self.r.FALLBACK}}})
+        raw = {f'{self.task}:{s}': self.trajectory(s) for s in (1, 2)}
+        rnd.solved_episodes = lambda: raw
+        approved = self.review.side_effect
+
+        def review(models, build, parse):
+            self.assertEqual(models, ('gpt-6.3-astra',))
+            model, decision, errors = approved(models, build, parse)
+            if self.review.call_count == 1:
+                decision['steps'][0]['label'] = 'redundant'
+            return model, decision, errors
+
+        self.review.side_effect = review
+        root = rnd.work / 'data'
+        with patch.object(self.r, 'DATA', root), patch.object(self.r, 'CFS', root), patch.object(self.r.subprocess, 'run'):
+            rnd.build()
+            qc = json.loads((root / rnd.row['dataset_version'] / 'qc.json').read_text())
+            self.assertEqual([a['seed'] for a in qc['added']], [2])
+            self.assertIn('redundant', qc['dropped'][0]['reason'])
+            self.assertEqual(qc['visual_review']['teacher'], self.r.PRIMARY)
+            progress = rnd.row['diagnosis']['visual_progress']
+            self.assertTrue(progress['finished'])
+            self.assertEqual((progress['processed'], progress['total']), (2, 2))
+            self.assertEqual(progress['episodes'][self.task + ':1']['issues'], {'redundant': 1})
+            self.assertEqual(progress['episodes'][self.task + ':2']['issues'], {})
+            self.assertEqual(self.review.call_count, 2)
+            self.review.side_effect = AssertionError('unchanged examples must use the cache')
+            rnd.build()
+            self.assertEqual(self.review.call_count, 2)
+
+    def test_recipe_terminal_context_is_scoped_and_never_overrides_review(self):
+        from rsi_self_review import VisualReview, terminal_context
+        task = 'RecipeDeleteMultipleRecipesWithConstraint'
+        eid = task + ':17'
+        reward = dict(success=True, android_world_task=task, termination_requested=True,
+                      invalid_action=False, reward_version='android-world-v1', total=1.0)
+        row = dict(self.trajectory(1)[0], step_id=0, done=True, runtime_backend='firecracker',
+                   episode_id=eid, reward=reward, conversations=[{'content': '{"type":"terminate","reason":"done"}'}])
+        targets = [dict(step_id=0, instruction='Original goal')]
+        prompts = []
+        def answer(parts, parse):
+            prompts.append(parts[0][1])
+            return parse(json.dumps({'steps': [dict(id=0, label='wrong', evidence='Missing evidence')]}))
+        for enable in (False, True):
+            gate = VisualReview(self.rnd.work, answer, self.r.frame, self.rnd.refresh, terminal_evidence=enable)
+            self.assertIn('wrong', gate(eid, [row], targets))
+            self.assertEqual('terminal_prompt_sha256' in gate.report['episodes'][eid], enable)
+        self.assertEqual(len(prompts), 2)
+        self.assertNotIn('post-execution', prompts[0])
+        self.assertIn('post-execution', prompts[1])
+        for change in [dict(success=False), dict(total=0), dict(invalid_action=True),
+                       dict(android_world_task='Other'), dict(termination_requested=False)]:
+            with self.assertRaises(ValueError):
+                terminal_context(eid, [dict(row, reward={**reward, **change})])
+        with self.assertRaises(ValueError):
+            terminal_context('Other:17', [row])
+        bt = 'SystemBluetoothTurnOn:17'
+        with self.assertRaises(ValueError):
+            terminal_context(bt, [dict(row, episode_id=bt)])
+        bt_row = dict(row, episode_id=bt, reward=dict(reward, android_world_task='SystemBluetoothTurnOn'))
+        context = terminal_context(bt, [bt_row])
+        self.assertIn('global Bluetooth preference', context)
+        self.assertIn('Reject a visible reversion', context)
+        with self.assertRaises(ValueError):
+            terminal_context(bt, [dict(bt_row, runtime_backend='docker_emulator')])
+
+    def test_task_convention_binds_review_cache_without_rewriting_goal(self):
+        from rsi_self_review import VisualReview, TASK_CONVENTIONS, digest
+        task = 'SimpleCalendarFirstEventAfterStartTime'
+        eid = task + ':17'
+        rows = [dict(self.trajectory(1)[0], step_id=0)]
+        targets = [dict(step_id=0, instruction='Original goal')]
+        calls = []
+        def answer(parts, parse):
+            calls.append(parts[0][1])
+            self.assertEqual(json.loads(parts[1][1])['goal'], 'Original goal')
+            return parse(json.dumps({'steps': [dict(id=0, label='wrong', evidence='Wrong day')]}))
+        gate = VisualReview(self.rnd.work, answer, self.r.frame, self.rnd.refresh)
+        self.assertIn('wrong', gate(eid, rows, targets))
+        self.assertIn('inclusive', calls[0])
+        self.assertEqual(gate.report['episodes'][eid]['convention_sha256'], digest(TASK_CONVENTIONS[task]))
+        gate(eid, rows, targets)
+        self.assertEqual(len(calls), 1)
+        with patch.dict(TASK_CONVENTIONS, {task: 'Other convention'}):
+            gate(eid, rows, targets)
+        gate('SimpleCalendarNextEvent:17', rows, targets)
+        self.assertEqual(len(calls), 3)
+        self.assertIn('Other convention', calls[1])
+        self.assertNotIn('Task convention', calls[2])
+
+    def test_visual_review_segments_history_and_memory_cache(self):
+        from rsi_self_review import VisualReview, parse_verdict
+        first = self.trajectory(1)[0]
+        rows = [dict(first, step_id=i, memory={'progress': 'First'}, memory_update={}) for i in range(84)]
+        ids = [i for i in range(84) if i not in (1, 40)]
+        targets = [dict(step_id=i, instruction='Create playlist') for i in ids]
+        segments = []
+
+        def answer(parts, parse):
+            self.assertLessEqual(sum(kind == 'image' for kind, _ in parts), 44)
+            wanted = json.loads(parts[1][1])['review_ids']
+            segments.append(wanted)
+            return parse(json.dumps({'steps': [dict(id=i, label='recovery', evidence='observed fix') for i in wanted]}))
+
+        from alvarezgui.rsi_review import episode_evidence
+        snapshots = []
+        review = VisualReview(self.rnd.work, answer, self.r.frame, self.rnd.refresh, total=2, publish=snapshots.append)
+        self.assertIsNone(review('case', rows, targets, processed=1))
+        self.assertEqual([s['current']['completed'] for s in snapshots if s['current']], [0, 39, 78])
+        self.assertEqual(snapshots[-1]['processed'], 2)
+        key = snapshots[-1]['episodes']['case']['evidence_sha256']
+        self.assertEqual(list(episode_evidence(self.rnd.work, rows, key)), ids)
+        self.assertEqual([i for segment in segments for i in segment], ids)
+        self.assertEqual(len(segments), 3)
+        rows[0]['memory_update'] = {'progress': 'Changed'}
+        self.assertFalse(episode_evidence(self.rnd.work, rows, key))
+        self.assertIsNone(review('case', rows, targets))
+        self.assertEqual(len(segments), 6)
+        for steps in ([], [dict(id=0, label='keep', evidence='seen')] * 2,
+                      [dict(id=0, label='keep', evidence='seen'), dict(id=1, label='ok', evidence='seen')]):
+            with self.assertRaises(ValueError):
+                parse_verdict(json.dumps(dict(steps=steps)), [0, 1])
+
+    def test_visual_review_failure_stops_publication_and_dry_run_never_sends(self):
+        rnd = self.rnd
+        rnd.connection = unittest.mock.MagicMock()
+        rnd.row.update(base_version='base', recording={self.task: {'seed_teacher': {'1': self.r.PRIMARY}}})
+        rnd.solved_episodes = lambda: {self.task + ':1': self.trajectory(1)}
+        self.review.side_effect = lambda *args: (None, None, ['timeout'])
+        with patch.object(self.r, 'DATA', rnd.work / 'data'), patch.object(self.r, 'CFS', rnd.work / 'cfs'):
+            with self.assertRaisesRegex(RuntimeError, 'review unavailable'):
+                rnd.build()
+            self.assertFalse(self.r.CFS.exists())
+            self.review.assert_called_once()
+            rnd.dry_run = True
+            rnd.build()
+            self.review.assert_called_once()
+            rnd.connection.execute.assert_not_called()
 
     def test_raw_build_ignores_legacy_review_and_writes_qc(self):
         from unittest.mock import MagicMock

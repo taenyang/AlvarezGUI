@@ -58,6 +58,8 @@ def compatible_stage(report: dict, stage: str) -> bool:
     versions = report.get("stage_versions")
     if versions is None and (report.get("policy") or report.get("policy_version")) in {"teacher-data-policy-v7", "teacher-data-policy-v8"}:
         versions = {"record": 7}
+    if stage == 'record' and (versions or {}).get(stage) == 11:
+        return True  # Same evidence contract; v11 keeps its single final intervention slot.
     # The unprofiled v21 wire and assembly contracts have not changed.
     if not report.get('memory_profile') and stage in ('record', 'assemble'):
         if (versions or {}).get(stage) == {'record': 10, 'assemble': 20}[stage]:
@@ -111,6 +113,8 @@ def diagnose(rows: list[dict], base_version: str) -> tuple[dict[str, list[dict]]
         timed_out = sum(t["state"] == "timeout" for t in usable)
         entry = {"task": task, "runtime_backend": runtime_for_task(task), "ok": ok, "n": len(usable), "timeout": timed_out,
                  "invalid_output": sum(t["state"] == "invalid_output" for t in usable)}
+        if any(t['state'] == 'timeout' and (t.get('max_repeat') or 0) >= 5 for t in usable):
+            entry['repeat_timeout'] = True
         if ok == 0:
             buckets["timeout" if timed_out * 2 >= len(usable) else "never"].append(entry)
         elif ok < len(usable):
@@ -129,6 +133,7 @@ def targets(buckets: dict[str, list[dict]]) -> list[dict]:
     teacher cannot usefully record costs recording time only. Flaky tasks are not targeted; they already pass.
     """
     return [{"task": e["task"], "bucket": b, "seeds": SEEDS_BY_BUCKET[b],
+             "repeat_timeout": e.get("repeat_timeout", False),
              "base_ok": e["ok"], "base_n": e["n"], "base_timeout": e["timeout"],
              "base_invalid_output": e.get("invalid_output", 0), "runtime_backend": runtime_for_task(e['task'])}
             for b in TARGET_ORDER for e in buckets.get(b, []) if e['task'] not in NOOP_EVAL_TASKS]
@@ -158,6 +163,12 @@ def _per_task(rows: list[dict]) -> dict[str, dict]:
             entry["ok"] += row["state"] == "ok"
             entry["timeout"] += row["state"] == "timeout"
     return out
+
+
+def gate_thresholds(version: int) -> dict:
+    if version < 12:
+        return {k: v for k, v in GATE3.items() if k != 'max_repeat_timeout_growth'}
+    return GATE3
 
 
 def compare(base: list[dict], new: list[dict], targets: list[str] | None = None, *,
@@ -216,10 +227,20 @@ def compare(base: list[dict], new: list[dict], targets: list[str] | None = None,
     old_base, old_new = (sum(side[t]["ok"] for t in old_tasks) for side in (base_tasks, new_tasks))
     old_n = len(old_tasks) * len(slots)
     collapses = sorted(t for t in old_tasks if base_tasks[t]["ok"] == len(slots) and not new_tasks[t]["ok"])
+    # Count timeout episodes, not runs of actions. One episode can cross both thresholds.
+    repeat_timeouts = {}
     reasons = list(errors)
+    if gate_version >= 12 and not daily:
+        timed = [[x for x in side if x['task'] in full and x['state'] == 'timeout'] for side in (base, new)]
+        if any(x.get('max_repeat') is None for side in timed for x in side):
+            reasons.append('超时轨迹缺少完整动作记录，无法核验重复操作')
+        else:
+            for length in (5, 10):
+                b, n = (sum(x['max_repeat'] >= length for x in side) for side in timed)
+                repeat_timeouts[str(length)] = {'base': b, 'new': n}
     protection = []
     limit = GATE3['daily_max_dropped_task_rate' if daily else 'max_dropped_task_rate']
-    invalid = bool(errors) or dropped_rate > limit or not full
+    invalid = bool(reasons) or dropped_rate > limit or not full
     if dropped_rate > limit or not full:
         reasons.append(f"{len(dropped)}/{len(names)} 题缺少完整判分（允许剔除 {limit:.0%}），本次评测无效，需补评或整对重跑")
     elif not invalid:
@@ -229,6 +250,9 @@ def compare(base: list[dict], new: list[dict], targets: list[str] | None = None,
             reasons.append(f"无显著变化：涨 {up} 题 − 掉 {down} 题 < {GATE3['regression_task_margin']}（噪声约 ±5 题）")
         if timeout_growth > GATE3["max_timeout_growth"]:
             reasons.append(f"超时 {base_timeouts}→{new_timeouts}，超过底座 {GATE3['max_timeout_growth']}×")
+        for length, counts in repeat_timeouts.items():
+            if counts['new'] > counts['base'] * GATE3['max_repeat_timeout_growth']:
+                reasons.append(f"连续重复 ≥{length} 步的超时 {counts['base']}→{counts['new']}，超过底座 {GATE3['max_repeat_timeout_growth']}×")
         if targets is not None and not daily and gate_version >= 10:
             if target_net <= 0:
                 reasons.append(f"靶题净涨 {target_net} 题，须为正（无可比靶题也不晋级）")
@@ -263,7 +287,8 @@ def compare(base: list[dict], new: list[dict], targets: list[str] | None = None,
         "mode": "daily" if daily else "acceptance",
         "invalid": invalid,
         "reasons": reasons,
-        "thresholds": GATE3, "stage_versions": {**STAGE_VERSIONS, "gate3": gate_version},
+        "repeat_timeouts": repeat_timeouts,
+        "thresholds": gate_thresholds(gate_version), "stage_versions": {**STAGE_VERSIONS, "gate3": gate_version},
         "tasks": {"compared": len(full), "dropped": dropped, "dropped_rate": round(dropped_rate, 4),
                   "up": up, "down": down, "same": same, "p": round(p, 4), "moves": moves},
         "timeouts": {"base": base_timeouts, "new": new_timeouts,
@@ -287,11 +312,11 @@ ROUND_FIELDS = {"status", "diagnosis", "targets", "recording", "dataset_version"
                 "eval_id", "decision", "note"}
 
 
-def fetch_trials(connection, eval_id: str, *, official: bool = False) -> list[dict]:
+def fetch_trials(connection, eval_id: str, *, official: bool = False, repeats: bool = False) -> list[dict]:
     """One trial per evaluation slot (version, task, seed): the last usable attempt, infra retried away."""
     rows = connection.execute(
         """
-        SELECT t.policy_version AS version, t.app_image, t.seed, t.status, t.max_steps, t.temperature, e.result, e.cancel_reason,
+        SELECT t.policy_version AS version, t.app_image, t.seed, t.status, t.max_steps, t.temperature, e.episode_id, e.result, e.cancel_reason,
                t.runtime_backend, e.actual_runtime_backend
         FROM tasks AS t LEFT JOIN episodes AS e ON e.task_id = t.task_id
         WHERE t.eval_id = %s
@@ -300,6 +325,7 @@ def fetch_trials(connection, eval_id: str, *, official: bool = False) -> list[di
         (eval_id,),
     ).fetchall()
     latest: dict[tuple, dict] = {}
+    timeout_ids = {}
     for row in rows:
         parsed = parse_app_image(row["app_image"])
         if not parsed or row["app_image"] not in EVAL_IMAGES:
@@ -317,6 +343,28 @@ def fetch_trials(connection, eval_id: str, *, official: bool = False) -> list[di
             continue
         latest[slot] = {"version": row["version"], "task": row["app_image"].split(":")[1],
                         "trial": row["seed"], "state": state}
+        if repeats and state == 'timeout':
+            timeout_ids[slot] = (row['episode_id'], row['max_steps'])
+    # Only inspect the selected attempt. A failed infra retry must not overwrite a scored slot.
+    if timeout_ids:
+        selected = {eid: (latest[slot], budget) for slot, (eid, budget) in timeout_ids.items()
+                    if latest[slot]['state'] == 'timeout'}
+        lengths = connection.execute("""
+            WITH runs AS (
+                SELECT episode_id, step_id, action,
+                       step_id - row_number() OVER (PARTITION BY episode_id, action ORDER BY step_id) AS block
+                FROM steps WHERE episode_id = ANY(%s)
+            ), spans AS (
+                SELECT episode_id, count(*) AS n, min(step_id) AS first_step, max(step_id) AS last_step
+                FROM runs GROUP BY episode_id, action, block
+            )
+            SELECT episode_id, sum(n) AS steps, min(first_step) AS first_step, max(last_step) AS last_step,
+                   max(n) AS longest FROM spans GROUP BY episode_id
+        """, (list(selected),)).fetchall()
+        for span in lengths:
+            trial, budget = selected[span['episode_id']]
+            if span['first_step'] == 0 and span['last_step'] == budget - 1 and span['steps'] == budget:
+                trial['max_repeat'] = span['longest']
     return sorted(latest.values(), key=lambda r: (r["version"], r["task"], r["trial"]))
 
 
@@ -339,7 +387,7 @@ def outdated_champion(row: dict, current: str) -> bool:
 def memory_contract(model: dict) -> dict:
     """Use the serving checkpoint: a merged alias can differ from the original LoRA."""
     from alvarezgui.h800_launcher import cfs_checkpoint
-    from alvarezgui.model_service import eval_memory_compat
+    from alvarezgui.model_service import legacy_memory_marker
 
     metrics = model.get('metrics') or {}
     checkpoint = cfs_checkpoint(model.get('checkpoint_uri'))
@@ -354,16 +402,17 @@ def memory_contract(model: dict) -> dict:
     profile = policy.get('memory_profile')
     if profile is not None:
         history_steps(policy)
-        if profile != wm.GATED:
+        if profile not in (wm.GATED, wm.PATCH):
             raise ValueError('RSI 暂不支持该结构化记忆版本')
-    if eval_memory_compat(policy, evaluation=True) and not metrics.get('eval_memory_compat'):
-        raise ValueError('评测兼容模式未注册，无法保证使用专用评测服务')
+    if legacy_memory_marker(policy) and not metrics.get('eval_memory_compat'):
+        raise ValueError('旧版记忆兼容模式标记未注册，无法核验检查点')
     return {k: policy[k] for k in ('memory_profile', 'eval_memory_compat') if policy.get(k)}
 
 
 def check_round_contract(connection, row: dict, *, paired: bool = False) -> None:
     diagnosis = row.get('diagnosis') or {}
-    if diagnosis.get('strategy') and diagnosis['strategy']['gate'] != GATE3:
+    gate = (diagnosis.get('stage_versions') or {}).get('gate3', STAGE_VERSIONS['gate3'])
+    if diagnosis.get('strategy') and diagnosis['strategy']['gate'] != gate_thresholds(gate):
         raise ValueError('验收规则与建轮快照不同，不能使用其他门槛执行本轮')
     expected = {k: diagnosis[k] for k in ('memory_profile', 'eval_memory_compat') if diagnosis.get(k)}
     if not expected:
@@ -376,7 +425,7 @@ def check_round_contract(connection, row: dict, *, paired: bool = False) -> None
             raise ValueError(f'{version} 的记忆或评测兼容模式与本轮快照不一致')
 
 
-def validate_recording(connection, row: dict) -> None:
+def validate_recording(connection, row: dict, *, auto_student: bool = False) -> None:
     """Also gate rounds diagnosed before complete trial coverage was enforced."""
     diagnosis = row.get("diagnosis", {})
     if diagnosis.get("policy_version") and not compatible_stage(diagnosis, "record"):
@@ -386,7 +435,7 @@ def validate_recording(connection, row: dict) -> None:
             (diagnosis.get('recipe') and diagnosis['recipe']['config']['output_format'] != fmt)):
         raise ValueError('本轮录制与训练协议不一致')
     check_round_contract(connection, row)
-    if diagnosis.get("same_state"):
+    if diagnosis.get("same_state") and not auto_student:
         from alvarezgui.rsi_correction import deployment
         deployment(connection, row["base_version"])
     for target in row["targets"]:
@@ -419,7 +468,8 @@ class RsiStore:
     def protection_history(self, base_version: str) -> dict:
         """Freeze the last completed comparisons at creation. Only task names and deltas feed replay."""
         rows = self.connection.execute(
-            """SELECT r.eval_id, r.model_version, r.targets, r.diagnosis->>'reference_version' AS ref
+            """SELECT r.eval_id, r.model_version, r.targets, r.diagnosis->>'reference_version' AS ref,
+                      (r.diagnosis->'stage_versions'->>'gate3')::int AS gate_version
                FROM rsi_rounds r JOIN evaluations e USING (eval_id)
                WHERE r.base_version = %s AND r.status IN ('EVALUATING','ROLLED_BACK','PROMOTED')
                AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.eval_id = r.eval_id
@@ -428,13 +478,14 @@ class RsiStore:
         history = {}
         for row in rows:
             targets = {t["task"] for t in row["targets"]}
-            result = self.verdict(row["eval_id"], base_version, row["model_version"], history=False, reference=row["ref"])
+            result = self.verdict(row["eval_id"], base_version, row["model_version"], history=False,
+                                  reference=row["ref"], gate_version=row.get("gate_version") or 9)
             if not result["invalid"]:
                 history[row["eval_id"]] = {m["task"]: m["delta"] for m in result["tasks"]["moves"]
                                            if m["task"] not in targets and m["delta"] < 0}
         return history
 
-    def create(self, base_version: str, prev_eval_id: str, *, same_state: bool = False,
+    def create(self, base_version: str, prev_eval_id: str, *, same_state: bool = True,
                recipe: RecipeRef | None = None, strategy_version: int | None = None, digest: str | None = None) -> dict:
         strategy = None
         if strategy_version is not None:
@@ -443,7 +494,7 @@ class RsiStore:
             plan = preview(self.connection, StrategyPreview(base_version=base_version, prev_eval_id=prev_eval_id, config=cfg))
             if plan['digest'] != digest:
                 raise ValueError('策略、评测或回放数据已变化，请重新预览')
-            recipe, same_state = cfg.recipe, cfg.same_state
+            recipe, same_state = cfg.recipe, plan['config']['same_state']
             graded = plan.pop('targets')
             strategy = dict(name=name, version=strategy_version, **plan)
         snapshot = None
@@ -454,18 +505,30 @@ class RsiStore:
             snapshot = {**recipe.model_dump(), "config": config.model_dump(mode="json")}
         # Any base may be chosen; a non-champion base is an experiment round and the verdict never promotes it.
         parent = self.champion(lock=True)
-        trials = fetch_trials(self.connection, prev_eval_id, official=True)
+        trials = fetch_trials(self.connection, prev_eval_id, official=True, repeats=True)
         buckets, picks = complete_diagnosis(trials, base_version)
         if not any(buckets.values()):
             raise ValueError("没有完整判分的正式题，请使用已结束的四次验收评测")
+        history = self.protection_history(base_version)
         diagnosis = {"policy_version": POLICY["version"], "stage_versions": STAGE_VERSIONS, "champion": parent, "buckets": buckets, "trials": len(trials),
-                     "same_state": same_state, "protection_history": self.protection_history(base_version),
+                     "same_state": same_state, "protection_history": history,
                      "infra": sum(t["state"] == "infra" for t in trials)}
         diagnosis['output_format'] = snapshot['config']['output_format'] if snapshot else wm.FORMAT
         model = RegistryStore(self.connection).get_model_version(base_version)
         if not model:
             raise ValueError('底座模型不存在')
         diagnosis.update(memory_contract(model))
+        # Preserve the diagnosed arm's start protocol for every model in the new pair.
+        from alvarezgui.task_store import AW_HOME_GROUP
+        groups = self.connection.execute(
+            'SELECT DISTINCT group_id FROM tasks WHERE eval_id=%s AND policy_version=%s',
+            (prev_eval_id, base_version)).fetchall()
+        if any(g['group_id'] == AW_HOME_GROUP for g in groups):
+            if len(groups) != 1:
+                raise ValueError('底座评测混用了不同的 AndroidWorld 起点')
+            diagnosis['eval_home_open_app'] = True
+        if diagnosis.get('memory_profile') == wm.PATCH:
+            diagnosis['same_state'] = False
         wm.validate_profile(diagnosis['output_format'], diagnosis.get('memory_profile'))
         fmt = (model.get('metrics') or {}).get('output_format')
         if same_state and fmt and fmt != diagnosis['output_format']:
@@ -478,6 +541,12 @@ class RsiStore:
             diagnosis['strategy'] = strategy
         if snapshot:
             diagnosis["recipe"] = snapshot
+        else:
+            from alvarezgui.rsi_recipe import recipe_inputs
+            inputs = recipe_inputs(self.connection, base_version, buckets, history)
+            if strategy and strategy.get('recipe_inputs') != inputs:
+                raise ValueError('底座训练或退化记录已变化，请重新预览')
+            diagnosis['recipe_inputs'] = inputs
         round_id = f"rsi_{uuid.uuid4().hex[:16]}"
         return self.connection.execute(
             """
@@ -540,7 +609,7 @@ class RsiStore:
                 expected_tasks = EVAL_NAMES - DOCKER_TASKS - NOOP_EVAL_TASKS
             if len(spec["task_set"]) != len(expected_images) or set(images) != expected_images:
                 errors.append("评测题集或题面 seed 不完整")
-        trials = fetch_trials(self.connection, eval_id, official=True)
+        trials = fetch_trials(self.connection, eval_id, official=True, repeats=gate_version >= 12 and not daily)
         decision = compare([t for t in trials if t["version"] == base_version],
                            [t for t in trials if t["version"] == new_version], targets,
                            expected_tasks=expected_tasks, errors=tuple(errors), daily=daily, gate_version=gate_version)
@@ -557,9 +626,10 @@ class RsiStore:
             # Three-way ablations are diagnostic only. Never loosen ordinary two-model acceptance.
             contrast = compare([t for t in trials if t["version"] == reference],
                                [t for t in trials if t["version"] == new_version], targets,
-                               expected_tasks=expected_tasks, errors=tuple(errors))
+                               expected_tasks=expected_tasks, errors=tuple(errors), gate_version=gate_version)
             decision.update(promote=False, reference_version=reference, reference_comparison={
                 "base": contrast["base"], "new": contrast["new"], "delta": contrast["delta"],
+                "repeat_timeouts": contrast["repeat_timeouts"],
                 "tasks": contrast["tasks"], "timeouts": contrast["timeouts"], "invalid": contrast["invalid"]})
             if contrast["invalid"]:
                 decision.update(invalid=True, verdict="无效")
@@ -579,7 +649,7 @@ class RsiStore:
                    ORDER BY created_at DESC LIMIT 1""", (Json([base_version, new_version]), GATE3["eval_trials"], eval_id)
             ).fetchone()
             if previous:
-                prior = self.verdict(previous["eval_id"], base_version, new_version, history=False)
+                prior = self.verdict(previous["eval_id"], base_version, new_version, history=False, gate_version=gate_version)
                 if not prior["invalid"]:
                     annotate_moves(decision, prior, previous["eval_id"])
         return decision

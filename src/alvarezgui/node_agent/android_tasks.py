@@ -27,6 +27,7 @@ class AndroidTask:
     # (width, height, density) the device is set to before the task starts. The fixtures were
     # calibrated on the image's native 720x1280@320, so that stays their default.
     screen: tuple[int, int, int] = (720, 1280, 320)
+    home_open_app: bool = False
 
     def succeeded(
         self, foreground_package: str | None, ui_text: set[str] | None = None

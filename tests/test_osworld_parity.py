@@ -123,7 +123,7 @@ class OsworldParityTest(unittest.TestCase):
         with patch('requests.post', side_effect=AssertionError('unexpected guest request')), \
                 patch('requests.get', side_effect=AssertionError('unexpected download')):
             report = inventory(ow.tasks_dir())
-        self.assertEqual((report['tasks'], report['verified'], report['drive']), (368, 348, 8))
+        self.assertEqual((report['tasks'], report['verified'], report['drive']), (368, 347, 8))
         self.assertEqual(len(report['rewritten_tasks']), 9)
         self.assertEqual(len({r['task'] for r in report['entries']}), 368)
         self.assertEqual(sum(report['routes']['getters'].values()), 811)

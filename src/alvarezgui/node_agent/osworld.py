@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
 import json
 import logging
 import os
@@ -50,6 +51,7 @@ SETTLE_SECONDS = 0.3
 # exact build. Do not install a host-supplied package against another index.
 _SYSSTAT_APT = 'echo {CLIENT_PASSWORD} | sudo -S apt-get install -y sysstat && command -v sar'
 _SYSSTAT_DEB = 'sysstat_12.5.2-2ubuntu0.2_amd64.deb'
+_SYSSTAT_URL = 'https://security.ubuntu.com/ubuntu/pool/main/s/sysstat/' + _SYSSTAT_DEB
 _SYSSTAT_SHA256 = '92ccc9017f896e6f24f2377a1fbd7bc3de02d85b08e1a94c067ceb71109235dc'
 # Upstream PythonController's prefix: disable the corner failsafe and fix Linux shift detection,
 # so pyautogui.write() types symbols like "|" and "?" correctly.
@@ -154,14 +156,23 @@ class OsworldConfig:
     fixture_dir: Path | None = None
     qmp_pause: bool = False
     tmpfs_overlay: bool = False
+    fixture_cache_dir: Path | None = None
+    grading_proxy: str = ""
+    offline_vscode: bool = False
+    desktop_proxy: bool = False
 
     def __post_init__(self) -> None:
+        if self.desktop_proxy and (not self.guest_proxy.startswith('http://') or self.fixture_dir is not None):
+            raise ValueError('desktop proxy requires an HTTP guest proxy on a general worker')
+        if self.offline_vscode and (self.fixture_dir is None or self.guest_proxy):
+            raise ValueError('offline VS Code requires an offline fixture directory and no guest proxy')
         # Visible to guest processes and upstream command logs. Never accept credentials.
-        if self.guest_proxy and not (
-            re.fullmatch(r"https?://[a-zA-Z0-9.-]+:[0-9]{1,5}", self.guest_proxy)
-            and urlsplit(self.guest_proxy).port
-        ):
-            raise ValueError("guest proxy must be an HTTP(S) host:port URL without credentials")
+        for proxy in (self.guest_proxy, self.grading_proxy):
+            if proxy and not (
+                re.fullmatch(r"https?://[a-zA-Z0-9.-]+:[0-9]{1,5}", proxy)
+                and urlsplit(proxy).port
+            ):
+                raise ValueError("guest proxy must be an HTTP(S) host:port URL without credentials")
 
 
 def _guest_install_command(command: str | list[str], proxy: str) -> str | list[str]:
@@ -219,9 +230,12 @@ class OsworldRuntime:
     def __init__(self, config: OsworldConfig) -> None:
         self.config = config
         self._fixture_hashes: dict[str, str] = {}
-        if config.fixture_dir is not None:
+        if config.fixture_dir is not None and config.fixture_cache_dir is not None:
+            raise ValueError('choose either an offline fixture directory or a general worker cache')
+        self._fixture_root = config.fixture_dir or config.fixture_cache_dir
+        if self._fixture_root is not None:
             # Same URL digest -> byte digest manifest as check_osworld_trajectories.
-            manifest = config.fixture_dir / 'manifest.json'
+            manifest = self._fixture_root / 'manifest.json'
             try:
                 hashes = json.loads(manifest.read_text(encoding='utf-8'))
             except (OSError, ValueError) as exc:
@@ -238,6 +252,8 @@ class OsworldRuntime:
         # Evaluations and fast rollouts can share a worker. Never change the
         # timing of other sandboxes (including Device Lab) via shared config.
         self._reference_timing: set[str] = set()
+        # Pending first observation only. A bare `code` restores Settings on the pinned template.
+        self._vscode_first_frame: dict[str, bool] = {}
         self._environments: dict[str, SimpleNamespace] = {}
         self._screen_sizes: dict[str, tuple[int, int]] = {}
         self._desktops: dict[str, _DesktopClient] = {}
@@ -483,6 +499,7 @@ class OsworldRuntime:
     def _release_clone(self, sid: str) -> None:
         self.restored.discard(sid)
         self._reference_timing.discard(sid)
+        self._vscode_first_frame.pop(sid, None)
         self._drop_desktop(sid)
         control = self._qmp_controls.pop(sid, None)
         if control is not None:
@@ -601,6 +618,7 @@ class OsworldRuntime:
             if not osworld_tasks.drive_settings_dir() or "/".join(parsed) not in osworld_tasks.DRIVE_TASKS:
                 raise osworld_tasks.UnsupportedOsworldTask("requires an explicitly configured disposable Drive account")
         self._tasks.pop(sandbox_id, None)
+        self._vscode_first_frame.pop(sandbox_id, None)
         self._environments.pop(sandbox_id, None)
         steps = task.get('config') or []
         if reference_timing:
@@ -609,12 +627,20 @@ class OsworldRuntime:
             self._drop_desktop(sandbox_id)
             self._reference_timing.add(sandbox_id)
             self._disable_key_autorepeat(sandbox_id)
+        if self.config.desktop_proxy:
+            self._configure_desktop_proxy(sandbox_id)
         self._apply_setup(sandbox_id, steps)
         window = _first_window(parsed[0], steps)
         if reference_timing:
             # OSWorld 824274da, lib_run_single.run_single_example. This is
             # part of allocation, before the episode's inference lease starts.
             time.sleep(60)
+            if window and window[0] == 'code.Code':
+                # A transitional title can precede Settings. Do not apply the dense
+                # Settings check to small files opened explicitly by the fixture.
+                self._vscode_first_frame[sandbox_id] = any(
+                    step['type'] == 'launch' and step['parameters']['command'] == ['code'] for step in steps
+                )
         elif window:
             # Launch/open returns before repaint. Wait while the guest is still
             # running, before the consumer observes and pauses it for inference.
@@ -631,6 +657,25 @@ class OsworldRuntime:
             "task_kind": "osworld",
             "instruction": osworld_tasks.format_instruction(task["instruction"]),
         }
+
+    def _configure_desktop_proxy(self, sid: str) -> None:
+        # GNOME Terminal derives new shells' proxy environment from the guest's
+        # session settings, not from the process launching the terminal.
+        proxy = urlsplit(self.config.guest_proxy)
+        script = '''
+        gsettings set org.gnome.system.proxy ignore-hosts "['localhost','127.0.0.0/8','::1','10.0.0.0/8','172.16.0.0/12','192.168.0.0/16']"
+        for protocol in http https; do
+            gsettings set org.gnome.system.proxy.$protocol host "$1"
+            gsettings set org.gnome.system.proxy.$protocol port "$2"
+        done
+        gsettings set org.gnome.system.proxy mode manual
+        test "$(gsettings get org.gnome.system.proxy mode)" = "'manual'"
+        '''
+        result = self._post(sid, '/execute', {
+            'command': ['bash', '-ec', script, 'desktop-proxy', proxy.hostname, str(proxy.port)], 'shell': False,
+        })
+        if not isinstance(result, dict) or result.get('returncode') != 0:
+            raise RuntimeOperationError('could not configure GNOME desktop proxy')
 
     def _disable_key_autorepeat(self, sid: str) -> None:
         # Match DesktopEnv._disable_key_autorepeat before setup, including
@@ -710,6 +755,14 @@ print(json.dumps([persisted, bool(re.search(r'auto repeat:\\s*off\\b', run('xset
                         params = {**params, "command": [cmd[0], f"--proxy-server={self.config.guest_proxy}",
                                   "--proxy-bypass-list=localhost;127.0.0.1;[::1];10.0.0.0/8;172.16.0.0/12;192.168.0.0/16",
                                   *cmd[1:]]}
+                elif (kind == 'launch' and initializing and self.config.offline_vscode
+                      and isinstance(params['command'], list) and params['command'][:1] == ['code']):
+                    # The restored Settings pane waits for Marketplace even for local tasks.
+                    # Fail that lookup immediately in this Electron process only.
+                    params = {**params, 'command': [
+                        'code', '--host-resolver-rules=MAP marketplace.visualstudio.com ~NOTFOUND',
+                        *params['command'][1:],
+                    ]}
                 if kind == "update_browse_history":
                     # Prepopulate the upstream cache through the fixture-only proxy.
                     target = self._cached(sandbox_id, "history_new.sqlite")
@@ -784,8 +837,7 @@ print(json.dumps([persisted, bool(re.search(r'auto repeat:\\s*off\\b', run('xset
         metadata = self._command(sid, ['apt-cache', '--no-all-versions', 'show', 'sysstat'])
         if f'SHA256: {_SYSSTAT_SHA256}' not in metadata.splitlines():
             return _SYSSTAT_APT
-        url = 'https://security.ubuntu.com/ubuntu/pool/main/s/sysstat/' + _SYSSTAT_DEB
-        package = self._fetch(url, self._cached(sid, _SYSSTAT_DEB), checksum=_SYSSTAT_SHA256)
+        package = self._fetch(_SYSSTAT_URL, self._cached(sid, _SYSSTAT_DEB), checksum=_SYSSTAT_SHA256)
         target = f'/tmp/{uuid.uuid4().hex}-{_SYSSTAT_DEB}'
         self._upload(sid, target, package)
         return (f"printf '%s  %s\\n' {_SYSSTAT_SHA256} {target} | sha256sum -c - && "
@@ -801,12 +853,18 @@ print(json.dumps([persisted, bool(re.search(r'auto repeat:\\s*off\\b', run('xset
         command = _guest_setup_command(params["command"]) if initializing else params["command"]
         if command is None:
             return
-        if initializing and command == _SYSSTAT_APT and self.config.download_proxy and not self.config.guest_proxy:
-            command = self._stage_sysstat(sandbox_id)
+        if initializing and command == _SYSSTAT_APT:
+            # A pinned package needs no egress, even on a worker with a guest proxy.
+            if (hashlib.sha256(_SYSSTAT_URL.encode()).hexdigest() in self._fixture_hashes
+                    or (self.config.download_proxy and not self.config.guest_proxy)):
+                command = self._stage_sysstat(sandbox_id)
         if initializing and command == ["code", "--install-extension", "ms-python.python"]:
             self._install_extension(sandbox_id, command)
             return
-        command = _guest_install_command(command, self.config.guest_proxy)
+        proxy = self.config.guest_proxy
+        if not initializing and self.config.grading_proxy:
+            proxy = self.config.grading_proxy
+        command = _guest_install_command(command, proxy)
         result = self._post(sandbox_id, "/setup/execute", {
             "command": self._substitute(command), "shell": bool(params.get("shell", False)),
         })
@@ -817,7 +875,8 @@ print(json.dumps([persisted, bool(re.search(r'auto repeat:\\s*off\\b', run('xset
             if initializing:
                 raise RuntimeOperationError(f"guest initialization command exited {result['returncode']}")
             if (params["command"] == "chmod +x check_password.sh"
-                    or str(params["command"]).endswith("apt-get install -y expect")):
+                    or str(params["command"]).endswith("apt-get install -y expect")
+                    or re.search(r'\bpip3? install\b', str(params["command"]))):
                 raise RuntimeOperationError("guest evaluator dependency setup failed")
         for key, field in (("stdout", "output"), ("stderr", "error")):
             if params.get(key):
@@ -833,6 +892,54 @@ print(json.dumps([persisted, bool(re.search(r'auto repeat:\\s*off\\b', run('xset
                 time.sleep(params.get("check_interval", 1))
 
     # -- episode ------------------------------------------------------------------------------
+
+    def _vscode_observation(self, sid: str, controller: Any, *, timeout: float = 60.0) -> bytes:
+        """Gate only the first Reference observation, returning the exact accepted PNG."""
+        from PIL import Image
+
+        require_body = self._vscode_first_frame[sid]
+        started = time.monotonic()
+        deadline = started + timeout
+        previous = None
+        stable = samples = 0
+        reason = 'window'
+        while (remaining := deadline - time.monotonic()) > 0:
+            result = self._post(sid, '/execute', {'command': ['wmctrl', '-lx'], 'shell': False},
+                                timeout=min(remaining, 5.0, self.config.api_timeout)) or {}
+            listing = result.get('output', '') if result.get('returncode') == 0 else ''
+            if not osworld_ready.window_ready(listing, 'code.Code', False):
+                reason = 'window'
+                previous, stable = None, 0
+                time.sleep(.5)
+                continue
+            if time.monotonic() >= deadline:
+                break
+            require_body |= 'Settings - Visual Studio Code' in listing
+            payload = controller.get_screenshot()
+            samples += 1
+            if not payload or _png_dimensions(payload) != self.config.screen:
+                raise RuntimeOperationError('OSWorld VS Code first frame unavailable or wrong size')
+            try:
+                with Image.open(io.BytesIO(payload)) as image:
+                    frame = image.resize((480, 270)).convert('L')
+            except (OSError, ValueError) as exc:
+                raise RuntimeOperationError('OSWorld invalid VS Code first frame') from exc
+            if not osworld_ready.reference_code_painted(frame, require_body):
+                reason = 'paint'
+                previous, stable = None, 0
+                time.sleep(.5)
+                continue
+            reason = 'stability'
+            stable = stable + 1 if previous is not None and osworld_ready.stable_frames(previous, frame) else 0
+            if stable >= 3 and time.monotonic() <= deadline:
+                logging.getLogger(__name__).info(
+                    'OSWorld VS Code first frame ready: %s samples=%d elapsed=%.2fs body=%s',
+                    sid, samples, time.monotonic() - started, require_body,
+                )
+                return payload
+            previous = frame
+            time.sleep(.15)
+        raise RuntimeOperationError(f'OSWorld VS Code first frame timed out: {reason}, samples={samples}')
 
     def observe(self, sandbox_id: str) -> dict[str, Any]:
         sandbox = self._get(sandbox_id)
@@ -852,7 +959,11 @@ print(json.dumps([persisted, bool(re.search(r'auto repeat:\\s*off\\b', run('xset
                 client = None
         if client is None:
             if reference:
-                payload = self._environment(sandbox_id).controller.get_screenshot()
+                controller = self._environment(sandbox_id).controller
+                if sandbox_id in self._vscode_first_frame:
+                    payload = self._vscode_observation(sandbox_id, controller)
+                else:
+                    payload = controller.get_screenshot()
                 if not payload:
                     raise RuntimeOperationError('OSWorld PythonController screenshot unavailable')
             else:
@@ -863,6 +974,7 @@ print(json.dumps([persisted, bool(re.search(r'auto repeat:\\s*off\\b', run('xset
         output_dir.mkdir(parents=True, exist_ok=True)
         screenshot = (output_dir / f"screen-{time.time_ns()}.png").resolve()
         screenshot.write_bytes(payload)
+        self._vscode_first_frame.pop(sandbox_id, None)
         return {
             "sandbox_id": sandbox_id,
             "state": sandbox.state,
@@ -1029,12 +1141,14 @@ print(json.dumps([persisted, bool(re.search(r'auto repeat:\\s*off\\b', run('xset
         proxy = self.config.download_proxy
         partial = target.with_name(f'{target.name}.part.{uuid.uuid4().hex}')
         try:
-            if self.config.fixture_dir is not None:
-                ident = hashlib.sha256(url.encode()).hexdigest()
+            ident = hashlib.sha256(url.encode()).hexdigest()
+            if self.config.fixture_dir is not None or ident in self._fixture_hashes:
+                # A pin is authoritative even on a general worker. Never substitute a
+                # network response for a missing or damaged local copy.
                 pinned = self._fixture_hashes.get(ident)
-                if not pinned:
+                if not pinned or self._fixture_root is None:
                     raise RuntimeOperationError(f'fixture not in offline manifest: {ident}')
-                source = self.config.fixture_dir / ident
+                source = self._fixture_root / ident
                 if source.is_symlink() or not source.is_file():
                     raise RuntimeOperationError(f'missing offline fixture: {ident}')
                 # Never hardlink the shared source into a writable task cache.
@@ -1241,10 +1355,10 @@ print(json.dumps([persisted, bool(re.search(r'auto repeat:\\s*off\\b', run('xset
             raise RuntimeOperationError(f"guest screenshot returned HTTP {response.status_code}")
         return response.content
 
-    def _post(self, sandbox_id: str, path: str, payload: dict[str, Any]) -> Any:
+    def _post(self, sandbox_id: str, path: str, payload: dict[str, Any], *, timeout: float | None = None) -> Any:
         url = f"{self._base_url(sandbox_id)}{path}"
         try:
-            response = self._session.post(url, json=payload, timeout=self.config.api_timeout)
+            response = self._session.post(url, json=payload, timeout=timeout or self.config.api_timeout)
         except requests.RequestException as exc:
             raise RuntimeOperationError(f"guest {path} failed: {exc}") from exc
         if response.status_code != 200:

@@ -49,13 +49,18 @@ class _FixtureRoot(os.PathLike):
 user_data_generation._TMP = _FixtureRoot()
 
 
+_home_open_app = ContextVar("android_world_home_open_app", default=False)
+
+
 @contextmanager
-def fixture_directory():
+def fixture_directory(*, home_open_app: bool = False):
     with tempfile.TemporaryDirectory(prefix='aw-fixtures-') as directory:
         token = _fixture_root.set(directory)
+        mode = _home_open_app.set(home_open_app)
         try:
             yield
         finally:
+            _home_open_app.reset(mode)
             _fixture_root.reset(token)
 
 
@@ -103,6 +108,8 @@ _original_clock_paused_initialize = clock_tasks.ClockStopWatchPausedVerify.initi
 
 def _clock_paused_initialize(self, env):
     _original_clock_paused_initialize(self, env)
+    if _home_open_app.get():
+        return
     adb_utils.launch_app("clock", env.controller)
     actuation.find_and_click_element("Stopwatch", env.controller)
     time.sleep(1)
@@ -162,9 +169,9 @@ clock_tasks.ClockStopWatchRunning.is_successful = _clock_running_success
 # Chromium's snapshot APK is ARM-only; the x86_64 image already has WebView Shell. Preserve the
 # HTML puzzle and its Success! oracle, changing only the browser used to render it. WebView Shell
 # has no file:// intent filter, so open the seeded file explicitly instead of going through Files.
-_BROWSER_ACTIVITY = "org.chromium.webview_shell/.WebViewBrowserActivity"
-_BROWSER_PACKAGE = adb_utils.extract_package_name(_BROWSER_ACTIVITY)
-adb_utils._PATTERN_TO_ACTIVITY["google chrome|chrome"] = _BROWSER_ACTIVITY
+BROWSER_ACTIVITY = "org.chromium.webview_shell/.WebViewBrowserActivity"
+_BROWSER_PACKAGE = adb_utils.extract_package_name(BROWSER_ACTIVITY)
+adb_utils._PATTERN_TO_ACTIVITY["google chrome|chrome"] = BROWSER_ACTIVITY
 browser_tasks.BrowserTask.app_names = ()
 browser_tasks.BrowserTask.preamble = "task.html is open in WebView Shell."
 _original_browser_initialize = browser_tasks.BrowserTask.initialize_task
@@ -182,8 +189,17 @@ def _browser_initialize(self, env):
         f"mkdir -p /data/data/{_BROWSER_PACKAGE}/files && cp {source} {target} && "
         f"chown -R $(stat -c %u:%g /data/data/{_BROWSER_PACKAGE}) /data/data/{_BROWSER_PACKAGE}/files && "
         f"chmod 700 /data/data/{_BROWSER_PACKAGE}/files && chmod 600 {target}"], env.controller)
+    if _home_open_app.get():
+        # The same seeded page is available, but not launched until the agent requests it.
+        self.preamble = "Open WebView Shell to access task.html."
+        return
+    open_browser_page(env)
+
+
+def open_browser_page(env):
+    target = f"/data/data/{_BROWSER_PACKAGE}/files/task.html"
     adb_utils.issue_generic_request([
-        "shell", "am", "start", "-W", "-n", _BROWSER_ACTIVITY, "-d", f"file://{target}",
+        "shell", "am", "start", "-W", "-n", BROWSER_ACTIVITY, "-d", f"file://{target}",
     ], env.controller)
 
 
@@ -193,7 +209,7 @@ browser_tasks.BrowserTask.initialize_task = _browser_initialize
 def _browser_is_successful(self, env):
     super(browser_tasks.BrowserTask, self).is_successful(env)
     current_package = adb_utils.extract_package_name(adb_utils.get_current_activity(env.controller)[0])
-    expected_package = adb_utils.extract_package_name(_BROWSER_ACTIVITY)
+    expected_package = adb_utils.extract_package_name(BROWSER_ACTIVITY)
     if current_package != expected_package:
         return 0.0
     # Submission changes only the DOM. A failed dump can leave the pre-submit page in window_dump.xml,

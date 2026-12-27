@@ -194,6 +194,9 @@ class ConsoleApiTest(unittest.TestCase):
                      "conversations": [{"role": "user", "content": instruction}, {"role": "assistant", "content": "{}"}]},
                     {"episode_id": "TaskA:7", "step_id": 1, "image": str(outside), "thought": "t1",
                      "conversations": [{"role": "user", "content": "i"}, {"role": "assistant", "content": "{}"}]}]
+            from alvarezgui.rsi_review import save_evidence
+            import hashlib
+            rows[0].update(memory={'progress': 'Open'}, memory_update={'progress': 'Saved'})
             (episode / "trajectory.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
             with connect(self.settings) as connection:
                 connection.execute("INSERT INTO rsi_rounds (round_id, base_version, status) VALUES (%s, 'base-v1', 'REVIEWED')",
@@ -208,6 +211,23 @@ class ConsoleApiTest(unittest.TestCase):
                 self.assertEqual(call(app, "GET", f"{base}/episodes/TaskA:7/frames/1", headers=bearer())[0], 404)
                 self.assertEqual(call(app, "POST", f"{base}/episodes/TaskA:7/checked", {}, bearer())[0], 404)
                 self.assertEqual(call(app, "POST", f"{base}/start?step=review", headers=bearer())[0], 422)
+                self.assertEqual(json.loads(body)[0]['memory_update'], {'progress': 'Saved'})
+                self.assertNotIn('visual_review', json.loads(body)[0])
+                rows[1]['image'] = rows[0]['image']
+                (episode / 'trajectory.jsonl').write_text('\n'.join(json.dumps(r) for r in rows))
+                key = save_evidence(work / 'visual-review', rows, [hashlib.sha256(b'\x89PNG frame').hexdigest()] * 2,
+                                    [{'id': 0, 'label': 'memory_error', 'evidence': 'Not confirmed on screen'}])
+                progress = {'episodes': {'TaskA:7': {'evidence_sha256': key}}}
+                with connect(self.settings) as connection:
+                    connection.execute('UPDATE rsi_rounds SET diagnosis=%s WHERE round_id=%s',
+                                       (json.dumps({'visual_progress': progress}), round_id))
+                result = json.loads(call(app, 'GET', f'{base}/episodes/TaskA:7', headers=bearer())[2])
+                self.assertEqual(result[0]['visual_review']['label'], 'memory_error')
+                self.assertEqual(result[0]['visual_review']['evidence'], 'Not confirmed on screen')
+                self.assertNotIn('visual_review', result[1])
+                (episode / '000.png').write_bytes(b'changed frame')
+                changed = json.loads(call(app, 'GET', f'{base}/episodes/TaskA:7', headers=bearer())[2])
+                self.assertNotIn('visual_review', changed[0])
                 with patch("alvarezgui.app.subprocess.Popen") as popen, patch("alvarezgui.rsi.RsiStore.champion", return_value={"version": "base-v1"}):
                     popen.return_value.pid = 6789
                     self.assertEqual(call(app, "POST", f"{base}/start?step=build", headers=bearer())[0], 200)
@@ -227,11 +247,12 @@ class ConsoleApiTest(unittest.TestCase):
         catalog = request(url)
         self.assertEqual(catalog['gate']['max_dropped_task_rate'], 0)
         self.assertEqual(catalog['defaults']['primary'], 'gpt-6.3-astra')
+        self.assertTrue(catalog['defaults']['same_state'])
         for bad in [dict(workers=9), dict(p0=3), dict(failed_seeds=2), dict(attempts_per_seed=True),
                     dict(gate={}), dict(primary='unknown'), dict(primary='claude-opus-5-5'), dict(replay_fraction=0)]:
             request(url, dict(name='invalid', config=bad), 422)
         request(url, dict(name='missing', config=dict(recipe=dict(name='nonexistent', version=77))), 404)
-        config = dict(catalog['defaults'], p2=3, workers=2, replay_fraction=.32, memory_rebuild=False)
+        config = dict(catalog['defaults'], p2=3, workers=2, replay_fraction=.32, memory_rebuild=False, same_state=False)
         recipe = request('/api/v1/training/recipes', dict(name='test-策略', config=dict(catalog['training'], epochs=2)), 201)
         config['recipe'] = dict(name=recipe['name'], version=recipe['version'])
         first = request(url, dict(name='分级', config=config), 201)
@@ -251,7 +272,35 @@ class ConsoleApiTest(unittest.TestCase):
         pool = ReplayPool(episodes={'VlcCreatePlaylist:5': [{}]}, holdout={'Task:7'})
         with patch('alvarezgui.rsi_strategy.base_dataset', return_value=('fixture', [])), \
                 patch('alvarezgui.rsi_strategy.load_pool', return_value=pool), patch('alvarezgui.app.subprocess.Popen') as proc:
+            auto = request(url + '/preview', dict(source, config=catalog['defaults']))
+            self.assertEqual(auto['recipe_inputs']['trials'], 4)
+            self.assertIsNone(auto['recipe_inputs']['previous'])
+            new_round = dict(source, strategy_version=0, auto_diagnose=False, preview_digest=auto['digest'])
+            with patch.object(RsiStore, 'protection_history', return_value={'earlier': {'T': -2}}):
+                request(rounds, new_round, 422)
+            row = request(rounds, new_round, 201)
+            try:
+                self.assertEqual(row['diagnosis']['recipe_inputs'], auto['recipe_inputs'])
+                self.assertNotIn('auto_recipe', row['diagnosis'])
+                self.assertTrue(row['diagnosis']['same_state'])
+                rid = row['round_id']
+                row['targets'][0]['gap'] = 'recover from scrolling'
+                with connect(self.settings) as db:
+                    RsiStore(db).update(rid, targets=row['targets'])
+                start = rounds + '/' + rid + '/start?step=record'
+                request(start, {}, 409)
+                request(start + '&student=online', {}, 409)
+                with tempfile.TemporaryDirectory() as tmp, patch.object(
+                        self, 'app', create_app(self.settings.model_copy(update={'data_dir': Path(tmp)}))):
+                    proc.return_value.pid = 12345
+                    request(start + '&student=auto', {})
+                    self.assertEqual(proc.call_args.args[0][-2:], ['--student', 'auto'])
+                    proc.reset_mock()
+            finally:
+                with connect(self.settings) as db:
+                    db.execute('DELETE FROM rsi_rounds WHERE round_id=%s', (row['round_id'],))
             plan = request(url + '/preview', dict(source, config=config))
+            self.assertNotIn('recipe_inputs', plan)
             self.assertEqual((plan['planned'], plan['targets'][0]['priority'], plan['holdout']), (3, 'P2', 1))
             self.assertEqual(len(request(rounds)), before)
             body = dict(source, strategy_version=first['version'], auto_diagnose=False, preview_digest=plan['digest'])
@@ -262,6 +311,7 @@ class ConsoleApiTest(unittest.TestCase):
             try:
                 proc.assert_not_called()
                 self.assertEqual(row['diagnosis']['strategy']['config'], config)
+                self.assertFalse(row['diagnosis']['same_state'])
                 self.assertEqual(row['diagnosis']['recipe']['config']['epochs'], 2)
                 self.assertEqual(row['targets'][0]['seeds'], 3)
                 self.assertEqual(row['diagnosis']['strategy']['version'], first['version'])
@@ -269,12 +319,38 @@ class ConsoleApiTest(unittest.TestCase):
                 with connect(self.settings) as db:
                     db.execute('DELETE FROM rsi_rounds WHERE round_id=%s', (row['round_id'],))
 
+    def test_home_patch_is_initial_champion_with_teacher_only_recording(self):
+        from alvarezgui import working_memory as wm
+        from alvarezgui.rsi import EVAL_TASKS, RsiStore, check_round_contract
+        base = 'sft-qwen36-v41-patch-home-open-app-final-merged'
+        with tempfile.TemporaryDirectory() as tmp, connect(self.settings) as db, \
+                patch('alvarezgui.h800_launcher.cfs_checkpoint', return_value=Path(tmp)):
+            cfg = dict(output_format=wm.FORMAT, history_steps=16, memory_profile=wm.PATCH)
+            Path(tmp, 'policy_config.json').write_text(json.dumps(cfg))
+            RegistryStore(db).register_model(ModelVersionRequest(version=base, base_model='source', status='READY', metrics=cfg))
+            store = RsiStore(db)
+            self.assertEqual(store.champion(), dict(version=base, round_id=None, eval_id=None))
+            ev, _ = ConsoleStore(db).create_evaluation(EvaluationRequest(model_versions=[base],
+                tasks=EVAL_TASKS[:1], trials_per_task=4, step_budget='official', home_open_app_versions=[base]), 'native')
+            db.execute("UPDATE tasks SET status='FAILED' WHERE eval_id=%s", (ev['eval_id'],))
+            db.execute("UPDATE episodes SET status='FAILED', result=jsonb_build_object('final_reward',jsonb_build_object('success',false)) "
+                       "WHERE task_id IN (SELECT task_id FROM tasks WHERE eval_id=%s)", (ev['eval_id'],))
+            row = store.create(base, ev['eval_id'])
+            try:
+                self.assertEqual(row['diagnosis']['memory_profile'], wm.PATCH)
+                self.assertTrue(row['diagnosis']['eval_home_open_app'])
+                self.assertFalse(row['diagnosis']['same_state'])
+                self.assertNotIn('eval_memory_compat', row['diagnosis'])
+                check_round_contract(db, row)
+            finally:
+                db.execute('DELETE FROM rsi_rounds WHERE round_id=%s', (row['round_id'],))
+
     def test_rsi_initial_compat_champion_pins_policy_and_rejects_strict_candidate(self):
         from alvarezgui.rsi import EVAL_TASKS, POLICY, RsiStore, check_round_contract
         from alvarezgui import working_memory as wm
         base = 'sft-clean-memory-v3.1-compat-merged'
-        self.assertEqual(POLICY['initial_champion'], base)
-        with tempfile.TemporaryDirectory() as tmp, connect(self.settings) as db, \
+        self.assertEqual(POLICY['initial_champion'], 'sft-qwen36-v41-patch-home-open-app-final-merged')
+        with patch.dict(POLICY, initial_champion=base), tempfile.TemporaryDirectory() as tmp, connect(self.settings) as db, \
                 patch('alvarezgui.h800_launcher.cfs_checkpoint', return_value=Path(tmp)):
             # Pre-v22 alias has no memory_profile in registry metrics.
             cfg = dict(output_format=wm.FORMAT, history_steps=16, memory_profile=wm.GATED,
@@ -293,6 +369,7 @@ class ConsoleApiTest(unittest.TestCase):
             row = store.create(base, ev['eval_id'])
             try:
                 pin = row['diagnosis']
+                self.assertTrue(pin['same_state'])
                 self.assertEqual(pin['champion']['version'], base)
                 self.assertEqual((pin['memory_profile'], pin['eval_memory_compat']), (wm.GATED, 'flat-set-v1'))
                 check_round_contract(db, row)
@@ -1035,6 +1112,7 @@ class ConsoleApiTest(unittest.TestCase):
         evaluation.pop("accelerator")
         evaluation.pop("output_format")
         evaluation.pop("step_budget")  # added 12-16; a legacy request never carried it
+        evaluation.pop("home_open_app_versions")
         legacy_fingerprint = hashlib.sha256(json.dumps(evaluation, sort_keys=True).encode()).hexdigest()
         eval_id = json.loads(payload)["eval_id"]
         with connect(self.settings) as connection:
@@ -1088,6 +1166,25 @@ class ConsoleApiTest(unittest.TestCase):
                  bearer(**{"Idempotency-Key": "historical-fake-evaluation"}))[0],
             409,
         )
+
+    def test_android_world_home_arm_is_persisted_and_retried(self):
+        from alvarezgui.task_store import AW_HOME_GROUP
+
+        body = {"model_versions": ["base-v1", "grpo-v1"], "home_open_app_versions": ["grpo-v1"],
+                "tasks": [{"task_type": "android_world", "app_image": "android_world:SimpleSmsSend:1000000"}]}
+        with connect(self.settings) as db:
+            store = ConsoleStore(db)
+            ev, _ = store.create_evaluation(EvaluationRequest(**body), "ac")
+            trials = store.get_evaluation(ev["eval_id"])["trials"]
+            for trial in trials:
+                ctx = TaskStore(db).get_execution_context(trial["task_id"], trial["episode_id"])
+                self.assertEqual(ctx["group_id"], AW_HOME_GROUP if ctx["policy_version"] == "grpo-v1" else None)
+            db.execute("UPDATE tasks SET status='FAILED' WHERE eval_id=%s", (ev["eval_id"],))
+            self.assertEqual(len(store.retry_errored_trials(ev["eval_id"])), 2)
+            rows = db.execute("SELECT policy_version,group_id FROM tasks WHERE eval_id=%s AND status='QUEUED'",
+                              (ev["eval_id"],)).fetchall()
+            self.assertEqual({r['policy_version']: r['group_id'] for r in rows},
+                             {'base-v1': None, 'grpo-v1': AW_HOME_GROUP})
 
     def test_android_world_evaluation_routes_each_trial_in_one_request(self) -> None:
         from collections import Counter
@@ -1306,6 +1403,71 @@ class ConsoleApiTest(unittest.TestCase):
         self.assertTrue([row["idempotency_key"].endswith(":8") for row in rows][0])
         self.assertTrue(rows[1]["idempotency_key"].endswith(":9"))
 
+    def test_rsi_student_deployment_is_owned_until_release(self):
+        from alvarezgui.rsi_correction import deployment, recording_student, wait_student
+        rid = 'rsi_' + uuid.uuid4().hex[:16]
+        with connect(self.settings) as runner, connect(self.settings) as control:
+            runner.autocommit = control.autocommit = True
+            runner.execute('SELECT pg_advisory_lock(hashtext(%s))', (rid,))
+            store = RegistryStore(control)
+            def ready():
+                store.set_deployment_endpoint('base-v1', 'http://student:1', 's' * 32, None, rsi_owner=rid)
+            def service():
+                return recording_student(runner, 'base-v1', rid, auto=True, check_active=ready)
+            with self.assertRaisesRegex(SystemExit, 'pause'):
+                with service():
+                    self.assertEqual(store.list_deployments()[0]['rsi_owner'], rid)
+                    self.assertFalse(store.list_model_versions()[0]['h800_endpoint'])
+                    with self.assertRaisesRegex(ValueError, '另一轮'):
+                        with recording_student(control, 'base-v1', 'other', auto=True, check_active=lambda: None):
+                            self.fail('must not share a temporary deployment')
+                    raise SystemExit('pause')
+            self.assertFalse(store.list_deployments())
+            with service() as owner:
+                self.assertEqual(owner, rid)
+                self.assertEqual(call(self.app, 'POST', '/api/v1/model-versions/base-v1/online', headers=bearer())[0], 409)
+                self.assertFalse(store.withdraw_deployment('base-v1'))
+                self.assertFalse(store.set_deployment_endpoint('base-v1', None, None, 'late public report'))
+                self.assertFalse(store.set_deployment_endpoint('base-v1', None, None, 'other', rsi_owner='other'))
+                self.assertIsNotNone(deployment(runner, 'base-v1', owner=rid))
+                for other in ('other', None):
+                    with self.assertRaises(ValueError):
+                        deployment(runner, 'base-v1', owner=other)
+            store.request_deployment('base-v1')
+            store.set_deployment_endpoint('base-v1', 'http://public:1', 'p' * 32, None)
+            with service() as owner:
+                self.assertIsNone(owner)
+                self.assertIsNotNone(deployment(runner, 'base-v1'))
+                with self.assertRaises(ValueError):
+                    wait_student(runner, 'base-v1', rid, check_active=lambda: None)
+            self.assertTrue(store.withdraw_deployment('base-v1'))
+            with patch('alvarezgui.rsi_correction.time.monotonic', side_effect=[0, 1201]):
+                with self.assertRaisesRegex(ValueError, '未就绪'):
+                    with recording_student(runner, 'base-v1', rid, auto=True, check_active=lambda: None):
+                        self.fail('must not start before readiness')
+            self.assertFalse(store.list_deployments())
+            runner.execute("INSERT INTO model_deployments (model_version, rsi_owner) VALUES ('base-v1', %s)", (rid,))
+            runner.close()  # unexpected process exit, no finally
+            self.assertFalse(store.list_deployments())
+
+    def test_rsi_timeout_streak_respects_exact_json_and_contiguous_steps(self):
+        from alvarezgui.rsi import EVAL_TASKS, fetch_trials
+        with connect(self.settings) as db:
+            ev, _ = ConsoleStore(db).create_evaluation(EvaluationRequest(model_versions=['base-v1'],
+                tasks=EVAL_TASKS[:1], trials_per_task=1, step_budget='official'), 'streak')
+            eid = ev['eval_id']
+            row = db.execute("UPDATE tasks SET status='FAILED' WHERE eval_id=%s RETURNING task_id,max_steps", (eid,)).fetchone()
+            episode = db.execute("UPDATE episodes SET status='FAILED', result=jsonb_build_object('error','maximum task steps exceeded') "
+                                 "WHERE task_id=%s RETURNING episode_id", (row['task_id'],)).fetchone()['episode_id']
+            db.execute("""INSERT INTO steps (episode_id, step_id, observation, action, reward, done)
+                SELECT %s,i,'{}',jsonb_build_object('type','wait','thought',i=4),'{}',false
+                FROM generate_series(0,%s::int-1) AS i""", (episode, row['max_steps']))
+            def read():
+                return fetch_trials(db, eid, official=True, repeats=True)[0]
+            self.assertEqual(read()['max_repeat'], row['max_steps'] - 5)
+            db.execute('DELETE FROM steps WHERE episode_id=%s AND step_id=4', (episode,))
+            self.assertNotIn('max_repeat', read())
+
     def test_eval_compat_never_falls_back_to_strict_resident(self):
         with connect(self.settings) as db:
             registry = RegistryStore(db)
@@ -1329,8 +1491,7 @@ class ConsoleApiTest(unittest.TestCase):
             self.assertIsNone(context()['model_endpoint'])
             self.assertIsNone(context()['model_token'])
 
-    def test_h800_online_deployment_serves_evaluations_and_rollouts_of_its_version(self) -> None:
-        """上线到 H800 keeps a resident service: the version's trials claim and use it without any evaluation pod."""
+    def test_public_deployment_only_serves_standalone_tasks(self) -> None:
         online = lambda version: call(self.app, "POST", f"/api/v1/model-versions/{version}/online", headers=bearer())
         self.assertEqual(online("base-v1")[0], 200)
         self.assertEqual(online("missing")[0], 404)
@@ -1356,15 +1517,23 @@ class ConsoleApiTest(unittest.TestCase):
         self.assertEqual(call(self.app, "PUT", "/internal/v1/deployments/base-v1/endpoint",
                               {"endpoint": "http://10.0.0.7:4321", "token": "d" * 32}, bearer())[0], 200)
         detail = json.loads(call(self.app, "GET", f"/api/v1/evaluations/{eval_id}", headers=bearer())[2])
-        self.assertEqual((detail["model_ready"], detail["ready_models"]), (True, ["base-v1"]))
+        self.assertEqual((detail['model_ready'], detail['ready_models']), (False, []))
         with connect(self.settings) as connection:
             store = TaskStore(connection)
+            self.assertIsNone(store.claim_next_queued())
+            request = TaskCreateRequest(task_type='shopping', instruction='test', app_image='android-shop-v1',
+                                        policy_version='base-v1', max_steps=1)
+            with self.assertRaisesRegex(ValueError, 'both'):
+                store.create_task(request, 'ambiguous', {'eval_id': eval_id, 'run_id': 'run_other'})
+            store.create_task(request, 'public')
             row = store.claim_next_queued()
-            context = store.get_execution_context(row["task_id"], row["episode_id"])
+            context = store.get_execution_context(row['task_id'], row['episode_id'])
+            self.assertIsNone(context['eval_id'])
+            self.assertIsNone(context['run_id'])
         self.assertEqual((context["model_endpoint"], context["model_token"]),
                          ("http://10.0.0.7:4321", "d" * 32))
 
-        # 下线 H800: the version's remaining trials wait again, and the console row says it is not on H800.
+        # Withdrawing the public service cannot change evaluation readiness.
         self.assertEqual(call(self.app, "POST", "/api/v1/model-versions/base-v1/offline",
                               headers=bearer())[0], 200)
         self.assertEqual(call(self.app, "POST", "/api/v1/model-versions/base-v1/offline",
@@ -1374,6 +1543,37 @@ class ConsoleApiTest(unittest.TestCase):
             self.assertIsNone(TaskStore(connection).claim_next_queued())  # The remaining trials wait again.
         detail = json.loads(call(self.app, "GET", f"/api/v1/evaluations/{eval_id}", headers=bearer())[2])
         self.assertEqual((detail["model_ready"], detail["ready_models"]), (False, []))
+
+    def test_all_rollouts_require_run_endpoint_even_after_claim(self):
+        task_spec = dict(task_type='shopping', app_image='android-shop-v1')
+        body = dict(algorithm='dr_grpo', base_model='base-v1', environment_version='env', reward_version='r',
+                    config=dict(tasks=[task_spec], route_replay=True, temperature=1, group_size=2))
+        status, _, raw = call(self.app, 'POST', '/api/v1/training/runs', body, bearer(**{'Idempotency-Key': 'r3'}))
+        self.assertEqual(status, 201, raw)
+        rid = json.loads(raw)['run_id']
+        call(self.app, 'POST', '/internal/v1/training/claim', headers=bearer())
+        rollout = dict(round=0, policy_version='base-v1', group_size=2, max_steps=2, temperature=1.,
+                       groups=[dict(group_id='r0-t0', task=task_spec)])
+        self.assertEqual(call(self.app, 'POST', f'/internal/v1/training/runs/{rid}/rollouts', rollout, bearer())[0], 200)
+        with connect(self.settings) as db:
+            store = TaskStore(db)
+            db.execute("INSERT INTO model_deployments (model_version, endpoint, token) VALUES ('base-v1','http://shared:1',%s)", ('s'*32,))
+            self.assertIsNone(store.claim_next_queued())
+            db.execute("UPDATE training_runs SET model_endpoint='http://run:1', model_token=%s WHERE run_id=%s", ('r'*32, rid))
+            task = store.claim_next_queued()
+            def context():
+                return store.get_execution_context(task['task_id'], task['episode_id'])
+            self.assertEqual(context()['model_endpoint'], 'http://run:1')
+            db.execute('UPDATE training_runs SET model_endpoint=NULL, model_token=NULL WHERE run_id=%s', (rid,))
+            for config in ({'route_replay': True}, {'rollout_trace_sidecar': True}, {}):
+                db.execute('UPDATE training_runs SET config=%s::jsonb WHERE run_id=%s', (json.dumps(config), rid))
+                self.assertIsNone(store.claim_next_queued())
+                self.assertIsNone(context()['model_endpoint'])
+                self.assertIsNone(context()['model_token'])
+            db.execute("UPDATE training_runs SET model_endpoint='http://replacement:1', model_token=%s WHERE run_id=%s", ('n'*32, rid))
+            self.assertEqual(context()['model_endpoint'], 'http://replacement:1')
+            self.assertEqual(context()['model_token'], 'n'*32)
+            self.assertIsNotNone(store.claim_next_queued())
 
     def test_training_agent_protocol_rollouts_metrics_cancel(self) -> None:
         run_body = {
@@ -1422,6 +1622,11 @@ class ConsoleApiTest(unittest.TestCase):
         sampled = json.loads(call(self.app, "GET", f"/api/v1/training/runs/{run_id}/metrics?max_points=3",
                                   headers=bearer())[2])["series"]["train/loss"]
         self.assertEqual(sampled, [[2, 0.4], [4, 3.5], [6, 5.5]])  # steps 1-2, 3-4, 5-6 averaged
+        call(self.app, 'POST', f'/internal/v1/training/runs/{run_id}/metrics',
+             {'points': [{'name': 'train/eta_seconds', 'step': i, 'value': 6-i} for i in range(1, 7)]}, bearer())
+        eta = json.loads(call(self.app, 'GET', f'/api/v1/training/runs/{run_id}/metrics?max_points=3',
+                              headers=bearer())[2])['series']['train/eta_seconds']
+        self.assertEqual(eta, [[2, 4], [4, 2], [6, 0]])
         call(self.app, "POST", f"/internal/v1/training/runs/{run_id}/logs", {"lines": ["hello"]}, bearer())
 
         # Runtime errors are rerun with the same seed; policy outcomes are not.
@@ -2025,6 +2230,35 @@ class ConsolePureTest(unittest.TestCase):
                 self.assertEqual(evaluation.args[2]["tasks"], run["config"]["eval_tasks"])
                 self.assertEqual(evaluation.args[2]["accelerator"], "h800")
 
+    def test_online_retention_keeps_latest_and_periodic_rounds(self) -> None:
+        cp = MagicMock()
+        agent = TrainingAgent(cp, work_root=Path('/tmp'))
+        run = {'run_id': 'run_x', 'config': {'checkpoint_every': 5}}
+        uri = 'file:///cfs/alvarez-checkpoints/run_x/round-'
+        versions = [{'run_id': 'run_x', 'version': f'g-r{n}', 'checkpoint_uri': uri + str(n),
+                     'kind': 'checkpoint', 'status': 'REGISTERED'} for n in range(19)]
+        versions.extend([dict(versions[0], version='other-run', run_id='run_y'),
+                         dict(versions[0], version='promoted', kind='model'),
+                         dict(versions[0], version='other-dir', checkpoint_uri='file:///other/round-0')])
+        deleted = []
+
+        def call(method, path, *args):
+            if path == '/api/v1/catalog':
+                return {'model_versions': versions}
+            if method == 'DELETE':
+                deleted.append(path.split('/')[-1])
+            return {}
+
+        cp.call.side_effect = call
+        agent.prune_checkpoints(run, 'g-r17', online_uri=uri + '16')  # Mismatched registration.
+        self.assertEqual(deleted, [])
+        agent.prune_checkpoints(run, 'g-r17', online_uri=uri + '17')
+        self.assertEqual(deleted, [f'g-r{n}' for n in range(17) if n not in (4, 9, 14)])
+        deleted.clear()
+        run['config']['checkpoint_every'] = None
+        agent.prune_checkpoints(run, 'g-r18', online_uri=uri + '18')
+        self.assertEqual(deleted, [f'g-r{n}' for n in range(18)])
+
     def test_publish_promotes_prunes_outside_retention_and_evaluates(self) -> None:
         uri = lambda name: f"file:///home/alvarez-checkpoints/run_x/{name}"
         self.assertTrue(checkpoint_retained(uri("final"), None))
@@ -2454,31 +2688,76 @@ assert.equal(footer.tag, 'tfoot');
 """
         subprocess.run(["node", "-e", script], check=True)
 
+    @unittest.skipUnless(shutil.which('node'), 'Node is required for RSI confirmation tests')
+    def test_rsi_student_confirmation_applies_to_start_resume_and_retry(self):
+        source = Path(__file__, '../../src/alvarezgui/console/app.js').resolve().read_text()
+        script = source[source.index('const RSI_NEXT ='):source.index('function rsiStep(')]
+        script += source[source.index('function rsiActions('):source.index('function rsiCounts(')] + """
+const assert = require('node:assert/strict');
+const h = (tag,attrs,...children) => children.flat();
+const actionButton = (label, question, click) => ({label, question, click, dataset:{}});
+const api = path => path;
+for (const status of ['DIAGNOSED','PAUSED','FAILED']) {
+  for (const [same_state,record,query] of [[true,12,'&student=auto'],[true,11,'&student=online'],[false,12,'']]) {
+    const [button] = rsiActions({round_id:'r',status,diagnosis:{same_state,stage_versions:{record}}});
+    assert.equal(button.click(), '/api/v1/rsi/rounds/r/start?step=record'+query);
+    assert.equal(button.question.includes('学生提议'), same_state);
+    assert.equal(button.question.includes('临时 H800'), query === '&student=auto');
+  }
+}
+"""
+        subprocess.run(['node', '-e', script], check=True)
+
     @unittest.skipUnless(shutil.which("node"), "Node is required to check RSI workflow steps")
-    def test_rsi_flow_tracks_six_steps_and_distinguishes_pending_verdict(self):
+    def test_rsi_flow_tracks_seven_steps_and_distinguishes_pending_verdict(self):
         source = Path(__file__, "../../src/alvarezgui/console/app.js").resolve().read_text()
         script = source[source.index("const RSI_STEPS"):source.index("async function rsiPage")] + r"""
 const assert = require('node:assert/strict');
 const h = (tag, attrs, ...items) => ({tag, ...attrs, children:items.flat(Infinity)});
-assert.deepEqual(RSI_STEPS.map(s => s[0]),Array.from('一二三四五六',n=>`第${n}步`));
+assert.deepEqual(RSI_STEPS.map(s => s[0]),Array.from('一二三四五六七',n=>`第${n}步`));
+assert.equal(RSI_STEPS[3][1], '自动质量审核');
 assert.equal(rsiStep(),1);
 for (const [status, step] of Object.entries({DIAGNOSING:2, DIAGNOSED:2, RECORDING:3, PAUSED:3, RECORDED:4,
-  REVIEWING:4, REVIEWED:4, BUILDING:4, BUILT:4, SUBMITTED:4, EVALUATING:5})) {
-  const steps = rsiFlow({status}).children[0].children;
+  REVIEWING:4, REVIEWED:4, BUILDING:5, BUILT:5, SUBMITTED:5, EVALUATING:6})) {
+  const steps = rsiFlow({status,diagnosis:{visual_progress:{finished:true}}}).children[0].children;
   assert.equal(steps.filter(s=>s.class==='done').length,step-1);
   assert.equal(steps[step-1]['aria-current'],'step');
 }
-assert.equal(rsiStep({status:'EVALUATING',evaluation_finished:true}),6);
-assert.equal(rsiStep({status:'EVALUATING',evaluation_finished:true,decision:{invalid:true}}),5);
-assert.equal(rsiStep({status:'EVALUATING',evaluation_finished:true,decision:{old_recheck:true}}),5);
+assert.equal(rsiStep({status:'EVALUATING',evaluation_finished:true}),7);
+assert.equal(rsiStep({status:'EVALUATING',evaluation_finished:true,decision:{invalid:true}}),6);
+assert.equal(rsiStep({status:'EVALUATING',evaluation_finished:true,decision:{old_recheck:true}}),6);
 for (const status of ['PROMOTED','ROLLED_BACK']) {
-  assert(rsiFlow({status}).children[0].children.every(s=>s.class==='done'));
+  assert(rsiFlow({status,diagnosis:{review_sha256:'hash'}}).children[0].children.every(s=>s.class==='done'));
+  assert.notEqual(rsiFlow({status}).children[0].children[3].class, 'done');
 }
 for (const status of ['FAILED','CANCELED']) {
   assert(rsiFlow({status}).children[0].children.every(s=>!s['aria-current'] && !s.class));
 }
 """
         subprocess.run(["node", "-e", script], check=True)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is required for RSI audit UI tests')
+    def test_rsi_audit_totals_and_missing_review(self):
+        source = Path(__file__, '../../src/alvarezgui/console/app.js').resolve().read_text()
+        script = source[source.index('const RSI_AUDIT_LABELS'):source.index('function rsiSummary(')]
+        script += source[source.index('function auditStep('):source.index('async function rsiEpisodeDialog(')] + r'''
+const assert = require('node:assert/strict');
+const h = (tag,attrs,...items) => ({tag,...attrs,children:items.flat(Infinity)});
+const p = {teacher:'teacher', total:6, processed:4, current:{episode_id:'e4',completed:40,total:42},episodes:{
+  e1:{steps:4,issues:{}},e2:{steps:3,issues:{wrong:1,memory_error:1}},e3:{steps:2,issues:{wrong:1}}}};
+assert.deepEqual(rsiAuditStats(p),{passed:1,isolated:2,reviewed:3,skipped:1,pending:2,issues:{wrong:2,memory_error:1}});
+const body = JSON.stringify(rsiAudit({status:'REVIEWING',diagnosis:{visual_progress:p}}));
+assert(body.includes('33.3%')); assert(body.includes('记忆错误 1')); assert(body.includes('40 / 42 步'));
+assert(!body.includes('button'));
+assert.match(JSON.stringify(rsiAudit({status:'FAILED',diagnosis:{visual_progress:p}})),/审核中断/);
+assert.match(JSON.stringify(rsiAudit({status:'PROMOTED',dataset_version:'old'})),/无自动审核记录/);
+assert.match(JSON.stringify(auditOutcome(p,'e2')),/隔离/);
+assert.equal(auditOutcome(p,'e5'),'暂无结果');
+assert.equal(auditOutcome({...p,finished:true},'e5'),'未送审');
+assert.match(JSON.stringify(auditStep({visual_review:{label:'memory_error',evidence:'not on screen'}},true)),/not on screen/);
+assert.equal(auditStep({actor:'student'},true),null);
+'''
+        subprocess.run(['node', '-e', script], check=True)
 
     @unittest.skipUnless(shutil.which("node"), "Node is required to check RSI recipe choices")
     def test_rsi_hides_incompatible_recipes_without_deleting_them(self):
@@ -2609,6 +2888,14 @@ const lineChart = (title, points, options) => ({ title, points, options, append(
 """ + source[source.index('const formatK3'):source.index('const ALGORITHM_LABELS')] + source[
             source.index('function k3Chart'):source.index('async function runDetailPage')] + """
 const run = {algorithm:'grpo', config:{ temperature:1 }, metrics:{}};
+const sft = {algorithm:'sft', config:{}};
+assert.equal(sftMonitorNote(run, {}), null);
+assert.equal(sftMonitorNote(sft, {}), null);
+assert.match(JSON.stringify(sftMonitorNote(sft, {'train/loss': [[1,0.5]]})), /旧版训练/);
+const notes = JSON.stringify(sftMonitorNote(sft, {'train/loss': [[1,0.5]], 'train/loss_smooth': [[1,0.5]]}));
+for (const message of ['GPU 采样', '新增 / 回放', '未启用梯度裁剪']) assert.ok(notes.includes(message));
+assert.equal(METRIC_LABELS['train/grad_clip_rate'][2](.25), '25.0%');
+assert.equal(METRIC_LABELS['train/eta_seconds'][2](0), '0 秒');
 assert.equal(k3Chart(run, null, false), null);
 assert.equal(k3Chart({...run, algorithm:'sft'}, null, true), null);
 assert.equal(k3Chart({...run, config:{temperature:0.5}}, null, true), null);
@@ -2621,6 +2908,35 @@ assert.equal(chart.options.format(points[1][1]), '0.001231');
 assert.equal(chart.options.format(0), '0.000000');
 assert.notEqual(chart.options.format(1e-8), '0.000000');
 assert.match(JSON.stringify(k3Chart({...run,metrics:{parity_k3:0.0012}}, null, false)), /0.001200/);
+"""
+        subprocess.run([shutil.which('node'), '-e', javascript], check=True, capture_output=True, text=True)
+
+    @unittest.skipUnless(shutil.which('node'), 'Node is required to check sampling controls')
+    def test_sampling_budget_and_round_monitor(self):
+        source = Path(__file__, '../../src/alvarezgui/console/app.js').resolve().read_text()
+        javascript = """
+const assert = require('node:assert/strict');
+const h = (tag, attrs, ...children) => ({tag, children});
+const table = (columns, rows) => rows.map(row => Object.fromEntries(columns.map(
+  c => [c.label, c.render ? c.render(row) : row[c.key]])));
+const fmt = {num: x => x};
+""" + source[source.index('function samplingBudget'):source.index('function runForm')] + source[
+            source.index('function samplingPanel'):source.index('function k3Chart')] + """
+assert.match(samplingBudget(8, 8, 1, true), /首轮 64 条.*16–64.*128 条/);
+assert.match(samplingBudget(3, 3, 0, true), /零成功 3 条/);
+assert.match(samplingBudget(3, 8, 0, false), /24 条/);
+const run = {algorithm:'grpo', config:{adaptive_group_size:true}};
+assert.equal(samplingPanel({...run, algorithm:'sft'}, {}, true), null);
+assert.equal(samplingPanel({...run, dataset_version:'offline'}, {}, true), null);
+assert.match(JSON.stringify(samplingPanel(run, {}, true)), /等待首轮/);
+const series = {'sampling/slots':[[0,4],[2,8]], 'sampling/savings':[[0,.5],[2,-.25]],
+                'sampling/train_step_rate':[[2,0]]};
+const rows = samplingPanel(run, series, false)[1].children[0];
+assert.equal(rows[0]['轮次'], 2);
+assert.equal(rows[0]['节省率'], '-25.0%');
+assert.equal(rows[0]['入训步占比'], '0.0%');
+assert.equal(rows[1]['入训步占比'], '–');
+assert.equal(rows[1]['实际采样'], 4);
 """
         subprocess.run([shutil.which('node'), '-e', javascript], check=True, capture_output=True, text=True)
 
@@ -2638,9 +2954,11 @@ assert(ALGORITHM_KNOBS.sft.includes('shuffle'));
 assert(ALGORITHM_KNOBS.sft.includes('resume_every_updates'));
 assert(!ALGORITHM_KNOBS.sft.includes('max_steps'));
 assert(!ALGORITHM_KNOBS.sft.includes('route_replay'));
+assert(!ALGORITHM_KNOBS.sft.includes('adaptive_group_size'));
 assert(ALGORITHM_KNOBS.grpo.includes('route_replay'));
 assert(ALGORITHM_KNOBS.grpo.includes('max_steps'));
 for (const algorithm of ['grpo', 'dapo', 'dr_grpo', 'gigpo']) {
+  assert(ALGORITHM_KNOBS[algorithm].includes('adaptive_group_size'));
   assert(!ALGORITHM_KNOBS[algorithm].includes('output_format'));  // Inherited from the rollout checkpoint.
   assert(!ALGORITHM_KNOBS[algorithm].includes('shuffle'));       // Rollout order is intentional.
   assert(!ALGORITHM_KNOBS[algorithm].includes('resume_every_updates'));  // The trainer only resumes SFT.

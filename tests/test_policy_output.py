@@ -171,21 +171,13 @@ class ActionSpaceProtocolTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_policy_output('{"thought":"Save.","type":"hotkey","keys":["ctrl","s"]}', "desktop-action-v1")
 
-    def test_desktop_examples_are_for_base_models_only_and_never_repair_predictions(self):
+    def test_desktop_prompt_has_no_extra_wait_advice_or_coordinate_example(self):
         for fmt in ('desktop-action-v1', 'desktop-thought-action-v1'):
-            prompt = policy_instruction('Edit', fmt, base_model=True)
-            self.assertNotIn('Example syntax', policy_instruction('Edit', fmt))
-            example = prompt.split('Example syntax only: ')[1].split('}.')[0] + '}'
-            self.assertEqual(parse_policy_output(example, fmt)['y'], 640)
-            for raw in ('{"type":"tap","x":499,217}', '{"type":"tap","x":":45","y":":70"}'):
-                with self.assertRaises(ValueError):
-                    parse_policy_output(raw, fmt)
-                hint = retry_hint(raw, fmt)
-                self.assertIn(example, hint)
-                self.assertNotIn(raw, hint)
-                self.assertLessEqual(len(hint), 400)
-        for fmt in ('action-v1', 'thought-action-v1'):
-            self.assertEqual(policy_instruction('Edit', fmt), policy_instruction('Edit', fmt, base_model=True))
+            prompt = policy_instruction('Edit', fmt)
+            self.assertNotIn('Example syntax', prompt)
+            self.assertNotIn('still opening', prompt)
+            with self.assertRaises(ValueError):
+                parse_policy_output('{"type":"tap","x":499,217}', fmt)
 
     def test_desktop_retries_keep_the_original_action_kind(self):
         for kind, raw in [('double_click', '{"type":"double_click","x":963,837}'),

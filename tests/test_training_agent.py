@@ -48,6 +48,18 @@ class EvaluationStepsTest(unittest.TestCase):
             "eval_step_budget": "official"}}
         self.assertEqual(TrainingAgent.evaluation_request(None, run, "v")["step_budget"], "official")
 
+    def test_home_open_app_applies_to_both_versions_and_only_android_world(self) -> None:
+        from alvarezgui.console_store import EvaluationRequest
+        from alvarezgui.registry import TrainingConfig
+
+        self.assertNotIn('home_open_app_versions', request('sft', 3))
+        cfg = TrainingConfig(eval_set='android_world-eval', eval_home_open_app=True, eval_baseline='v4')
+        run = dict(run_id='test', algorithm='sft', config=cfg.model_dump(mode='json'))
+        body = TrainingAgent.evaluation_request(None, run, 'v41')
+        self.assertEqual(EvaluationRequest(**body).home_open_app_versions, ['v4', 'v41'])
+        with self.assertRaisesRegex(ValueError, 'AndroidWorld'):
+            TrainingConfig(eval_home_open_app=True, eval_tasks=[dict(task_type='shopping', app_image='android-shop-v1')])
+
     def test_fixed_step_budget_leaves_the_request_unchanged(self) -> None:
         # Older runs replay their auto-eval with the same fingerprint, so "fixed" adds no field.
         self.assertNotIn("step_budget", request("sft", 3))

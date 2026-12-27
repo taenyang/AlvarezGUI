@@ -1,4 +1,5 @@
 import copy
+import fcntl
 import json
 import threading
 import time
@@ -8,7 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from alvarezgui.h800_launcher import H800Launcher, deployment_manifest
-from alvarezgui.h800_pool import PodPool, slots, worker, work_dir
+from alvarezgui.h800_pool import RL_ROLLOUT, RL_TRAINER, PodPool, slots, worker, work_dir
 
 
 class Cluster:
@@ -209,6 +210,149 @@ def pending_pod(launch, name):
     return pod
 
 
+def test_preempted_sft_moves_only_after_previous_writer_exits(tmp_path):
+    launch = setup(tmp_path, '2,2')
+    launch.relay = MagicMock()
+    work = staged(launch)
+    checkpoint = work / 'resume' / 'step-0000003200'
+    checkpoint.mkdir(parents=True)
+    (checkpoint / 'training_state.json').write_text('{"updates":100}')
+    old = launch.apply_deployment('run_abc', work)
+    before = dict(launch.pool.leases())
+    pending_pod(launch, old)['metadata']['uid'] = 'replacement'
+    launch.pool.reconcile(deployment_manifest)
+    with (launch.pool.directory / old / 'worker.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert not launch.trained('run_abc', work, work)
+        assert dict(launch.pool.leases()) == before
+    assert not launch.trained('run_abc', work, work)
+    (target, job), = launch.pool.leases()
+    assert (target, job['owner'], job['index']) == ('alvarez-pool-2g-1', 'run_abc', None)
+    assert job['id'] != before[old]['id'] and work_dir(launch.root, job) == work
+    assert (checkpoint / 'training_state.json').read_text() == '{"updates":100}'
+    assert not launch.trained('run_abc', work, work)
+    assert dict(launch.pool.leases()) == {target: job}
+    assert set(launch.kube.deployments) == {old, target}
+
+
+def test_pooled_sft_retries_if_target_disappears(tmp_path, monkeypatch):
+    launch = setup(tmp_path, '2,2')
+    launch.relay = MagicMock()
+    work = staged(launch)
+    old = launch.apply_deployment('run_abc', work)
+    pending_pod(launch, old)['metadata']['uid'] = 'replacement'
+    launch.pool.reconcile(deployment_manifest)
+    with monkeypatch.context() as patch:
+        patch.setattr(launch.pool, 'claim', lambda *args: None)
+        assert not launch.trained('run_abc', work, work)
+    assert not list(launch.pool.leases()) and len(launch.kube.deployments) == 2
+    launch.pool.reconcile(deployment_manifest)
+    assert not launch.trained('run_abc', work, work)
+    assert launch.pool.find('run_abc') == 'alvarez-pool-2g-1'
+    assert len(launch.kube.deployments) == 2
+
+
+@pytest.mark.parametrize('case', ['running', 'bound', 'starting', 'terminating', 'mismatch', 'stale', 'busy'])
+def test_pooled_sft_keeps_lease_without_safe_transfer(tmp_path, case):
+    launch = setup(tmp_path, '2,1' if case == 'mismatch' else '2,2')
+    launch.relay = MagicMock()
+    work = staged(launch)
+    slot = launch.apply_deployment('run_abc', work)
+    if case != 'running':
+        pod = pending_pod(launch, slot)
+        pod['metadata']['uid'] = 'replacement'
+        if case == 'bound': pod['spec']['nodeName'] = 'allocated'
+        if case == 'starting': pod['status']['containerStatuses'] = [{'restartCount': 1}]
+        if case == 'terminating': pod['metadata']['deletionTimestamp'] = 'now'
+        if case == 'stale': report(launch, 'alvarez-pool-2g-1', age=100)
+        if case == 'busy': launch.apply_deployment('run_other', staged(launch, 'run_other'))
+    before = dict(launch.pool.leases())
+    launch.pool.reconcile(deployment_manifest)
+    assert not launch.trained('run_abc', work, work)
+    assert dict(launch.pool.leases()) == before
+
+
+def test_preempted_eval_moves_to_finished_peers_slot(tmp_path):
+    launch = setup(tmp_path, '2,2')
+    eid = 'eval_pair'
+    a, b = [staged(launch, eid, i) for i in range(2)]
+    folder = a.parents[1]
+    (folder / 'spec.json').write_text('{"pods":"per-model"}')
+    first, second = [launch.apply_model_pod(eid, m) for m in (a, b)]
+    before = dict(launch.pool.leases())
+    report(launch, first, before[first]['id'])
+    replacement = pending_pod(launch, second)
+    replacement['metadata']['uid'] = 'replacement'
+    (b / 'ready.json').write_text('{"port":1234}')
+    evaluation = dict(eval_id=eid, model_versions=['v0', 'v1'], active_versions=['v1'])
+    launch.pool.reconcile(deployment_manifest)
+    launch.advance_serving(evaluation, folder)
+    # Finished peer has released its lease, but its worker hasn't recycled yet.
+    assert dict(launch.pool.leases()) == {second: before[second]}
+    report(launch, first)
+    launch.pool.reconcile(deployment_manifest)
+    with (launch.pool.directory / second / 'worker.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        launch.advance_serving(evaluation, folder)
+        assert dict(launch.pool.leases()) == {second: before[second]}
+        assert (b / 'ready.json').exists()
+    launch.advance_serving(evaluation, folder)
+    (slot, job), = launch.pool.leases()
+    assert (slot, job['owner'], job['index']) == (first, eid, 1)
+    assert job['id'] != before[second]['id'] and job['uid'] == before[first]['uid']
+    assert not (b / 'ready.json').exists()
+    assert set(launch.kube.deployments) == {first, second}
+    launch.cp.call.assert_not_called()
+    report(launch, first, job['id'])
+    (b / 'ready.json').write_text('{"port":4321}')
+    launch.healthy = MagicMock(return_value=True)
+    launch.advance_serving(evaluation, folder)
+    assert launch.cp.call.call_args.args[2]['endpoint'] == 'http://10.0.0.8:4321'
+
+
+def test_eval_recovers_if_idle_target_disappears_during_transfer(tmp_path, monkeypatch):
+    launch = setup(tmp_path, '2,2')
+    eid = 'eval_race'
+    work = staged(launch, eid, 0)
+    folder = work.parents[1]
+    (folder / 'spec.json').write_text('{"pods":"per-model"}')
+    old = launch.apply_model_pod(eid, work)
+    pending_pod(launch, old)['metadata']['uid'] = 'replacement'
+    launch.pool.reconcile(deployment_manifest)
+    evaluation = dict(eval_id=eid, model_versions=['v0'])
+    with monkeypatch.context() as patch:
+        patch.setattr(launch.pool, 'claim', lambda *args: None)
+        launch.advance_serving(evaluation, folder)
+    assert not list(launch.pool.leases()) and len(launch.kube.deployments) == 2
+    launch.pool.reconcile(deployment_manifest)
+    launch.advance_serving(evaluation, folder)
+    assert launch.pool.find(eid, 0) == 'alvarez-pool-2g-1'
+    assert len(launch.kube.deployments) == 2
+
+
+@pytest.mark.parametrize('case', ['loading', 'published', 'terminating', 'mismatch', 'stale'])
+def test_eval_pool_failover_keeps_original_lease(tmp_path, case):
+    launch = setup(tmp_path, '2,1' if case == 'mismatch' else '2,2')
+    eid = 'eval_x'
+    work = staged(launch, eid, 0)
+    folder = work.parents[1]
+    (folder / 'spec.json').write_text('{"pods":"per-model"}')
+    slot = launch.apply_model_pod(eid, work)
+    before = dict(launch.pool.leases())
+    evaluation = dict(eval_id=eid, model_versions=['v0'])
+    if case != 'loading':
+        pod = pending_pod(launch, slot)
+        pod['metadata']['uid'] = 'replacement'
+        if case == 'terminating': pod['metadata']['deletionTimestamp'] = 'now'
+        if case == 'published': evaluation['model_endpoints'] = {'v0': 'http://old'}
+        if case == 'stale': report(launch, 'alvarez-pool-2g-1', age=100)
+    launch.pool.reconcile(deployment_manifest)
+    launch.advance_serving(evaluation, folder)
+    assert dict(launch.pool.leases()) == before
+    if case == 'published':
+        assert launch.cp.call.call_args.args[2]['endpoint'] is None
+
+
 def test_pending_eval_moves_only_unbound_model_to_newly_idle_slot(tmp_path):
     launch = setup(tmp_path)
     slot, = launch.pool.desired
@@ -258,6 +402,204 @@ def test_pending_training_takeover_is_fenced(tmp_path, case):
         del launch.kube.pods[name]
         assert not launch.trained('run_abc', work, work)
         assert launch.pool.find('run_abc') == slot
+
+
+@pytest.mark.parametrize('fallback', [False, True])
+def test_rsi_student_pool_lease_restart_health_and_cleanup(tmp_path, fallback):
+    launch = setup(tmp_path)
+    slot, = launch.pool.desired
+    model = tmp_path / 'model'
+    model.mkdir()
+    (model / 'config.json').write_text('{}')
+    with (model / 'model.safetensors').open('wb') as f:
+        f.truncate(70_000_000_000)
+    launch.serving_model = lambda version: model
+    launch.snapshot_source = MagicMock()
+    launch.healthy = MagicMock(return_value=True)
+    row = dict(model_version='base', rsi_owner='rsi_' + '1'*16, requested_epoch=1, endpoint=None, error=None)
+    rows = [row]
+    def call(method, path, body=None):
+        if method == 'GET':
+            return rows
+        assert path == '/internal/v1/deployments/base/endpoint'
+        assert body['rsi_owner'] == row['rsi_owner']
+        row.update(body)
+    launch.cp.call.side_effect = call
+    if fallback:
+        report(launch, slot, age=90)
+    launch.tick_deployments()
+    work = launch.deployment_work('base')
+    owner = (work / 'pool-owner').read_text()
+    assert (work / 'rsi-owner').read_text() == row['rsi_owner']
+    if fallback:
+        (work / 'rsi-owner').unlink()  # in-flight deployment from the previous launcher
+        name = launch.deployment_pod_name('base')
+        pending_pod(launch, name)
+        assert not launch.pool.find(owner, 0)
+        report(launch, slot)
+        launch.tick_deployments()
+    assert launch.pool.find(owner, 0) == slot
+    assert list(launch.kube.deployments) == [slot]
+    assert not launch.serving_dirs() and not launch.active_dirs()
+    job = dict(launch.pool.leases())[slot]
+    assert work_dir(tmp_path, job).resolve() == work
+    (work / 'ready.json').write_text('{"port":4321}')
+    launch.tick_deployments()
+    assert not row['endpoint']  # no worker acknowledgement yet
+    report(launch, slot, job['id'])
+    launch.pool = PodPool(launch, '2', launch.pool.image, launch.pool.python)
+    launch.pool.reconcile(deployment_manifest)
+    launch.tick_deployments()
+    assert row['endpoint'] == 'http://10.0.0.8:4321'
+    launch.tick_deployments()
+    assert row['rsi_owner'] == 'rsi_' + '1'*16
+    launch.kube.pods[slot]['metadata']['uid'] = 'replacement'
+    launch.pool.reconcile(deployment_manifest)
+    launch.tick_deployments()
+    assert not row['endpoint'] and len(list(launch.pool.leases())) == 1
+    report(launch, slot, job['id'])
+    launch.tick_deployments()
+    assert row['endpoint']
+    rows.clear()
+    launch.tick_deployments()
+    assert not work.exists() and not launch.student_pool_work(owner).is_symlink()
+    assert not list(launch.pool.leases()) and list(launch.kube.deployments) == [slot]
+
+
+def test_rsi_failed_staging_keeps_ownership_without_slot(tmp_path):
+    launch = setup(tmp_path)
+    row = dict(model_version='base', rsi_owner='rsi_' + 'a'*16, requested_epoch=2, endpoint=None, error=None)
+    def call(method, path, body=None):
+        if method == 'GET':
+            return [row]
+        assert body['rsi_owner'] == row['rsi_owner']
+        row.update(body)
+    launch.cp.call.side_effect = call
+    launch.snapshot_source = MagicMock(side_effect=ValueError('staging error'))
+    for _ in range(3):
+        launch.tick_deployments()
+    launch.snapshot_source.assert_called_once()
+    assert 'staging error' in row['error'] and not list(launch.pool.leases())
+
+
+def stage_rl(launch):
+    model = launch.root / 'model'
+    model.mkdir()
+    (model / 'config.json').write_text('{"model_type":"qwen3_5_moe"}')
+    with (model / 'model.safetensors').open('wb') as f:
+        f.truncate(70_000_000_000)
+    run = dict(run_id='run_abc', algorithm='dr_grpo', base_model='base',
+               config=dict(rounds=2, route_replay=True, rollout_trace_sidecar=True))
+    folder = launch.runs_root / run['run_id']
+    folder.mkdir(parents=True)
+    (folder / 'run.json').write_text(json.dumps(run))
+    (folder / 'online.json').write_text(json.dumps(dict(round=0, resident=True,
+                                                        policy_version='base', policy_path=str(model))))
+    launch.healthy = MagicMock(return_value=True)
+    launch.agent.finished_rollouts.return_value = None
+    assert not launch.advance_online(run, folder)
+    return run, folder
+
+
+def test_rl_resident_pair_replay_restart_and_cancel(tmp_path):
+    launch = setup(tmp_path, '2,2')
+    run, folder = stage_rl(launch)
+    rid, serve = run['run_id'], folder / 'serve'
+    roll, train = launch.pool.find(rid, RL_ROLLOUT), launch.pool.find(rid, RL_TRAINER)
+    assert {roll, train} == set(launch.pool.desired) == set(launch.kube.deployments)
+    leases = dict(launch.pool.leases())
+    assert work_dir(tmp_path, leases[train]) == folder
+    assert work_dir(tmp_path, leases[roll]) == serve
+    spec = json.loads((serve / 'spec.json').read_text())
+    assert spec['route_dir'] == str(folder / 'routes') and spec['trace_dir'] == str(folder / 'traces')
+    assert '--enable-return-routed-experts' in spec['sglang_args']
+    (serve / 'current.json').write_bytes((serve / 'next.json').read_bytes())
+    (serve / 'ready.json').write_text('{"port":1234}')
+    launch.pool = PodPool(launch, '', launch.pool.image, launch.pool.python)
+    launch.pool.reconcile(deployment_manifest)
+    assert dict(launch.pool.leases()) == leases  # restart + shrink before first train spec
+    launch.advance_online(run, folder)
+    launch.healthy.assert_not_called()
+    report(launch, roll, leases[roll]['id'])
+    launch.advance_online(run, folder)
+    launch.healthy.assert_called_once_with('http://10.0.0.8:1234', (serve / 'token').read_text())
+    launch.agent.request_rollouts.assert_called_once()
+    (serve / 'FAILED').write_text('preempted')
+    launch.advance_online(run, folder)
+    updated = dict(launch.pool.leases())
+    assert updated[roll]['id'] != leases[roll]['id'] and updated[train] == leases[train]
+    assert launch.cp.call.call_args.args[2]['endpoint'] is None
+    (serve / 'ready.json').write_text('{"port":1234}')
+    launch.advance_online(run, folder)
+    assert launch.cp.call.call_args.args[2]['endpoint'] is None  # old acknowledgement
+    (folder / 'round-0' / 'FAILED').write_text('preempted')
+    launch.trained_resident(rid, folder, folder / 'round-0')
+    assert dict(launch.pool.leases())[train]['id'] != leases[train]['id']
+    launch.cp.call.return_value = {'status': 'CANCELED'}
+    launch.advance(folder)
+    assert not list(launch.pool.leases()) and set(launch.kube.deployments) == {roll, train}
+
+
+@pytest.mark.parametrize('role', [RL_ROLLOUT, RL_TRAINER])
+def test_rl_pending_takeover_only_when_unbound(tmp_path, role):
+    launch = setup(tmp_path, '2,2')
+    first, second = launch.pool.desired
+    report(launch, second, age=100)
+    if role == RL_ROLLOUT:
+        report(launch, first, age=100)
+    run, folder = stage_rl(launch)
+    rid = run['run_id']
+    if role == RL_TRAINER:
+        assert launch.pool.find(rid, RL_ROLLOUT) == first
+    name = launch.worker_name(rid) if role == RL_TRAINER else launch.resident_rollout_name(rid)
+    pod = pending_pod(launch, name)
+    pod['spec']['nodeName'] = 'already-allocated'
+    report(launch, second)
+    launch.advance_online(run, folder)
+    assert not launch.pool.find(rid, role) and name in launch.kube.deployments
+    pod['spec'].pop('nodeName')
+    launch.advance_online(run, folder)
+    assert launch.pool.find(rid, role) == second and name not in launch.kube.deployments
+    launch.advance_online(run, folder)
+    assert name not in launch.kube.deployments
+
+
+def test_rl_old_worker_cannot_take_over_pending_deployments(tmp_path):
+    launch = setup(tmp_path)
+    slot, = launch.pool.desired
+    launch.kube.pods[slot]['spec']['containers'][0]['command'][-1] = '/older/worker.py'
+    launch.pool.reconcile(deployment_manifest)
+    run, folder = stage_rl(launch)
+    rid = run['run_id']
+    names = {launch.worker_name(rid), launch.resident_rollout_name(rid)}
+    for name in names:
+        pending_pod(launch, name)
+    launch.advance_online(run, folder)
+    assert not list(launch.pool.leases()) and set(launch.kube.deployments) == names | {slot}
+
+
+def test_rl_worker_dispatch_and_recycle(tmp_path):
+    launch = setup(tmp_path, '2,2')
+    run, folder = stage_rl(launch)
+    rid = run['run_id']
+    slot = launch.pool.find(rid, RL_TRAINER)
+    (folder / 'worker.sh').write_text('touch "$0.started"\nexec sleep 60\n')
+    stop = threading.Event()
+    thread = threading.Thread(target=worker, args=(launch.pool.directory / slot, slot+'-uid', stop, .02, tmp_path/'beat'))
+    thread.start()
+    try:
+        assert wait_for(lambda: (folder / 'worker.sh.started').exists())
+        launch.stop_resident_rollout(rid, folder)
+        assert launch.pool.find(rid, RL_TRAINER) == slot and not launch.pool.find(rid, RL_ROLLOUT)
+        launch.pool.restart(slot)
+        thread.join(3)
+        assert not thread.is_alive() and launch.pool.find(rid, RL_TRAINER) == slot
+        (folder / 'DONE').touch()
+        launch.pool.reconcile(deployment_manifest)
+        assert not list(launch.pool.leases())
+    finally:
+        stop.set()
+        thread.join(3)
 
 
 def test_pool_worker_runs_staged_script_then_recycles(tmp_path):

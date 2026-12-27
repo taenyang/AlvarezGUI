@@ -175,7 +175,7 @@ tr.expanded > td { --table-bg: var(--surface-2); background: var(--table-bg); pa
 .card:hover { border-color: var(--border-strong); }
 .rsi-flow {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 6px;
   margin: 0 0 12px;
   padding: 0;
@@ -193,10 +193,22 @@ tr.expanded > td { --table-bg: var(--surface-2); background: var(--table-bg); pa
 .rsi-flow .done { border-color: var(--good); }
 .rsi-flow .done span { color: var(--good-text); }
 .rsi-flow [aria-current="step"] { border-color: var(--series-1); background: var(--wash); color: var(--series-1); }
+.rsi-audit { overflow-wrap: anywhere; }
+.rsi-audit .row { justify-content: space-between; }
+.rsi-audit progress { display: block; width: 100%; height: 10px; margin-block: 8px 14px; accent-color: var(--series-1); }
+.rsi-audit-counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(115px, 1fr)); gap: 8px; }
+.rsi-audit-counts > div { border-radius: 6px; background: var(--surface-2); padding: 12px; }
+.rsi-audit-counts strong { display: block; font-size: 21px; margin-top: 4px; }
+.rsi-audit-issues { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+.rsi-evidence { border-left: 3px solid var(--good); padding-left: 8px; margin: 8px 0; }
+.rsi-evidence.flagged { border-color: var(--serious); }
+.episode-dialog .review-frames { grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); }
+.review-frames figcaption > div { margin-top: 6px; }
 @media (max-width: 1180px) {
-  .rsi-flow { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .rsi-flow { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
-@media (max-width: 480px) {
+@media (max-width: 600px) {
+  .rsi-flow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .rsi-flow li { padding: 5px; font-size: 12px; }
   .rsi-flow span { font-size: 11px; }
 }

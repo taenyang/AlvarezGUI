@@ -193,7 +193,7 @@ def test_actual_cpu_mid_epoch_resume(tmp_path):
             SimpleNamespace(from_pretrained=Mock(return_value=model)), SimpleNamespace(from_pretrained=Mock()))), \
             patch('alvarezgui.policy_training._masked_batch', side_effect=batch), patch('alvarezgui.policy_training._checkpoint'):
             train('sft', 'unused-model', data, output, epochs=3, gradient_accumulation=2, learning_rate=.001,
-                  sft_plan=config, seed=42, shuffle=True, checkpoint_dir=root, resume_every_updates=1, on_step=callback)
+                  sft_plan=config, max_grad_norm=.1, seed=42, shuffle=True, checkpoint_dir=root, resume_every_updates=1, on_step=callback)
         return model.weight.detach().clone()
     expected, resumed = [], []
     weight = run(None, course(), expected)

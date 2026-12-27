@@ -4,6 +4,7 @@ checkpoint registration, retention and post-training evaluation. Standard librar
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -281,6 +282,8 @@ def rollout_metrics(rollouts: list[dict[str, Any]]) -> dict[str, float]:
     # Per-step sampling entropy from the model service; a collapse here precedes zero-variance groups.
     entropies = [step["model_output"]["entropy"] for rollout in scored for step in rollout.get("step_records") or []
                  if (step.get("model_output") or {}).get("entropy") is not None]
+    memory_steps = [s['model_output'] for r in scored for s in r.get('step_records') or []
+                    if (s.get('model_output') or {}).get('output_format') == 'thought-memory-action-v2']
     repeated_pairs = total_pairs = 0
     for rollout in scored:
         actions = [_bare_action(step) for step in rollout.get("step_records", []) if step.get("model_output")]
@@ -292,6 +295,8 @@ def rollout_metrics(rollouts: list[dict[str, Any]]) -> dict[str, float]:
         "rollout/reward_std": statistics.pstdev(r["reward_total"] for r in scored),
         "rollout/success_rate": sum(r["outcome"] == "success" for r in scored) / len(scored),
         "rollout/invalid_output_rate": sum(r["outcome"] == "invalid_output" for r in scored) / len(scored),
+        **({'rollout/flat_set_rate': sum(bool(o.get('memory_normalized')) for o in memory_steps) / len(memory_steps)}
+           if memory_steps else {}),
         "rollout/mean_steps": statistics.fmean(r["steps"] for r in scored),
         "rollout/zero_variance_groups": float(sum(len(set(v)) <= 1 for v in groups.values())),
         "rollout/errors": float(sum(r["outcome"] == "error" for r in rollouts)),
@@ -299,6 +304,34 @@ def rollout_metrics(rollouts: list[dict[str, Any]]) -> dict[str, float]:
         "rollout/adjacent_repeat_rate": repeated_pairs / total_pairs if total_pairs else 0.0,
         "rollout/stuck_episode_rate": sum(bool(stuck_steps(r)) for r in scored) / len(scored),
         **({"rollout/entropy": statistics.fmean(entropies)} if entropies else {}),
+    }
+
+
+def sampling_metrics(config: dict, rollouts: list[dict], rows: list[dict]) -> dict[str, float]:
+    """Measure actual logical slots, not retry attempts. Count trainable steps after row filtering."""
+    if not rollouts:
+        return {}
+    rewards: dict[str, set[float]] = {}
+    for r in rollouts:
+        group = rewards.setdefault(r['group_id'], set())
+        if r['outcome'] in SCORED_OUTCOMES:
+            # Match the refill policy: an invalid output alone does not make an all-failed group mixed.
+            group.add(max(0., r['reward_total']))
+    groups = len(rewards)
+    slots = len(rollouts)
+    attempts = sum(r.get('attempts', 1) for r in rollouts)
+    model_steps = sum(r['model_steps'] if 'model_steps' in r else r['steps'] for r in rollouts)
+    budget = groups * config.get('group_size', 4)
+    return {
+        'sampling/slots': slots,
+        'sampling/attempts': attempts,
+        'sampling/fixed_budget': budget,
+        'sampling/savings': 1 - slots / budget,
+        'sampling/mean_group_size': slots / groups,
+        'sampling/mixed_group_rate': sum(len(v) > 1 for v in rewards.values()) / groups,
+        'sampling/train_rows': len(rows),
+        'sampling/rows_per_attempt': len(rows) / attempts,
+        **({'sampling/train_step_rate': len(rows) / model_steps} if model_steps else {}),
     }
 
 
@@ -315,6 +348,60 @@ def _group_size(config: dict, history: dict, image: str) -> int:
     if not wins:
         return min(full, 4)
     return min(full, 2) if wins / total > 0.8 else full
+
+
+def _add_sampling_results(history: dict, rollouts: list[dict]) -> None:
+    # list_rollouts returns only the final attempt for each (round, group_id, seed).
+    for r in rollouts:
+        if r['outcome'] in SCORED_OUTCOMES:
+            counts = history.setdefault(_sampling_key(r['app_image']), [0, 0])
+            counts[0] += int(r['outcome'] == 'success')
+            counts[1] += 1
+
+
+def _validate_sampling_round(config: dict, number: int, history: dict, results: list[dict]) -> None:
+    """Do not enqueue a different budget if the control plane cannot reproduce a completed round."""
+    expected = {f'r{number}-t{i}': task['app_image'] for i, task in enumerate(round_tasks(config, number))}
+    seeds: dict[str, set[int]] = {group: set() for group in expected}
+    first = config.get('seed', 0) + 1000 * number
+    for row in results:
+        group, seed = row['group_id'], row['seed']
+        if (group not in expected or row['app_image'] != expected[group] or row['round'] != number
+                or row['outcome'] not in SCORED_OUTCOMES | {'error', 'canceled'} or seed in seeds[group]):
+            raise ValueError(f'round {number}: inconsistent or unfinished rollout history for {group}')
+        seeds[group].add(seed)
+    for group, image in expected.items():
+        size = _group_size(config, history, image)
+        count = len(seeds[group])
+        if (not count or count % size or count > size * (1 + config.get('mixed_group_resamples', 0))
+                or seeds[group] != set(range(first, first + count))):
+            raise ValueError(f'round {number}: incomplete rollout history for {group}')
+
+
+def _save_sampling(path: Path, history: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(history, sort_keys=True).encode()
+    # Keep the original JSON shape. A partial write or a valid JSON file missing keys must not
+    # silently change the next round's group sizes. A stale checksum simply triggers a rebuild.
+    for target, payload in ((path.with_suffix('.sha256'), hashlib.sha256(data).hexdigest().encode()), (path, data)):
+        tmp = target.with_suffix(target.suffix + '.tmp')
+        tmp.write_bytes(payload)
+        tmp.replace(target)
+
+
+def _read_sampling(path: Path) -> dict | None:
+    try:
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != path.with_suffix('.sha256').read_text().strip():
+            return None
+        counts = json.loads(data)
+    except (FileNotFoundError, ValueError):
+        return None
+    if not isinstance(counts, dict) or not all(
+            key and isinstance(pair, list) and len(pair) == 2 and all(type(n) is int for n in pair)
+            and 0 <= pair[0] <= pair[1] and pair[1] > 0 for key, pair in counts.items()):
+        return None
+    return counts
 
 
 class TrainingAgent:
@@ -384,18 +471,32 @@ class TrainingAgent:
         self.log(run["run_id"], f"merging {version} -> {target}")
         return target
 
-    def prune_checkpoints(self, run: dict[str, Any], keep: str) -> None:
-        """Best effort: a checkpoint that cannot be deleted stays listed and can be deleted by hand."""
+    def prune_checkpoints(self, run: dict[str, Any], keep: str, *, online_uri: str | None = None) -> None:
+        """During training only prune older sibling rounds; publication does the final sweep."""
         every = run["config"].get("checkpoint_every")
         try:
             versions = self.cp.call("GET", "/api/v1/catalog")["model_versions"]
         except OSError as exc:
             self.log(run["run_id"], f"checkpoint retention skipped: {exc}")
             return
+        if online_uri is not None:
+            # A registration conflict is safe to replay only if it points at this run's new weights.
+            if not any(m.get("run_id") == run["run_id"] and m["version"] == keep and m["status"] != "RETIRED"
+                       and m["checkpoint_uri"] == online_uri for m in versions):
+                self.log(run["run_id"], f"checkpoint retention skipped: cannot confirm {keep}")
+                return
+            prefix, _, latest = online_uri.rpartition("/round-")
+            if not prefix or not latest.isdigit():
+                return
         for model in versions:
             if (model.get("run_id") != run["run_id"] or model["version"] == keep or model["status"] == "RETIRED"
                     or checkpoint_retained(model["checkpoint_uri"], every)):
                 continue
+            if online_uri is not None:
+                parent, _, number = model["checkpoint_uri"].rpartition("/round-")
+                if (model.get("kind") != "checkpoint" or parent != prefix or not number.isdigit()
+                        or int(number) >= int(latest)):
+                    continue
             path = f"/api/v1/model-versions/{quote(model['version'], safe='')}"
             try:
                 self.cp.call("DELETE", path)
@@ -414,10 +515,10 @@ class TrainingAgent:
         tasks = config.get("eval_tasks")  # Never the training pool: train and evaluation sets stay apart.
         if not (config.get("eval_trials") and tasks):
             return None
+        versions = [config["eval_baseline"], version] if config.get("eval_baseline") else [version]
         return {
-            # eval_baseline pairs the trained model with its base in one request (RSI rounds compare on the
-            # same day); without it only the trained model runs.
-            "model_versions": [config["eval_baseline"], version] if config.get("eval_baseline") else [version],
+            "model_versions": versions,
+            **({"home_open_app_versions": versions} if config.get("eval_home_open_app") else {}),
             "tasks": tasks,
             "trials_per_task": config["eval_trials"],
             # Online RL evaluates at its rollout length. SFT has no rollouts: its config max_steps (default 3)
@@ -440,11 +541,30 @@ class TrainingAgent:
         self.log(run["run_id"], f"queued evaluation {evaluation['eval_id']} of {version}")
 
     def _sampling_history(self, run: dict, number: int) -> dict:
-        # Only read the previous round, even when recovering a partial enqueue or a skipped update.
+        # Never consult the current round: it may be partially enqueued or awaiting a refill.
         if not number or not run['config'].get('adaptive_group_size'):
             return {}
-        path = self.work_root / run['run_id'] / f'round-{number - 1}' / 'sampling.json'
-        return json.loads(path.read_text())
+        run_id, config = run['run_id'], run['config']
+        directory = self.work_root / run_id
+        history = {}
+        start = number
+        while start:
+            saved = _read_sampling(directory / f'round-{start - 1}' / 'sampling.json')
+            if saved is not None:
+                history = saved
+                break
+            start -= 1
+        for previous in range(start, number):
+            state = self.cp.call('GET', f'/internal/v1/training/runs/{run_id}/rollouts?round={previous}&history_only=true')
+            if state['status'] == 'CANCELED':
+                raise RunCanceled(run_id)
+            completed = state['tasks']
+            _validate_sampling_round(config, previous, history, completed)
+            _add_sampling_results(history, completed)
+            _save_sampling(directory / f'round-{previous}' / 'sampling.json', history)
+        if start < number:
+            self.log(run_id, f'round {number}: rebuilt sampling history from rounds {start}–{number - 1}')
+        return history
 
     def request_rollouts(self, run: dict[str, Any], round_number: int, policy_version: str) -> None:
         """Queue one round of rollout groups; task idempotency keys make a repeated request a no-op."""
@@ -535,16 +655,8 @@ class TrainingAgent:
             return None
         if run.get('config', {}).get('adaptive_group_size'):
             history = self._sampling_history(run, round_number)
-            for r in rollouts:
-                if r['outcome'] in SCORED_OUTCOMES:
-                    counts = history.setdefault(_sampling_key(r['app_image']), [0, 0])
-                    counts[0] += int(r['outcome'] == 'success')
-                    counts[1] += 1
-            path = self.work_root / run['run_id'] / f'round-{round_number}' / 'sampling.json'
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix('.tmp')
-            tmp.write_text(json.dumps(history, sort_keys=True))
-            tmp.replace(path)
+            _add_sampling_results(history, rollouts)
+            _save_sampling(self.work_root / run['run_id'] / f'round-{round_number}' / 'sampling.json', history)
         return rollouts
 
     def rows(self, run: dict[str, Any], round_number: int, rollouts: list[dict[str, Any]],

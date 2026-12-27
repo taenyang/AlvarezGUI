@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from alvarezgui.node_agent.osworld import _first_window
-from alvarezgui.node_agent.osworld_ready import painted, wait_for_paint, window_ready
+from alvarezgui.node_agent.osworld_ready import painted, reference_code_painted, wait_for_paint, window_ready
 
 
 class FirstPaintTest(unittest.TestCase):
@@ -46,6 +46,13 @@ class FirstPaintTest(unittest.TestCase):
         self.assertTrue(painted(toolbar))
         self.assertFalse(painted(toolbar, settings=True))
         self.assertTrue(painted(body, settings=True))
+        # Under contention the upper half can remain unchanged for several samples.
+        partial = body.copy()
+        ImageDraw.Draw(partial).rectangle((150, 120, 440, 240), fill=128)
+        self.assertTrue(painted(partial, settings=True))
+        self.assertFalse(reference_code_painted(partial, settings=True))
+        self.assertTrue(reference_code_painted(body, settings=True))
+        self.assertTrue(reference_code_painted(toolbar, settings=False))
         listing = '0xff 0 code.Code host Settings - Visual Studio Code'
         with patch('subprocess.check_output', side_effect=[subprocess.CalledProcessError(1, 'wmctrl')] + [listing]*9), \
                 patch('PIL.ImageGrab.grab', side_effect=[toolbar]*4 + [body, body, body, body, body]) as grab, \

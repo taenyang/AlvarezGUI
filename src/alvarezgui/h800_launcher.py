@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import fcntl
 import hashlib
 import json
 import logging
@@ -33,8 +34,8 @@ from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlparse
 from urllib.request import Request, urlopen
 
-from alvarezgui.h800_pool import PodPool
-from alvarezgui.training_agent import ControlPlane, TrainingAgent, rollout_metrics, train_options
+from alvarezgui.h800_pool import RL_ROLLOUT, RL_TRAINER, PodPool
+from alvarezgui.training_agent import ControlPlane, TrainingAgent, rollout_metrics, sampling_metrics, train_options
 
 log = logging.getLogger("alvarezgui.h800_launcher")
 # Deployment settings come from var/platform.env (the systemd EnvironmentFile); defaults are this deployment's.
@@ -383,10 +384,7 @@ class H800Launcher:
         self.cluster_pending: str | None = None
         _, self.kubectl, self.template_name = self.clusters[self.cluster_names().index(self.cluster)]
         self.serving_root = root / "alvarez-serving"
-        # Versions online here serve their own trials, so an evaluation of them needs no pod of its own.
         self.deployment_root = root / "alvarez-deployments"
-        self.resident_versions: set[str] = set()
-        self.dedicated_evaluations: set[str] = set()
         self.node_id, self.source_dir = node_id, source_dir
         self.poll_seconds = poll_seconds
         self._template: dict[str, Any] | None = None
@@ -413,7 +411,7 @@ class H800Launcher:
         if type(wanted) is not int or not 1 <= wanted <= len(names) or names[wanted - 1] == self.cluster:
             self.cluster_pending = None
             return
-        if self.active_dirs() or self.serving_dirs():
+        if self.active_dirs() or self.serving_dirs() or any((w / 'pool-owner').exists() for w in self.deployment_dirs().values()):
             self.cluster_pending = names[wanted - 1]
             return
         self.pool.reconcile(deployment_manifest, drain=True)
@@ -464,14 +462,15 @@ class H800Launcher:
         selector = f'gpu-be-label={name},alvarez-run={owner}'
         return json.loads(self.kube('get', 'pods', '-l', selector, '-o', 'json'))['items']
 
-    def take_pending(self, owner: str, name: str, work: Path, index: int | None = None) -> str | None:
+    def take_pending(self, owner: str, name: str, work: Path, index: int | None = None, *,
+                     pool_owner: str | None = None, cards: int | None = None) -> str | None:
         """Move an unscheduled, dedicated workload to a newly idle slot, never run two copies."""
         if not self.pool.pods:
             return None
-        cards = self._spec_cards(work)
-        leased = {slot for slot, _ in self.pool.leases()}
-        if not any(size == cards and slot not in leased and self.pool._ready(slot, None)
-                   for slot, size in self.pool.desired.items()):
+        cards = cards or self._spec_cards(work)
+        trainer = owner.startswith('run_') and index == RL_TRAINER
+        script = work / ('worker.sh' if trainer else 'pod.sh')
+        if not any(self.pool.available(pool_owner or owner, index, cards)):
             return None
         selector = f'gpu-be-label={name},alvarez-run={owner}'
         pods = self.dedicated_pods(name, owner)
@@ -481,7 +480,7 @@ class H800Launcher:
         # Pending also covers image pull, mounts and init containers on an allocated node.
         if (pod['status'].get('phase') != 'Pending' or pod['spec'].get('nodeName')
                 or pod['metadata'].get('deletionTimestamp') or pod['status'].get('containerStatuses')
-                or pod['spec']['containers'][0].get('command') != ['/bin/bash', str(work / 'pod.sh')]):
+                or pod['spec']['containers'][0].get('command') != ['/bin/bash', str(script)]):
             return None
         # An assignment can race the check. Foreground deletion fences the old ReplicaSet
         # and its children before publishing a lease. On timeout the next tick reconciles.
@@ -490,9 +489,11 @@ class H800Launcher:
             return None
         if any((work / marker).exists() for marker in ('COMPLETE', 'FAILED', 'DONE')):
             return None
-        if index is not None:
+        if index is not None and not trainer:
             (work / 'ready.json').unlink(missing_ok=True)
-        slot = self.pool.claim(owner, index, cards, work)
+        if pool_owner:
+            work = self.student_pool_work(pool_owner)
+        slot = self.pool.claim(pool_owner or owner, index, cards, work)
         log.info('pending %s: reassigned to %s', name, slot or 'next scheduling tick')
         return slot
 
@@ -546,8 +547,7 @@ class H800Launcher:
             # Existing leases remain authoritative even if Kubernetes is temporarily unavailable.
             self.pool.pods.clear()
             log.exception('pool sync failed; new jobs will use dedicated deployments')
-        # First: a run's rollout round or an evaluation may be served by a resident deployment, which
-        # this tick learns about before deciding whether a pod of its own is needed.
+        # Public deployments and RSI students are independent of run/evaluation services.
         try:
             self.tick_deployments()
         except Exception:
@@ -623,6 +623,14 @@ class H800Launcher:
                     spec["cards"] = tensor_parallel_size(adapter)
                     self.agent.log(run["run_id"], f"continuing LoRA {run['continuation_adapter']['version']} "
                                                   f"from {run['base_model']}")
+            if run['config'].get('output_format') == 'thought-memory-action-v2':
+                # Match AutoProcessor.from_pretrained(training_path), including continued LoRA.
+                from tokenizers import Tokenizer
+                from alvarezgui.policy_training import check_memory_target
+
+                tokenizer = Tokenizer.from_file(str(Path(spec.get('continuation_adapter', base)) / 'tokenizer.json'))
+                for row in rows:
+                    check_memory_target(row, tokenizer)
             spec["checkpoint_dir"] = str(run_dir / "resume")
             spec["resume_every_updates"] = run["config"].get("resume_every_updates")
         self.write_pod(run_dir, run_dir, spec)
@@ -642,7 +650,7 @@ class H800Launcher:
                 raise ValueError('route_replay requires SGLang serving')
         state = {"round": 0, "policy_version": run["base_model"], "policy_path": str(base), "step_offset": 0,
                  "metrics": {}, "source_sha256": self.snapshot_source(run_dir), "resident": True}
-        (run_dir / "online.json").write_text(json.dumps(state, indent=2))
+        self.save_online_state(run_dir, state)
         self.agent.log(run["run_id"], f"online {run['algorithm']}: {run['config']['rounds']} rounds, "
                                       f"sampling and training on H800; base {base}")
 
@@ -728,8 +736,12 @@ class H800Launcher:
             return True
         if (work / "FAILED").exists():
             self.fail(run_id, run_dir, "H800 training failed: " + (work / "FAILED").read_text()[-1500:])
-        elif self.pool.find(run_id):
-            return False  # The pool Deployment resumes the same lease after preemption.
+        elif slot := self.pool.find(run_id):
+            if work == run_dir:
+                target = self.move_pending_lease(slot, run_id, work)
+                if target and target != slot:
+                    self.agent.log(run_id, f'pending training moved from {slot} to {target}')
+            return False
         elif not self.kube("get", "deployment", "-l", f"alvarez-run={run_id}", "-o", "name").strip():
             # A deleted controller can still have terminating children. Never start a second writer.
             if work == run_dir and self.pool.pods and self.dedicated_pods(self.deployment_name(run_id), run_id):
@@ -745,17 +757,41 @@ class H800Launcher:
         return self.deployment_name(run_id) + "-w"
 
     def ensure_worker(self, run_id: str, run_dir: Path) -> None:
-        """Keep the run's resident training worker deployed (created on first use, recreated if lost)."""
-        name = self.worker_name(run_id)
-        if self.kube("get", "deployment", name, "--ignore-not-found", "-o", "name").strip():
-            return
-        script = run_dir / "worker.sh"
-        script.write_text(WORKER_POD_SCRIPT.format(run=run_dir, root=self.root, src=run_dir / "src"))
-        # Every round trains a LoRA on the same base, so the base's size fixes the cards for the whole run.
-        cards = tensor_parallel_size(json.loads((run_dir / "online.json").read_text())["policy_path"])
-        self.kube("apply", "-f", "-", stdin=json.dumps(
-            deployment_manifest(self.template(), name, run_id, script, WORKER_PROBES, cards=cards)))
-        self.agent.log(run_id, f"created resident training worker {name} ({cards} card(s))")
+        self.ensure_resident(run_id, run_dir, RL_TRAINER)
+
+    def ensure_resident(self, run_id: str, work: Path, role: int) -> str | None:
+        """Keep one exclusive lease or one dedicated Deployment per role, never both."""
+        slot = self.pool.find(run_id, role)
+        if slot:
+            return slot  # The lease survives preemption, pool resizing and launcher restarts.
+        trainer = role == RL_TRAINER
+        label = 'training worker' if trainer else 'sglang rollout service'
+        name = self.worker_name(run_id) if trainer else self.resident_rollout_name(run_id)
+        exists = self.kube('get', 'deployment', name, '--ignore-not-found', '-o', 'name').strip()
+        if exists and not self.pool.pods:
+            return None
+        cards = (tensor_parallel_size(json.loads((work / 'online.json').read_text())['policy_path'])
+                 if trainer else self._spec_cards(work))
+        if exists:
+            slot = self.take_pending(run_id, name, work, role, cards=cards)
+        else:
+            # A foreground deletion can time out while the old Pod is still terminating.
+            if self.pool.pods and self.dedicated_pods(name, run_id):
+                return None
+            if trainer:
+                (work / 'worker.sh').write_text(WORKER_POD_SCRIPT.format(run=work, root=self.root, src=work / 'src'))
+            else:
+                (work / 'ready.json').unlink(missing_ok=True)
+            slot = self.pool.claim(run_id, role, cards, work)
+            if not slot:
+                script = work / ('worker.sh' if trainer else 'pod.sh')
+                probes = WORKER_PROBES if trainer else rollout_probes(work)
+                self.kube('apply', '-f', '-', stdin=json.dumps(
+                    deployment_manifest(self.template(), name, run_id, script, probes, cards=cards)))
+                self.agent.log(run_id, f'created resident {label} {name} ({cards} card(s))')
+        if slot:
+            self.agent.log(run_id, f'assigned resident {label} to H800 pool slot {slot}')
+        return slot
 
     def restarts(self, name: str) -> int:
         """Container restarts of the deployment's live pod (kubelet's liveness/crash restarts)."""
@@ -763,15 +799,20 @@ class H800Launcher:
         return max((status.get("restartCount", 0) for pod in pods if not pod["metadata"].get("deletionTimestamp")
                     for status in pod["status"].get("containerStatuses", [])), default=0)
 
-    def restart_online_pod(self, run_id: str, work: Path, name: str, what: str) -> None:
+    def restart_online_pod(self, run_id: str, work: Path, name: str, what: str,
+                           role: int | None = None) -> None:
         """Replace a failed online-RL pod; logs stay on CFS and there is deliberately no retry cap."""
         failure = work / "FAILED"
         message = failure.read_text(errors="replace").strip() if failure.exists() else ""
         reason = message.splitlines()[-1][-500:] if message else "no failure detail"
         self.agent.log(run_id, f"{what} failed ({reason}); replacing its pod")
+        slot = self.pool.find(run_id, role) if role is not None else None
+        if slot:
+            self.pool.restart(slot)
         failure.unlink(missing_ok=True)  # The old pod scripts also gate on this marker.
         (work / "ready.json").unlink(missing_ok=True)
-        self.kube("delete", "pods", "-l", f"gpu-be-label={name}", "--ignore-not-found", "--wait=false")
+        if not slot:
+            self.kube("delete", "pods", "-l", f"gpu-be-label={name}", "--ignore-not-found", "--wait=false")
 
     def trained_resident(self, run_id: str, run_dir: Path, work: Path) -> bool:
         """Like ``trained`` for the resident worker, which stays up for the next round."""
@@ -782,10 +823,17 @@ class H800Launcher:
             if (work / 'REPLAY_ERROR').is_file():
                 self.fail(run_id, run_dir, f"{work.name}: " + (work / 'REPLAY_ERROR').read_text()[:400])
                 return False
-            self.restart_online_pod(run_id, work, self.worker_name(run_id), f"{work.name} training worker")
+            self.restart_online_pod(run_id, work, self.worker_name(run_id), f"{work.name} training worker", RL_TRAINER)
             return False
         self.ensure_worker(run_id, run_dir)
         return False
+
+    @staticmethod
+    def save_online_state(run_dir: Path, state: dict[str, Any]) -> None:
+        """Atomically advance the resume pointer, including on rounds without an update."""
+        pending = run_dir / "online.json.tmp"
+        pending.write_text(json.dumps(state, indent=2))
+        pending.replace(run_dir / "online.json")
 
     def advance_online(self, run: dict[str, Any], run_dir: Path) -> bool:
         """One step of a per-round state machine kept in online.json, so a restarted launcher resumes.
@@ -805,15 +853,19 @@ class H800Launcher:
             return False
         work = run_dir / f"round-{number}"
         work.mkdir(parents=True, exist_ok=True)
-        # The resident trainer idles between rounds anyway, so start it with the first rollout service:
-        # its CFS weight load then overlaps sampling instead of sitting in the critical path afterwards.
-        if state.get("resident") and number == 0:
-            self.ensure_worker(run_id, run_dir)
         if not (work / "spec.json").exists():
+            # If only one slot is free, give it to sampling: training needs its results first.
+            ready = self.rollout_service_ready(run, state, work)
+            if state.get('resident') and number == 0 and not (run_dir / 'DONE').exists():
+                self.ensure_worker(run_id, run_dir)
+            if not ready:
+                return False  # Queued and running rollouts wait for the replacement pod.
             if not (work / "REQUESTED").exists():
-                if not self.rollout_service_ready(run, state, work):
-                    return False
-                backend = self.rollout_backend(state["policy_version"], work)
+                # A resident service may still need the previous full checkpoint on restart until
+                # it acknowledges the swap. Only prune once both online.json and serving have moved.
+                if number > 1 and state.get("checkpoint_uri"):
+                    self.agent.prune_checkpoints(run, state["policy_version"], online_uri=state["checkpoint_uri"])
+                backend = self.rollout_backend(work)
                 self.agent.log(run_id, f"round {number}: {run['algorithm']} sampling with {state['policy_version']}")
                 self.agent.request_rollouts(run, number, state["policy_version"])
                 # A published endpoint can change while the launcher waits or restarts.
@@ -821,8 +873,6 @@ class H800Launcher:
                 pending.write_text(json.dumps({"version": state["policy_version"], "backend": backend}))
                 pending.replace(work / "REQUESTED")
                 return False
-            if not self.rollout_service_ready(run, state, work):
-                return False  # Queued and running rollouts wait for the replacement pod.
             rollouts = self.agent.finished_rollouts(run, number)
             if rollouts is None:
                 return False
@@ -831,13 +881,14 @@ class H800Launcher:
             backend = json.loads(requested).get("backend") if requested.startswith("{") else None
             self.stop_rollout_service(run_id, work)
             summary = rollout_metrics(rollouts)
-            self.agent.metrics(run_id, number, summary)
             rows = self.agent.rows(run, number, rollouts, policy_path=state["policy_path"])  # Screenshots land in this round's CFS directory.
+            summary.update(sampling_metrics(config, rollouts, rows))
+            self.agent.metrics(run_id, number, summary)
             if not rows:
                 self.agent.log(run_id, f"round {number}: no group had reward variance; policy unchanged")
                 skipped = state["metrics"].get("skipped_rounds", 0) + 1
                 state.update(round=number + 1, metrics={**summary, "skipped_rounds": skipped})
-                state_path.write_text(json.dumps(state, indent=2))
+                self.save_online_state(run_dir, state)
                 return True
             if config.get('rollout_trace_sidecar'):
                 from alvarezgui.route_replay import RouteReplayError, attach_traces
@@ -873,7 +924,7 @@ class H800Launcher:
         version = self.agent.register(run, output, metrics, f"r{number}")
         state.update(round=number + 1, policy_version=version, policy_path=str(output), checkpoint_uri=uri,
                      step_offset=state["step_offset"] + metrics["step_count"], metrics=metrics)
-        state_path.write_text(json.dumps(state, indent=2))
+        self.save_online_state(run_dir, state)
         return True
 
     # --- H800 rollout serving -------------------------------------------------------
@@ -890,14 +941,9 @@ class H800Launcher:
             return merged, merged
         return state["policy_path"], None
 
-    def rollout_backend(self, version: str, work: Path) -> str | None:
-        """Use the serving spec, not the training checkpoint (a LoRA may be served merged)."""
-        if version in self.resident_versions:
-            path = self.deployment_work(version) / "spec.json"
-            if not path.is_file():
-                return None
-            entry = json.loads(path.read_text())["models"].get(version)
-            return entry.get("backend") if isinstance(entry, dict) else None
+    @staticmethod
+    def rollout_backend(work: Path) -> str | None:
+        """Only this run's service can supply its sampling backend."""
         for directory in (work, work.parent):  # Per-round fallback first, then the run's resident service.
             path = directory / "serve" / "spec.json"
             if path.is_file():
@@ -916,11 +962,9 @@ class H800Launcher:
         """Start, watch and publish this round's H800 policy service; True while it answers."""
         config = run.get('config', {})
         if config.get('route_replay') or config.get('rollout_trace_sidecar'):
-            if state['policy_version'] in self.resident_versions or not sglang_servable(self.rollout_weights_for(state)[0]):
+            if not sglang_servable(self.rollout_weights_for(state)[0]):
                 self.fail(run['run_id'], work.parent, 'route_replay requires a run-scoped SGLang service')
                 return False
-        if state["policy_version"] in self.resident_versions:
-            return True  # 上线到 H800: this version's own pod answers the round's rollouts.
         if state.get("resident"):
             weights, _ = self.rollout_weights_for(state)
             if sglang_servable(weights):
@@ -1006,17 +1050,14 @@ class H800Launcher:
                 spec["sglang_args"] = ["--tp-size", str(cards)]
             self._configure_replay(run, work, spec)
             (serve / "spec.json").write_text(json.dumps(spec, indent=2))
-            self.apply_resident_rollout(run_id, name, serve)
-            self.agent.log(run_id, f"{work.name}: created resident sglang rollout service {name} for {wanted['version']}")
+            self.ensure_resident(run_id, serve, RL_ROLLOUT)
             return False
         if (serve / "FAILED").exists():
             self.cp.call("PUT", f"/internal/v1/training/runs/{run_id}/model-endpoint",
                          {"endpoint": None, "token": None})
-            self.restart_online_pod(run_id, serve, name, f"{work.name} resident rollout service")
+            self.restart_online_pod(run_id, serve, name, f"{work.name} resident rollout service", RL_ROLLOUT)
             return False
-        if not self.kube("get", "deployment", name, "--ignore-not-found", "-o", "name").strip():
-            self.agent.log(run_id, f"{work.name}: recreated missing resident rollout service {name}")
-            self.apply_resident_rollout(run_id, name, serve)
+        slot = self.ensure_resident(run_id, serve, RL_ROLLOUT)
         if not (serve / "next.json").exists() or json.loads((serve / "next.json").read_text()) != wanted:
             pending = serve / "next.json.tmp"
             pending.write_text(json.dumps(wanted))
@@ -1030,7 +1071,8 @@ class H800Launcher:
             # A restarted container reloads current.json's path, so only copies it has swapped off may go.
             self.delete_merged_copies(run_dir, keep=current["path"])
         token = (serve / "token").read_text().strip()
-        endpoint = self.serving_endpoint(f"gpu-be-label={name}", serve)
+        endpoint = (self.pool.endpoint(slot, serve, restart_limit=None) if slot else
+                    self.serving_endpoint(f"gpu-be-label={name}", serve))
         # Publish only once it serves this round's policy: rollouts must never sample the previous one.
         target = (endpoint if current == wanted and endpoint is not None and self.healthy(endpoint, token)
                   else None)
@@ -1052,17 +1094,12 @@ class H800Launcher:
         if copies:
             (run_dir / "serve" / "merged-copies.json").write_text(json.dumps([path for path in copies if path == keep]))
 
-    def apply_resident_rollout(self, run_id: str, name: str, serve: Path) -> None:
-        (serve / "ready.json").unlink(missing_ok=True)  # The new pod announces its own port.
-        self.kube("apply", "-f", "-", stdin=json.dumps(deployment_manifest(
-            self.template(), name, run_id, serve / "pod.sh", rollout_probes(serve),
-            cards=self._spec_cards(serve))))
-
     def stop_resident_rollout(self, run_id: str, run_dir: Path) -> None:
         """Remove the run's resident rollout service (fallback rounds start fresh from round state)."""
         serve = run_dir / "serve"
         if not (serve / "spec.json").exists():
             return
+        self.pool.release(run_id, RL_ROLLOUT)
         self.kube("delete", "deployment", self.resident_rollout_name(run_id), "--ignore-not-found", "--wait=false")
         for name in ("spec.json", "next.json", "current.json", "ready.json", "token"):
             (serve / name).unlink(missing_ok=True)
@@ -1130,12 +1167,13 @@ class H800Launcher:
     def fail(self, run_id: str, run_dir: Path, message: str) -> None:
         self.delete_deployment(run_id)
         self.agent.log(run_id, message)
-        self.agent.finish(run_id, False, {"error": message[:500], "accelerator": "h800"}, None)
+        # Keep the exception type and message at the end of long tracebacks.
+        error = message if len(message) <= 500 else message[:80] + '…' + message.rstrip()[-419:]
+        self.agent.finish(run_id, False, {"error": error, "accelerator": "h800"}, None)
         (run_dir / "DONE").write_text("failed\n")
 
     # --- resident H800 deployments ----------------------------------------------------
-    # A version the console put online on H800: one pod serves it until withdrawn, and evaluations of
-    # that version and its rollout rounds reuse its endpoint instead of deploying their own pod.
+    # Only unowned (public) deployments and RSI student deployments live here.
 
     def deployment_dirs(self) -> dict[str, Path]:
         if not self.deployment_root.is_dir():
@@ -1149,10 +1187,30 @@ class H800Launcher:
     def deployment_work(self, version: str) -> Path:
         return self.deployment_root / quote(version, safe="")
 
-    def start_deployment(self, version: str) -> None:
+    def student_pool_work(self, owner: str) -> Path:
+        # Use the running workers' inference layout. No root spec.json: this is NOT an evaluation.
+        if not re.fullmatch(r'eval_rsi_[0-9a-f]{16}_[0-9a-f]{16}', owner):
+            raise ValueError('invalid temporary student lease')
+        return self.serving_root / owner / 'models' / '0'
+
+    def release_student(self, work: Path) -> None:
+        marker = work / 'pool-owner'
+        if not marker.is_file():
+            return
+        owner = marker.read_text()
+        link = self.student_pool_work(owner)
+        self.pool.release(owner, 0)
+        if link.is_symlink() and link.resolve() == work.resolve():
+            link.unlink()
+            link.parent.rmdir()
+            link.parents[1].rmdir()
+
+    def start_deployment(self, version: str, rsi_owner: str | None = None) -> None:
         work = self.deployment_work(version)
         work.mkdir(parents=True)
         try:
+            if rsi_owner is not None:
+                (work / 'rsi-owner').write_text(rsi_owner)
             self.snapshot_source(work)  # The pod reads this code over CFS, like a run's pod does.
             path = self.serving_model(version)
             entry = {"path": str(path), "backend": "sglang" if sglang_servable(path) else "hf"}
@@ -1171,6 +1229,15 @@ class H800Launcher:
                 if entry["backend"] == "sglang":
                     spec["sglang_args"] = ["--tp-size", str(cards)]
             (work / "spec.json").write_text(json.dumps(spec, indent=2))
+            if rsi_owner:
+                # A unique directory per request fences stale leases on withdrawal/resume.
+                owner = f'eval_{rsi_owner}_{secrets.token_hex(8)}'
+                link = self.student_pool_work(owner)
+                (work / 'pool-owner').write_text(owner)
+                link.parent.mkdir(parents=True)
+                link.symlink_to(work.resolve(), target_is_directory=True)
+                if self.pool.claim(owner, 0, cards, link):
+                    return
             self.apply_deployment_pod(version, work, cards)
         except Exception as exc:
             log.exception("deployment %s: staging failed", version)
@@ -1185,58 +1252,82 @@ class H800Launcher:
         self.kube("apply", "-f", "-", stdin=json.dumps(deployment_manifest(
             self.template(), name, name, work / "pod.sh", rollout_probes(work), cards=cards)))
 
-    def report_deployment(self, version: str, endpoint: str | None, error: str | None = None) -> None:
+    def report_deployment(self, row: dict, endpoint: str | None, error: str | None = None) -> None:
+        version = row['model_version']
         token = self.deployment_work(version) / "token"
         self._ignore_missing("PUT", f"/internal/v1/deployments/{quote(version, safe='')}/endpoint", {
-            "endpoint": endpoint, "error": error,
+            "endpoint": endpoint, "error": error, "rsi_owner": row.get('rsi_owner'),
             "token": (token.read_text().strip() if endpoint is not None and token.exists() else None)})
         log.info("deployment %s: %s", version, endpoint or ("failed: " + (error or "")[:200]))
 
     def advance_deployment(self, row: dict[str, Any], work: Path) -> None:
         version, name = row["model_version"], self.deployment_pod_name(row["model_version"])
         if (work / "FAILED").exists():
+            self.release_student(work)
             # Report once and keep the pod gone; asking again from the console starts a fresh one.
             if not row["error"]:
-                self.report_deployment(version, None, (work / "FAILED").read_text()[-1500:])
+                self.report_deployment(row, None, (work / "FAILED").read_text()[-1500:])
                 self.kube("delete", "deployment", name, "--ignore-not-found", "--wait=false")
             return
         if not (work / "spec.json").exists():
             return  # Staging was interrupted: the next tick starts it again.
-        if not self.kube("get", "deployment", name, "--ignore-not-found", "-o", "name").strip():
-            self.apply_deployment_pod(version, work, self._spec_cards(work))
-            log.info("deployment %s: recreated missing pod %s", version, name)
-            return
-        if self.restarts(name) > MAX_CONTAINER_RESTARTS:
-            (work / "FAILED").write_text(
-                f"H800 model service restarted more than {MAX_CONTAINER_RESTARTS} times; see {work}/run.log\n")
-            return
+        marker = work / 'pool-owner'
+        owner = marker.read_text() if marker.is_file() else None
+        slot = self.pool.find(owner, 0) if owner else None
+        if owner and not slot and not row['endpoint']:
+            slot = self.take_pending(name, name, work, 0, pool_owner=owner)
+        if slot:
+            try:
+                endpoint = self.pool.endpoint(slot, work, MAX_CONTAINER_RESTARTS)
+            except RuntimeError as exc:
+                (work / 'FAILED').write_text(str(exc))
+                return
+        elif not self.kube("get", "deployment", name, "--ignore-not-found", "-o", "name").strip():
+            if owner and self.dedicated_pods(name, name):
+                return  # Wait until a terminating replica can no longer write to this directory.
+            cards = self._spec_cards(work)
+            if not owner or not self.pool.claim(owner, 0, cards, self.student_pool_work(owner)):
+                self.apply_deployment_pod(version, work, cards)
+            endpoint = None
+        else:
+            if self.restarts(name) > MAX_CONTAINER_RESTARTS:
+                (work / "FAILED").write_text(
+                    f"H800 model service restarted more than {MAX_CONTAINER_RESTARTS} times; see {work}/run.log\n")
+                return
+            endpoint = self.serving_endpoint(f"gpu-be-label={name}", work)
         token = (work / "token").read_text().strip()
-        endpoint = self.serving_endpoint(f"gpu-be-label={name}", work)
         target = endpoint if endpoint is not None and self.healthy(endpoint, token) else None
         # A pending pod says nothing: the console shows 部署中 while requested. Only changes are sent.
         if target != row["endpoint"]:
-            self.report_deployment(version, target)
+            self.report_deployment(row, target)
 
     def stop_deployment(self, version: str, work: Path) -> None:
+        self.release_student(work)
         self.kube("delete", "deployment", self.deployment_pod_name(version), "--ignore-not-found", "--wait=false")
         shutil.rmtree(work, ignore_errors=True)  # Including a merged adapter copy it made.
         log.info("deployment %s: withdrawn; pod deleted", version)
 
     def tick_deployments(self) -> None:
         rows = {row["model_version"]: row for row in self.cp.call("GET", "/internal/v1/deployments/h800")}
-        # Versions answering from a resident deployment serve their own trials, so an evaluation of them
-        # needs no pod and a rollout round of them needs no per-round service. Only published (healthy)
-        # ones count: before that, trials would queue with nothing to claim them.
-        self.resident_versions = {row["model_version"] for row in rows.values() if row["endpoint"]}
-        self.dedicated_evaluations = {v for v, row in rows.items() if row.get('eval_memory_compat') is not None}
         for version, work in self.deployment_dirs().items():
             try:
                 if version not in rows:
                     self.stop_deployment(version, work)
                     continue
-                requested = work / "requested.json"
-                if requested.exists() and rows[version]["requested_epoch"] > json.loads(requested.read_text()):
-                    self.stop_deployment(version, work)  # Asked again: a fresh pod replaces this one.
+                requested = work / 'requested.json'
+                # pool-owner is a lease marker, removed on failure. Keep service
+                # ownership independent of that lease, including while reporting errors.
+                owner_file = work / 'rsi-owner'
+                owner = owner_file.read_text() if owner_file.is_file() else None
+                if not owner_file.exists() and (work / 'pool-owner').is_file():
+                    # Upgrade an in-flight student staged before explicit ownership.
+                    lease = (work / 'pool-owner').read_text()
+                    self.student_pool_work(lease)  # validate the legacy lease format
+                    owner = lease.removeprefix('eval_').rsplit('_', 1)[0]
+                    owner_file.write_text(owner)
+                if (owner != rows[version].get('rsi_owner') or not requested.exists()
+                        or rows[version]['requested_epoch'] != json.loads(requested.read_text())):
+                    self.stop_deployment(version, work)  # Never adopt a previous owner's endpoint.
                     continue
                 self.advance_deployment(rows[version], work)
             except Exception:
@@ -1244,7 +1335,7 @@ class H800Launcher:
         for version, row in rows.items():
             work = self.deployment_work(version)
             if not work.exists():
-                self.start_deployment(version)
+                self.start_deployment(version, row.get("rsi_owner"))
                 if work.is_dir():
                     (work / "requested.json").write_text(json.dumps(row["requested_epoch"]))
 
@@ -1397,6 +1488,66 @@ class H800Launcher:
             cards=self._spec_cards(work))))
         return name
 
+    def _evaluation_protocol(self, evaluation: dict[str, Any], path: Path) -> dict[str, str]:
+        """A bare base in a paired evaluation uses the trained arm's wire format, not action-v1.
+
+        Consider all requested arms, even if only the base is left on an infrastructure retry.
+        Never reinterpret a trained model's own memory profile.
+        """
+        forced = evaluation.get('output_format')
+        policy = path / 'policy_config.json'
+        if policy.is_file() and json.loads(policy.read_text()).get('output_format'):
+            return {'output_format': forced} if forced else {}
+        protocols = set()
+        if len(evaluation['model_versions']) > 1:
+            for peer in evaluation['model_versions']:
+                config = self.serving_model(peer) / 'policy_config.json'
+                if config.is_file():
+                    metadata = json.loads(config.read_text())
+                    if metadata.get('output_format'):
+                        protocols.add((metadata['output_format'], metadata.get('memory_profile')))
+        if len(protocols) > 1:
+            raise ValueError('ambiguous base evaluation: trained models have different output protocols')
+        fmt, profile = next(iter(protocols), (forced, None))
+        if forced and forced != fmt:
+            raise ValueError('requested evaluation format differs from trained model')
+        result = {'output_format': fmt} if fmt else {}
+        if profile:
+            result['base_memory_profile'] = profile
+        return result
+
+    def stage_eval_model(self, evaluation: dict[str, Any], work: Path, index: int, version: str) -> Path:
+        eval_id = evaluation["eval_id"]
+        path = self.serving_model(version)
+        if (path / "adapter_config.json").is_file():
+            raise ValueError(f"evaluation requires full weights; merge LoRA adapter {version} first")
+        entry = {"path": str(path), "backend": "sglang" if sglang_servable(path) else "hf"}
+        model_work = work / "models" / str(index)
+        model_work.mkdir(parents=True, exist_ok=True)
+        token = model_work / "token"
+        token.touch(mode=0o600)
+        token.write_text(secrets.token_urlsafe(32))
+        script = SGLANG_POD_SCRIPT if entry["backend"] == "sglang" else SERVE_POD_SCRIPT
+        (model_work / "pod.sh").write_text(script.format(work=model_work, root=self.root, src=work / "src"))
+        # Weights larger than one card's reservation are split across cards; the pod then asks
+        # for that many. sglang shards the model with --tp-size, HF with its own device_map="auto".
+        cards = tensor_parallel_size(entry["path"])
+        spec = {"eval_id": eval_id, "index": index, "model_version": version, "models": {version: entry},
+                "sglang_memory": 0.8,  # The pod's cards are this model's alone.
+                **self._evaluation_protocol(evaluation, path),
+                # Greedy reruns agree 97.9% by default, 100% with this at 11.4 req/s vs 13.9 (sglang-eval-parity-20261124).
+                "sglang_args": ["--enable-deterministic-inference"]}
+        if cards != 1:
+            spec["cards"] = cards
+            if entry["backend"] == "sglang":
+                spec["sglang_args"] = [*spec["sglang_args"], "--tp-size", str(cards)]
+        # Only spec.json makes a slot visible to the reconciler. A crash before the
+        # rename leaves an unclaimed directory that can be staged again.
+        pending = model_work / "spec.json.tmp"
+        pending.write_text(json.dumps(spec, indent=2))
+        pending.replace(model_work / "spec.json")
+        return model_work
+
     def start_serving(self, evaluation: dict[str, Any]) -> None:
         """One pod per model: each has its own directory, token and endpoint, and fails or restarts alone.
 
@@ -1405,40 +1556,13 @@ class H800Launcher:
         eval_id = evaluation["eval_id"]
         work = self.serving_root / eval_id
         work.mkdir(parents=True)
-        # A version already online on H800 serves these trials from its own pod; it gets no second one.
-        # Only models with unfinished trials: a rerun of one model's errored trials starts no pod for the others.
+        # Every active model gets its own serving slot, even if the same weights are online.
         wanted = set(evaluation.get("active_versions") or evaluation["model_versions"])
-        versions = [version for version in evaluation["model_versions"]
-                    if version in wanted and (version not in self.resident_versions or version in self.dedicated_evaluations)]
+        versions = [version for version in evaluation["model_versions"] if version in wanted]
         try:
             self.snapshot_source(work)
             for index, version in enumerate(versions):
-                path = self.serving_model(version)
-                if (path / "adapter_config.json").is_file():
-                    raise ValueError(f"evaluation requires full weights; merge LoRA adapter {version} first")
-                entry = {"path": str(path), "backend": "sglang" if sglang_servable(path) else "hf"}
-                model_work = work / "models" / str(index)
-                model_work.mkdir(parents=True)
-                token = model_work / "token"
-                token.touch(mode=0o600)
-                token.write_text(secrets.token_urlsafe(32))
-                script = SGLANG_POD_SCRIPT if entry["backend"] == "sglang" else SERVE_POD_SCRIPT
-                (model_work / "pod.sh").write_text(script.format(work=model_work, root=self.root, src=work / "src"))
-                # Weights larger than one card's reservation are split across cards; the pod then asks
-                # for that many. sglang shards the model with --tp-size, HF with its own device_map="auto".
-                cards = tensor_parallel_size(entry["path"])
-                spec = {"eval_id": eval_id, "index": index, "model_version": version, "models": {version: entry},
-                        "sglang_memory": 0.8,  # The pod's cards are this model's alone.
-                        # Collection runs ask a base model for thought-action-v1; a checkpoint refuses
-                        # any format but the one it was trained on (sglang_adapter enforces that).
-                        **({"output_format": evaluation["output_format"]} if evaluation.get("output_format") else {}),
-                        # Greedy reruns agree 97.9% by default, 100% with this at 11.4 req/s vs 13.9 (sglang-eval-parity-20261124).
-                        "sglang_args": ["--enable-deterministic-inference"]}
-                if cards != 1:
-                    spec["cards"] = cards
-                    if entry["backend"] == "sglang":
-                        spec["sglang_args"] = [*spec["sglang_args"], "--tp-size", str(cards)]
-                (model_work / "spec.json").write_text(json.dumps(spec, indent=2))
+                self.stage_eval_model(evaluation, work, index, version)
             # Commit the complete set before dispatch: a crash during staging must not leave
             # a worker executing from a directory the next tick will remove and rebuild.
             (work / "spec.json").write_text(json.dumps(
@@ -1459,15 +1583,48 @@ class H800Launcher:
             return original
         return self.stage_model(_uri_path(uri, version))
 
+    def move_pending_lease(self, slot: str, owner: str, work: Path, index: int | None = None) -> str | None:
+        """Move pooled SFT or an unpublished eval model while its replacement is pending."""
+        pod = self.pool.pods.get(slot)  # reconcile excludes terminating or overlapping replicas
+        if not pod or pod['status'].get('phase') != 'Pending':
+            return slot
+        if index is None and (pod['spec'].get('nodeName') or pod['status'].get('containerStatuses')):
+            return slot  # SFT already has an allocation; let the replacement load its checkpoint.
+        cards = self._spec_cards(work)
+        if not any(self.pool.available(owner, index, cards)):
+            return slot
+        # The scheduler may bind the replacement after our snapshot. Its worker takes
+        # this same lock before reading any lease and holds it until child cleanup.
+        directory = self.pool.directory / slot
+        with (directory / 'worker.lock').open('a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return slot
+            if self.pool.find(owner, index) != slot or any(
+                    (work / marker).exists() for marker in ('COMPLETE', 'FAILED', 'DONE')):
+                return slot
+            if index is not None:
+                (work / 'ready.json').unlink(missing_ok=True)  # stale port from a previous Pod
+            self.pool.release(owner, index)
+            # As with a launcher restart between release and claim, a lost target
+            # falls back to normal scheduling on the next tick, never two owners.
+            target = self.pool.claim(owner, index, cards, work)
+            log.info('%s index=%s: moved from pending %s to %s',
+                     owner, index, slot, target or 'next scheduling tick')
+            return target
+
     def advance_serving(self, evaluation: dict[str, Any], work: Path) -> None:
         if not self.per_model(work):
             return self.advance_single_pod(evaluation, work)
         eval_id = evaluation["eval_id"]
         published = evaluation.get("model_endpoints") or {}
         active_versions = set(evaluation.get("active_versions") or evaluation["model_versions"])
+        staged = {}
         for model_work in self.model_dirs(work):
             spec = json.loads((model_work / "spec.json").read_text())
             version, name = spec["model_version"], self.model_pod_name(eval_id, spec["index"])
+            staged[version] = spec["index"]
             if version not in active_versions:
                 # A model can finish while other models still run. Release only the pod this evaluation started;
                 # a later infrastructure retry makes the version active again and recreates it below.
@@ -1486,8 +1643,13 @@ class H800Launcher:
                                     + (model_work / "FAILED").read_text()[-1500:])
                 return
             slot = self.pool.find(eval_id, spec['index'])
-            if not slot and not published.get(version):
-                slot = self.take_pending(eval_id, name, model_work, spec['index'])
+            if not published.get(version):
+                if slot:
+                    slot = self.move_pending_lease(slot, eval_id, model_work, spec['index'])
+                    if not slot:
+                        continue
+                else:
+                    slot = self.take_pending(eval_id, name, model_work, spec['index'])
             if slot:
                 try:
                     endpoint = self.pool.endpoint(slot, model_work, MAX_CONTAINER_RESTARTS)
@@ -1512,6 +1674,18 @@ class H800Launcher:
                 self.cp.call("PUT", f"/internal/v1/evaluations/{eval_id}/version-endpoint",
                              {"model_version": version, "endpoint": target, "token": token if target else None})
                 log.info("evaluation %s: %s endpoint %s", eval_id, version, target or "withdrawn")
+
+        # Automatic retries can arrive in different ticks. A restarted evaluation may
+        # have staged only a subset, with compact indices unrelated to the original order.
+        index = max(staged.values(), default=-1) + 1
+        for version in evaluation["model_versions"]:
+            if version not in active_versions or version in staged:
+                continue
+            model_work = self.stage_eval_model(evaluation, work, index, version)
+            self.apply_model_pod(eval_id, model_work)
+            log.info("evaluation %s: added retry model %s at index %d", eval_id, version, index)
+            staged[version] = index
+            index += 1
 
     def advance_single_pod(self, evaluation: dict[str, Any], work: Path) -> None:
         """Legacy single-pod evaluations (staged before one pod per model)."""
@@ -1567,8 +1741,6 @@ class H800Launcher:
                 self._ignore_missing("PUT", f"/internal/v1/evaluations/{eval_id}/version-endpoint",
                                      {"model_version": version, "endpoint": None, "token": None})
                 (model_work / "token").unlink(missing_ok=True)
-            # A model served by its own resident deployment keeps that endpoint; only a pod this
-            # evaluation started is withdrawn above.
         else:
             self._ignore_missing("PUT", f"/internal/v1/evaluations/{eval_id}/model-endpoint",
                                  {"endpoint": None, "token": None})
@@ -1638,8 +1810,10 @@ def _uri_path(uri: str | None, what: str) -> str:
 
 
 def run_pod(run_dir: Path) -> None:
+    from contextlib import nullcontext
     from alvarezgui.policy_training import load_dataset, train
     from alvarezgui.route_replay import RouteReplayError
+    from alvarezgui.sft_monitor import PodMonitor, sample_origins
 
     spec = json.loads((run_dir / "spec.json").read_text())
     if "merge" in spec:
@@ -1659,8 +1833,11 @@ def run_pod(run_dir: Path) -> None:
     run = spec["run"]
     metrics_path = run_dir / "metrics.jsonl"
     offset = spec.get("step_offset", 0)
+    monitor = None
 
     def on_step(step: int, values: dict[str, float]) -> None:
+        if monitor is not None:
+            values.update(monitor.metrics(step, run['config'].get('batch_size', 1), len(rows)))
         points = [{"name": name, "step": offset + step, "value": float(value)} for name, value in values.items()
                   if value is not None and float(value) == float(value) and abs(float(value)) != float("inf")]
         if points:
@@ -1673,14 +1850,27 @@ def run_pod(run_dir: Path) -> None:
             # RL must train on the same protocol that generated its rollouts, not the run form's default.
             run = {**run, "config": {**run["config"], "output_format": rows[0]["output_format"]}}
         print(f"training {run['run_id']}: {len(rows)} rows from {spec['dataset']}", flush=True)
-        metrics = train(run["algorithm"], spec["base_model"], rows, spec["output_dir"],
-                        **train_options(run["config"], run["algorithm"]), checkpoint_dir=spec.get("checkpoint_dir"),
-                        save_every=spec.get("save_every"), resume_every_updates=spec.get("resume_every_updates"),
-                        sampling_temperature=spec.get("sampling_temperature"), cards=spec.get("cards", 1),
-                        rollout_backend=spec.get("rollout_backend"),
-                        route_dir=run_dir.parent / 'routes' if run['config'].get('route_replay') else None,
-                        policy_round=spec.get("policy_round", 0), continuation_adapter=spec.get("continuation_adapter"),
-                        compute_old_logprob=run["algorithm"] != "sft", on_step=on_step)
+        options = train_options(run['config'], run['algorithm'])
+        if run['algorithm'] == 'sft':
+            monitor = PodMonitor(spec.get('cards', 1), len(rows) * run['config']['epochs'])
+            # The staged train.jsonl has rewritten image paths. Only join sample IDs
+            # against the original CFS sampling table, never infer roles from teachers.
+            if spec.get('dataset_source'):
+                try:
+                    dataset = to_cfs(spec['dataset_source'], run_dir.parent.parent)
+                except ValueError:
+                    pass  # Local-only or imported dataset, no verified role mapping.
+                else:
+                    options['sft_origins'] = sample_origins(dataset.parent, rows)
+        with monitor or nullcontext():
+            metrics = train(run['algorithm'], spec['base_model'], rows, spec['output_dir'],
+                            **options, checkpoint_dir=spec.get('checkpoint_dir'),
+                            save_every=spec.get('save_every'), resume_every_updates=spec.get('resume_every_updates'),
+                            sampling_temperature=spec.get('sampling_temperature'), cards=spec.get('cards', 1),
+                            rollout_backend=spec.get('rollout_backend'),
+                            route_dir=run_dir.parent / 'routes' if run['config'].get('route_replay') else None,
+                            policy_round=spec.get('policy_round', 0), continuation_adapter=spec.get('continuation_adapter'),
+                            compute_old_logprob=run['algorithm'] != 'sft', on_step=on_step)
     except Exception as exc:
         if isinstance(exc, RouteReplayError):
             (run_dir / 'REPLAY_ERROR').write_text(str(exc))
@@ -1709,7 +1899,9 @@ def serve_pod(work: Path) -> None:
 
     spec = json.loads((work / "spec.json").read_text())
     paths = {version: entry if isinstance(entry, str) else entry["path"] for version, entry in spec["models"].items()}
-    service = PolicyModelService(_static_resolver(paths), max_loaded=len(paths), evaluation=bool(spec.get('eval_id')))
+    service = PolicyModelService(_static_resolver(paths), max_loaded=len(paths),
+                                 output_format=spec.get("output_format"), evaluation=bool(spec.get('eval_id')),
+                                 base_memory_profile=spec.get('base_memory_profile'))
     try:
         for version in spec["models"]:
             service.load(version)  # No trial should wait for a checkpoint load.

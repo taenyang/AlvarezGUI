@@ -14,13 +14,11 @@ from alvarezgui.h800_launcher import CFS_ROOT
 from alvarezgui.registry import RecipeName, RecipeRef, RegistryStore, SFTRecipeConfig, VersionNotFoundError
 from alvarezgui.rsi_policy import ASSEMBLE, POLICY, STAGES
 from alvarezgui.rsi_replay import base_dataset, load_pool
+from alvarezgui.rsi_recipe import VERSION as AUTO_VERSION, DEFAULT_TRAINING, recipe_inputs
 
 Teacher = Literal['gpt-6.3-astra', 'claude-opus-5-5']
 RECORD = STAGES['record']['thresholds']
 GATE = STAGES['gate3']['thresholds']
-DEFAULT_TRAINING = SFTRecipeConfig(finetuning_method='lora', train_merger_mlp=True, output_format=wm.FORMAT,
-                                   learning_rate=ASSEMBLE['learning_rate'], epochs=ASSEMBLE['epochs'],
-                                   gradient_accumulation=32, cache_preprocessed=True, resume_every_updates=10, seed=0)
 
 
 class Strategy(BaseModel):
@@ -32,14 +30,14 @@ class Strategy(BaseModel):
     fallback: Teacher = 'claude-opus-5-5'
     attempts_per_seed: int = Field(default=RECORD['attempts_per_seed'], ge=2, le=5)
     failed_seeds: int = Field(default=RECORD['failed_seeds'], ge=3, le=10)
-    workers: int = Field(default=4, ge=1, le=8)
+    workers: int = Field(default=8, ge=1, le=8)
     emulator_workers: int = Field(default=2, ge=1, le=2)
     replay_fraction: float = Field(default=ASSEMBLE['replay_fraction'], ge=.01, le=1)
     protected_rows_per_new_row: float = Field(default=ASSEMBLE['protected_rows_per_new_row'], ge=0, le=1)
     max_new_rows_per_task: int = Field(default=ASSEMBLE['max_new_rows_per_task'], ge=1, le=720)
     correction_weight: float = Field(default=ASSEMBLE['correction_weight'], ge=1, le=10)
     memory_rebuild: bool = True
-    same_state: bool = False
+    same_state: bool = True
     recipe: RecipeRef | None = None
 
     @model_validator(mode='after')
@@ -77,7 +75,7 @@ def catalog(connection) -> dict:
     from alvarezgui.rsi import EVAL_NAMES
     versions = connection.execute('SELECT * FROM rsi_strategies ORDER BY version DESC').fetchall()
     return dict(policy_version=POLICY['version'], gate=GATE, task_count=len(EVAL_NAMES), versions=versions,
-                defaults=Strategy().model_dump(), training=DEFAULT_TRAINING.model_dump(),
+                defaults=Strategy().model_dump(), training=DEFAULT_TRAINING.model_dump(), auto_recipe_version=AUTO_VERSION,
                 fields=Strategy.model_json_schema()['properties'])
 
 
@@ -147,13 +145,16 @@ def preview(connection, request: StrategyPreview) -> dict:
     if not model or model['status'] == 'RETIRED' or model['adapter']:
         raise ValueError('需选择未退役的完整底座')
     policy = memory_contract(model)
+    if policy.get('memory_profile') == wm.PATCH:
+        # Native Patch has a teacher-only recorder and no derived v3 views.
+        cfg = cfg.model_copy(update={'same_state': False, 'memory_rebuild': False})
     training = training_config(connection, cfg)
     if policy.get('memory_profile') and training.output_format != wm.FORMAT:
         raise ValueError('结构化记忆底座不能使用 v1 训练配方')
     if cfg.same_state and (model.get('metrics') or {}).get('output_format', training.output_format) != training.output_format:
         raise ValueError('同状态纠错要求底座与训练协议一致')
-    trials = fetch_trials(connection, eid, official=True)
-    _, picks = complete_diagnosis(trials, version)
+    trials = fetch_trials(connection, eid, official=True, repeats=True)
+    buckets, picks = complete_diagnosis(trials, version)
     if not picks:
         raise ValueError('该底座没有完整计分的 0/4 操作题')
     sources, persistent = evidence(connection, eid, trials)
@@ -168,5 +169,9 @@ def preview(connection, request: StrategyPreview) -> dict:
                 policy_version=POLICY['version'], gate=GATE, base_version=version, prev_eval_id=eid,
                 sources=sources, dataset=name, replay_episodes=len(pool.episodes), holdout=len(pool.holdout),
                 replay_tasks=len(coverage), targets=targets, planned=sum(t['seeds'] for t in targets), **policy)
+    if cfg.recipe is None:
+        from alvarezgui.rsi import RsiStore
+        history = RsiStore(connection).protection_history(version)
+        plan['recipe_inputs'] = recipe_inputs(connection, version, buckets, history)
     plan['digest'] = hashlib.sha256(json.dumps(plan, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return plan

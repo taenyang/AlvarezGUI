@@ -34,6 +34,7 @@ from starlette.background import BackgroundTask
 from alvarezgui.artifacts import get as get_artifact, put_png
 from alvarezgui.auth import SESSION_COOKIE, SESSION_SECONDS, ConsoleAuth
 from alvarezgui import rsi_strategy, working_memory as wm
+from alvarezgui.rsi_review import episode_evidence
 from alvarezgui.config import Settings
 from alvarezgui.console_store import (
     ConsoleStore,
@@ -55,6 +56,7 @@ from alvarezgui.queue import (
     RUNTIME_BACKENDS,
     TASK_CONSUMER_GROUP,
     lifecycle_stream_for_node,
+    osworld_node_stream,
     stream_for_backend,
 )
 from alvarezgui.model import (
@@ -186,7 +188,7 @@ class RsiRoundRequest(BaseModel):
     recipe: RecipeRef | None = None
     strategy_version: int | None = Field(default=None, strict=True, ge=0, le=2**31 - 1)
     preview_digest: str | None = Field(default=None, pattern='^[0-9a-f]{64}$')
-    same_state: bool = False  # opt in to live student inference; never deploy automatically
+    same_state: bool = True  # actual recording requires separate confirmation
     auto_diagnose: bool = True  # write the targets' gaps from the failing screenshots in the background
 
 
@@ -430,7 +432,7 @@ def create_app(
             with connect(current_settings) as connection:
                 row = connection.execute(
                     "SELECT endpoint, token FROM model_deployments "
-                    "WHERE model_version = %s AND endpoint IS NOT NULL",
+                    "WHERE model_version = %s AND rsi_owner IS NULL AND endpoint IS NOT NULL",
                     (request.model_version,),
                 ).fetchone()
             if row is None:
@@ -683,20 +685,25 @@ def create_app(
 
     # --- console: resources ----------------------------------------------------
 
-    def queue_stats() -> dict[str, Any]:
+    def queue_stats(nodes) -> dict[str, Any]:
         if redis_client is None:
             return {"available": False}
         try:
             by_backend = {}
             for backend in RUNTIME_BACKENDS:
-                stream = stream_for_backend(backend)
-                try:
-                    pending = redis_client.xpending(stream, TASK_CONSUMER_GROUP)["pending"]
-                except redis.ResponseError as exc:
-                    if not str(exc).startswith("NOGROUP"):
-                        raise
-                    pending = 0
-                by_backend[backend] = {"length": redis_client.xlen(stream), "pending": pending}
+                streams = [stream_for_backend(backend)]
+                if backend == 'osworld':
+                    streams.extend(osworld_node_stream(n['node_id']) for n in nodes
+                                   if 'osworld_images' in n['resources'])
+                pending = length = 0
+                for stream in streams:
+                    try:
+                        pending += redis_client.xpending(stream, TASK_CONSUMER_GROUP)["pending"]
+                    except redis.ResponseError as exc:
+                        if not str(exc).startswith("NOGROUP"):
+                            raise
+                    length += redis_client.xlen(stream)
+                by_backend[backend] = {"length": length, "pending": pending}
             return {
                 "available": True,
                 "length": sum(stats["length"] for stats in by_backend.values()),
@@ -724,10 +731,11 @@ def create_app(
     @app.get("/api/v1/overview")
     def overview(connection: psycopg.Connection = Depends(database)) -> dict[str, Any]:
         store = ConsoleStore(connection)
+        nodes = store.list_nodes()
         return {
-            "nodes": store.list_nodes(),
+            "nodes": nodes,
             "task_status_counts": store.task_status_counts(),
-            "queue": queue_stats(),
+            "queue": queue_stats(nodes),
         }
 
     # Separate from the overview: each sandbox costs a runtime health check, so the console asks for a
@@ -1091,7 +1099,10 @@ def create_app(
 
     @app.post("/api/v1/model-versions/{version}/online")
     def online_model_version(version: str, connection: psycopg.Connection = Depends(database)) -> dict[str, Any]:
-        row = RegistryStore(connection).request_deployment(version)
+        try:
+            row = RegistryStore(connection).request_deployment(version)
+        except RegistryConflictError as exc:
+            raise HTTPException(status_code=409, detail={'code': 'DEPLOYMENT_OWNED', 'message': str(exc)}) from exc
         if row is None:
             raise HTTPException(status_code=404, detail={
                 "code": "MODEL_NOT_FOUND", "message": "model version not found",
@@ -1361,10 +1372,12 @@ def create_app(
     def get_training_rollouts(
         run_id: str,
         round: int = Query(ge=0),
+        history_only: bool = False,
         connection: psycopg.Connection = Depends(database),
     ) -> dict[str, Any]:
         store = RegistryStore(connection)
-        return {"status": require_run(store, run_id), "tasks": ConsoleStore(connection).list_rollouts(run_id, round)}
+        return {"status": require_run(store, run_id),
+                "tasks": ConsoleStore(connection).list_rollouts(run_id, round, history_only=history_only)}
 
     @app.post("/internal/v1/training/runs/{run_id}/finish")
     def finish_training(
@@ -1428,7 +1441,7 @@ def create_app(
         version: str, request: DeploymentStatusRequest, connection: psycopg.Connection = Depends(database)
     ) -> dict:
         if not RegistryStore(connection).set_deployment_endpoint(
-                version, request.endpoint, request.token, request.error):
+                version, request.endpoint, request.token, request.error, rsi_owner=request.rsi_owner):
             raise HTTPException(status_code=404, detail="H800 deployment not found")
         return {"model_version": version, "online": request.endpoint is not None}
 
@@ -1486,7 +1499,7 @@ def create_app(
     # The console creates the round and reads its state; the long-running recording and dataset build
     # run in scripts/rsi_round.py on this host, which writes each step back through RsiStore.
 
-    def spawn_rsi_step(round_id: str, step: str) -> dict:
+    def spawn_rsi_step(round_id: str, step: str, student: str | None = None) -> dict:
         """Run one stage of scripts/rsi_round.py in the background; it reports progress back through RsiStore."""
         work = current_settings.data_dir / "rsi" / round_id
         work.mkdir(parents=True, exist_ok=True)
@@ -1500,7 +1513,8 @@ def create_app(
                 pass
         log = (work / f"{step}.log").open("a")
         process = subprocess.Popen(
-            [sys.executable, str(REPO_DIR / "scripts/rsi_round.py"), round_id, "--from", step],
+            [sys.executable, str(REPO_DIR / "scripts/rsi_round.py"), round_id, "--from", step,
+             *(["--student", student] if student else [])],
             cwd=REPO_DIR, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
             env={**os.environ, "ALVAREZ_DATA_DIR": str(current_settings.data_dir.resolve())})
         # Reap completed children promptly: a zombie PID passes kill(pid, 0) and blocks the next stage.
@@ -1570,7 +1584,7 @@ def create_app(
         with connection.transaction():
             check_rsi_source(connection, request)
             if request.strategy_version is not None:
-                if not request.preview_digest or request.recipe or request.same_state:
+                if not request.preview_digest or request.recipe or 'same_state' in request.model_fields_set:
                     raise HTTPException(status_code=422, detail='请先预览策略；配方与同状态设置由策略版本指定')
             elif request.preview_digest:
                 raise HTTPException(status_code=422, detail='缺少策略版本')
@@ -1649,6 +1663,7 @@ def create_app(
 
     @app.post("/api/v1/rsi/rounds/{round_id}/start")
     def start_rsi_round(round_id: str, step: str = Query(pattern="^(diagnose|record|build|train|follow)$"),
+                        student: Literal["auto", "online"] | None = None,
                         connection: psycopg.Connection = Depends(database)) -> dict:
         """Run the round's next stage on this host; the script reports progress back through RsiStore."""
         with connection.transaction():
@@ -1675,14 +1690,19 @@ def create_app(
         if step == "record" and missing:
             raise HTTPException(status_code=409, detail={
                 "code": "GAP_MISSING", "message": "先逐帧看失败轨迹，给每道靶题写明缺的技能再录制", "tasks": missing})
+        same_state = step == "record" and row["diagnosis"].get("same_state")
+        if student and not same_state:
+            raise HTTPException(status_code=422, detail="只有同状态录制可指定学生部署方式")
+        if same_state and not student and row["diagnosis"].get("stage_versions", {}).get("record", 0) >= 12:
+            raise HTTPException(status_code=409, detail="请确认向教师发送学生提议与历史，并选择 online 或 auto 部署")
         if step == "record":
             try:
-                validate_recording(connection, row)
+                validate_recording(connection, row, auto_student=student == 'auto')
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from None
         if step == "record" and row["status"] == "PAUSED":
             (rsi_dir(round_id) / "recording/PAUSE").unlink(missing_ok=True)
-        return spawn_rsi_step(round_id, step)
+        return spawn_rsi_step(round_id, step, student)
 
     def rsi_dir(round_id: str) -> Path:
         if not re.fullmatch(r"rsi_[0-9a-f]{16}", round_id):  # it becomes a path below data_dir
@@ -1706,9 +1726,16 @@ def create_app(
         return sorted((r for r in rows if r["episode_id"] == episode_id), key=lambda r: r["step_id"])
 
     @app.get("/api/v1/rsi/rounds/{round_id}/episodes/{episode_id}")
-    def rsi_episode(round_id: str, episode_id: str) -> list[dict]:
+    def rsi_episode(round_id: str, episode_id: str, connection: psycopg.Connection = Depends(database)) -> list[dict]:
         rows = rsi_episode_rows(round_id, episode_id)
+        with connection.transaction():
+            rnd = RsiStore(connection).get(round_id)
+        progress = ((rnd or {}).get('diagnosis') or {}).get('visual_progress') or {}
+        key = progress.get('episodes', {}).get(episode_id, {}).get('evidence_sha256')
+        evidence = episode_evidence(rsi_dir(round_id), rows, key) if key else {}
         steps = [{"step_id": r["step_id"], "thought": r.get("thought", ""), "mistake": bool(r.get("mistake")),
+                  **({'memory': r['memory'], 'memory_update': r.get('memory_update', {})} if 'memory' in r else {}),
+                  **({'visual_review': evidence[r['step_id']]} if r['step_id'] in evidence else {}),
                   "actor": (r.get("intervention") or {}).get("actor", "teacher"),
                   "evidence": (r.get("intervention") or {}).get("evidence"),
                   "error_type": (r.get("intervention") or {}).get("error_type"),
@@ -1790,6 +1817,7 @@ def create_app(
             if reference := row["diagnosis"].get("reference_version"):
                 versions.append(reference)
             request = EvaluationRequest(model_versions=versions,
+                                        home_open_app_versions=versions if row['diagnosis'].get('eval_home_open_app') else [],
                                         tasks=EVAL_TASKS, trials_per_task=GATE3["eval_trials"], step_budget="official",
                                         temperature=0.0, seed=0, run_id=row["run_id"])
             try:

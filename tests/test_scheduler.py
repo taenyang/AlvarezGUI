@@ -1,8 +1,10 @@
 import json
+import tempfile
 import threading
 import unittest
 import uuid
 from datetime import timedelta
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from alvarezgui.console_store import ConsoleStore, NodeHeartbeat
@@ -338,6 +340,123 @@ class SchedulerTest(unittest.TestCase):
         finally:
             with connect(self.settings) as connection:
                 connection.execute("TRUNCATE nodes")
+
+    def test_offline_desktop_private_streams_limit_pending_and_lag(self):
+        from alvarezgui.queue import osworld_node_stream
+        from alvarezgui.node_agent.osworld_tasks import TASK_SETS
+        offline = TASK_SETS['osworld-eval-verified']['tasks'][0]['app_image']
+        remote = osworld_node_stream('offline-test')
+        regular = stream_for_backend('osworld')
+        self.redis.delete(remote, regular)
+        self.addCleanup(self.redis.delete, remote, regular)
+        scheduler = Scheduler(self.settings, self.redis, group=self.group,
+                              runtime_backends=('osworld',), use_node_capacity=True)
+        with connect(self.settings) as db:
+            db.execute('TRUNCATE nodes')
+            cs = ConsoleStore(db)
+            for name, extra in [('offline-test', {'osworld_images': [offline]}), ('regular', {})]:
+                cs.heartbeat_node(name, NodeHeartbeat(role='docker', capacity={'sandboxes': 1},
+                                  resources={'runtime_backend': 'osworld', **extra}))
+            ids = [TaskStore(db).create_task(TaskCreateRequest(task_type='osworld', app_image=image,
+                   instruction='test', policy_version='test', max_steps=1, runtime_backend='osworld',
+                   priority=priority), uuid.uuid4().hex)[0]['task_id']
+                   for image, priority in [('osworld:online/task', 10), (offline, 5), (offline, 1)]]
+        try:
+            self.assertEqual(scheduler.run_once()['task_id'], ids[1])
+            self.assertEqual(self.redis.xlen(remote), 1)
+            self.assertEqual(scheduler.run_once()['task_id'], ids[0])
+            self.assertEqual(self.redis.xlen(regular), 1)
+            self.redis.xreadgroup(self.group, 'offline-test', {remote: '>'}, count=1)
+            with connect(self.settings) as db:
+                TaskStore(db).cancel_task(ids[1], 'still pending in Redis')
+            self.assertIsNone(scheduler.run_once())
+            self.redis.xack(remote, self.group, self.redis.xrange(remote)[0][0])
+            self.assertEqual(scheduler.run_once()['task_id'], ids[2])
+        finally:
+            with connect(self.settings) as db:
+                db.execute('TRUNCATE nodes')
+
+    def test_strict_osworld_partition_survives_capacity_loss_and_requeue(self):
+        from alvarezgui.node_agent.osworld_tasks import TASK_SETS
+        from alvarezgui.queue import osworld_node_stream
+
+        offline, online = [t['app_image'] for t in TASK_SETS['osworld-eval-verified']['tasks'][:2]]
+        regular = stream_for_backend('osworld')
+        private = osworld_node_stream('offline-test')
+        self.redis.delete(regular, private)
+        self.addCleanup(self.redis.delete, regular, private)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'tasks.json'
+            path.write_text(json.dumps({offline: []}))
+            settings = self.settings.model_copy(update={'osworld_strict_offline_index': path})
+            scheduler = Scheduler(settings, self.redis, group=self.group,
+                                  runtime_backends=('osworld',), use_node_capacity=True)
+
+        def clear_nodes():
+            with connect(self.settings) as db:
+                db.execute('TRUNCATE nodes')
+
+        clear_nodes()
+        self.addCleanup(clear_nodes)
+
+        def heartbeat(name, slots, **extra):
+            with connect(self.settings) as db:
+                ConsoleStore(db).heartbeat_node(name, NodeHeartbeat(
+                    role='docker', capacity={'sandboxes': slots}, resources={'runtime_backend': 'osworld', **extra},
+                ))
+
+        def enqueue(image, priority):
+            with connect(self.settings) as db:
+                return TaskStore(db).create_task(TaskCreateRequest(
+                    task_type='osworld', app_image=image, instruction='test', policy_version='test', max_steps=1,
+                    runtime_backend='osworld', priority=priority,
+                ), uuid.uuid4().hex)[0]['task_id']
+
+        # Even when no private node is registered, 215 skips higher-priority offline tasks.
+        heartbeat('regular', 4)
+        first = enqueue(offline, 10)
+        second = enqueue(offline, 9)
+        other = enqueue(online, 1)
+        self.assertEqual(scheduler.run_once()['task_id'], other)
+        self.assertIsNone(scheduler.run_once())
+        self.assertEqual(self.redis.xlen(regular), 1)
+        heartbeat('offline-test', 1, osworld_images=[offline])
+        self.assertEqual(scheduler.run_once()['task_id'], first)
+        self.assertIsNone(scheduler.run_once())  # private lag full, regular still available
+        self.redis.xreadgroup(self.group, 'offline-test', {private: '>'}, count=1)
+        self.assertIsNone(scheduler.run_once())  # private pending full
+        self.redis.xack(private, self.group, self.redis.xrange(private)[0][0])
+        with connect(self.settings) as db:
+            db.execute("UPDATE tasks SET updated_at = now() - interval '1 hour' WHERE task_id = %s", (first,))
+        heartbeat('offline-test', 0, osworld_images=[offline])
+        self.assertIsNone(scheduler.run_once())
+        with connect(self.settings) as db:
+            self.assertEqual(db.execute("SELECT count(*) AS n FROM tasks WHERE task_id IN (%s, %s) "
+                                        "AND status = 'QUEUED'", (first, second)).fetchone()['n'], 2)
+        heartbeat('offline-test', 2, osworld_images=[offline, online])
+        self.assertEqual(scheduler.run_until_idle(), 2)
+        self.assertEqual(self.redis.xlen(private), 3)
+        self.assertEqual(self.redis.xlen(regular), 1)
+        # A newer worker advertising extra images must not absorb online tasks either.
+        heartbeat('offline-test', 4, osworld_images=[offline, online])
+        next_online = enqueue(online, 1)
+        self.assertEqual(scheduler.run_once()['task_id'], next_online)
+        self.assertEqual(self.redis.xlen(regular), 2)
+        heartbeat('regular', 0)
+        enqueue(online, 1)
+        self.assertIsNone(scheduler.run_once())
+        self.assertEqual(self.redis.xlen(private), 3)
+
+    def test_strict_osworld_rejects_invalid_index_or_single_stream(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'tasks.json'
+            settings = self.settings.model_copy(update={'osworld_strict_offline_index': path})
+            for invalid in ({}, [], {'osworld:unknown/id': []}):
+                path.write_text(json.dumps(invalid))
+                with self.assertRaisesRegex(ValueError, 'offline index'):
+                    Scheduler(settings, self.redis, runtime_backends=('osworld',), use_node_capacity=True)
+            with self.assertRaisesRegex(ValueError, 'node capacity'):
+                Scheduler(settings, self.redis, runtime_backends=('osworld',), stream=self.stream)
 
     def test_control_plane_scheduler_dispatches_each_backend_stream(self) -> None:
         firecracker = self.create()

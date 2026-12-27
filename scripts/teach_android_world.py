@@ -41,7 +41,7 @@ from urllib.parse import unquote, urlsplit
 from alvarezgui import working_memory as wm
 from alvarezgui.config import Settings
 from alvarezgui.teacher_capture import (caret_change, matches_review, match_capture, note_flags,
-                                        retry_vlc_loading, transcription_frame)
+                                        retry_progress_frame, retry_vlc_loading, transcription_frame)
 from alvarezgui.node_agent.android_tasks import default_instruction
 from alvarezgui.node_agent.android_world_tasks import runtime_for_task, validate_teacher_action
 from alvarezgui.node_agent.teacher_broker import TeacherLease
@@ -285,10 +285,18 @@ def main(args) -> int:
                             break
                         match = match_capture(args.task, original, current, action, intervention=intervention is not None,
                                               foreground_package=observation.get('foreground_package'))
+                        if match == 'vlc_playlist_loading' and not attempt:
+                            # Confirm the screen again before acting, not just a pair of
+                            # screenshots spanning a long model request. Never retry the action.
+                            match = None
+                            continue
                         if match or attempt == 3:
                             break
-                        if not retry_caret and (emulator or intervention is not None or not retry_vlc_loading(
-                                args.task, original, current, viewed[2])):
+                        if not emulator and intervention is None and retry_progress_frame(
+                                args.task, original, current, viewed[2], action):
+                            continue  # re-observe only; never execute against an unmatched frame
+                        if not retry_caret and (emulator or (intervention is not None and args.task != 'VlcCreatePlaylist')
+                                                or not retry_vlc_loading(args.task, original, current, viewed[2])):
                             break
                     if not match:
                         emit(event='stale_frame', step=len(rows), action_type=action.get('type'), rechecks=attempt)

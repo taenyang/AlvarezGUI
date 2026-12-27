@@ -14,11 +14,23 @@ from typing import Literal
 CANCELLABLE_STATUSES = ("QUEUED", "ALLOCATING", "RUNNING_ENV", "WAITING_MODEL")
 
 
-# Only dedicated evaluation servers enable checkpoint-specific output compatibility.
-# Keep strict resident endpoints usable for rollouts and same-state corrections.
-RESIDENT_EVAL_SQL = """NOT EXISTS (
-    SELECT 1 FROM model_versions AS compat WHERE compat.version = d.model_version
-    AND compat.metrics->>'eval_memory_compat' IS NOT NULL)"""
+# Select a service by owner, never by endpoint availability. The same joins govern
+# dispatch and every step. Ambiguous or orphaned links cannot match a service.
+TASK_SERVICE_JOINS = """
+    LEFT JOIN training_runs AS r ON r.run_id = t.run_id AND t.eval_id IS NULL
+    LEFT JOIN evaluations AS ev ON ev.eval_id = t.eval_id AND t.run_id IS NULL
+    LEFT JOIN evaluation_model_endpoints AS me
+           ON me.eval_id = ev.eval_id AND me.model_version = t.policy_version
+    LEFT JOIN model_deployments AS d ON t.eval_id IS NULL AND t.run_id IS NULL
+           AND d.model_version = t.policy_version AND d.rsi_owner IS NULL
+"""
+# Legacy single-Pod evaluations have one endpoint for all their versions.
+TASK_ENDPOINT_SQL = """CASE WHEN t.run_id IS NOT NULL THEN r.model_endpoint
+    WHEN t.eval_id IS NULL THEN d.endpoint
+    WHEN me.eval_id IS NOT NULL THEN me.endpoint ELSE ev.model_endpoint END"""
+TASK_TOKEN_SQL = """CASE WHEN t.run_id IS NOT NULL THEN r.model_token
+    WHEN t.eval_id IS NULL THEN d.token
+    WHEN me.eval_id IS NOT NULL THEN me.token ELSE ev.model_token END"""
 
 
 class TaskCreateRequest(BaseModel):
@@ -33,6 +45,7 @@ class TaskCreateRequest(BaseModel):
     runtime_backend: Literal["firecracker", "docker_emulator", "osworld"] = "firecracker"
 
 
+AW_HOME_GROUP = "android-world:home-open-app-v1"
 TASK_LINK_FIELDS = ("run_id", "round", "group_id", "eval_id")
 
 
@@ -66,6 +79,8 @@ class TaskStore:
         links = links or {}
         if set(links) - set(TASK_LINK_FIELDS):
             raise ValueError("unknown task link field")
+        if links.get('run_id') is not None and links.get('eval_id') is not None:
+            raise ValueError('task must not have both training and evaluation owners')
         values = request.model_dump(mode="json")
         fingerprint_values = {**values, **links}
         fingerprint = self._fingerprint(fingerprint_values)
@@ -174,35 +189,33 @@ class TaskStore:
                 raise RuntimeError("task episode is missing")
             return {"task_id": row["task_id"], "status": "CANCELED"}
 
-    def claim_next_queued(self, runtime_backend: str | None = None) -> dict[str, Any] | None:
+    def claim_next_queued(self, runtime_backend: str | None = None, *,
+                          allowed_images: list[str] | None = None,
+                          excluded_images: list[str] | None = None) -> dict[str, Any] | None:
         query = f"""
             SELECT t.task_id, e.episode_id, t.runtime_backend
             FROM tasks AS t
             JOIN episodes AS e ON e.task_id = t.task_id
+            {TASK_SERVICE_JOINS}
             WHERE t.status = 'QUEUED' AND e.status = 'QUEUED'
               AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')
-              AND NOT EXISTS (
-                  -- A trial waits until its model is served: its own evaluation pod, or a
-                  -- resident H800 deployment the console put online for this version.
-                  SELECT 1 FROM evaluations AS ev
-                  WHERE ev.eval_id = t.eval_id AND ev.model_endpoint IS NULL
-                    AND NOT EXISTS (SELECT 1 FROM evaluation_model_endpoints AS me
-                                    WHERE me.eval_id = t.eval_id AND me.model_version = t.policy_version)
-                    AND NOT EXISTS (SELECT 1 FROM model_deployments AS d
-                                    WHERE d.model_version = t.policy_version AND d.endpoint IS NOT NULL
-                                      AND {RESIDENT_EVAL_SQL})
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM training_runs AS r
-                  WHERE r.run_id = t.run_id AND r.model_endpoint IS NULL
-                    AND NOT EXISTS (SELECT 1 FROM model_deployments AS d
-                                    WHERE d.model_version = t.policy_version AND d.endpoint IS NOT NULL)
-              )
+              AND ((t.run_id IS NULL AND t.eval_id IS NULL) OR ({TASK_ENDPOINT_SQL}) IS NOT NULL)
         """
         params: tuple[Any, ...] = ()
         if runtime_backend is not None:
             query += " AND t.runtime_backend = %s"
             params = (runtime_backend,)
+        if allowed_images is not None or excluded_images is not None:
+            if runtime_backend != 'osworld':
+                raise ValueError('image filtering is only supported for OSWorld')
+            if allowed_images is not None and excluded_images is not None:
+                raise ValueError('choose either allowed or excluded images')
+            if allowed_images is not None:
+                query += " AND t.task_type = 'osworld' AND t.app_image = ANY(%s::text[])"
+                params += (allowed_images,)
+            else:
+                query += " AND NOT (t.task_type = 'osworld' AND t.app_image = ANY(%s::text[]))"
+                params += (excluded_images,)
         query += """
             ORDER BY t.priority DESC, t.created_at, t.task_id
             FOR UPDATE OF t, e SKIP LOCKED
@@ -373,21 +386,15 @@ class TaskStore:
                 f"""
                 SELECT t.task_id, t.task_type, t.instruction, t.app_image, t.policy_version,
                        t.max_steps, t.current_step, t.status, t.temperature, t.seed,
-                       t.eval_id, t.run_id,
+                       t.eval_id, t.run_id, t.group_id,
                        (SELECT s.model_output->'memory_after' FROM steps s
                         WHERE s.episode_id = e.episode_id AND s.step_id = t.current_step - 1) AS memory,
                        t.runtime_backend, e.episode_id, e.status AS episode_status,
                        e.actual_runtime_backend,
-                       COALESCE(me.endpoint, ev.model_endpoint, r.model_endpoint, d.endpoint) AS model_endpoint,
-                       COALESCE(me.token, ev.model_token, r.model_token, d.token) AS model_token
+                       {TASK_ENDPOINT_SQL} AS model_endpoint, {TASK_TOKEN_SQL} AS model_token
                 FROM tasks AS t
                 JOIN episodes AS e ON e.task_id = t.task_id
-                LEFT JOIN evaluations AS ev ON ev.eval_id = t.eval_id
-                LEFT JOIN evaluation_model_endpoints AS me
-                       ON me.eval_id = t.eval_id AND me.model_version = t.policy_version
-                LEFT JOIN training_runs AS r ON r.run_id = t.run_id
-                LEFT JOIN model_deployments AS d ON d.model_version = t.policy_version
-                       AND (t.eval_id IS NULL OR {RESIDENT_EVAL_SQL})
+                {TASK_SERVICE_JOINS}
                 WHERE t.task_id = %s AND e.episode_id = %s
                 """,
                 (task_id, episode_id),

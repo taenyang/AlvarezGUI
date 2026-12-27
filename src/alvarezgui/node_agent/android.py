@@ -51,14 +51,14 @@ class AndroidRuntime:
         self._android_world: dict[str, tuple[Any, Any]] = {}
 
     def initialize_task(
-        self, sandbox_id: str, task_type: str, app_image: str, instruction: str
+        self, sandbox_id: str, task_type: str, app_image: str, instruction: str, *, home_open_app: bool = False
     ) -> dict[str, Any]:
         sandbox = self._get(sandbox_id)
         if sandbox.state not in {SandboxState.READY, SandboxState.RUNNING}:
             raise InvalidStateError(f"cannot initialize task in {sandbox.state}")
         task = resolve_android_task(task_type, app_image)
         if task.task_kind == "android_world":
-            task = replace(task, screen=parse_screen(getattr(self.config, "android_world_screen", "1080x2400@420")))
+            task = replace(task, home_open_app=home_open_app, screen=parse_screen(getattr(self.config, "android_world_screen", "1080x2400@420")))
         self._ui_texts.pop(sandbox_id, None)
         self._set_screen(sandbox_id, task.screen)
         if task.task_kind == "android_world":
@@ -134,11 +134,13 @@ class AndroidRuntime:
             reconnect=lambda: self._adb_reconnect(sandbox_id),
         )
         env.reset(go_home=True)
-        with android_world_env.fixture_directory():
+        with android_world_env.fixture_directory(home_open_app=task.home_open_app):
             task_eval = android_world_tasks.instantiate(*task.android_world, env=env)
-        # Start inside the task's (first) app, as the public traces in the SFT data do, not on the home screen.
-        # ponytail: departs from AndroidWorld's home-screen start; make it a per-task flag if that matters.
-        if task_eval.app_names:
+        if task.home_open_app:
+            # Like episode_runner, reset *after* the fixtures have been prepared.
+            env.reset(go_home=True)
+            self._wait_for_home(sandbox_id)
+        elif task_eval.app_names:
             adb_utils.launch_app(task_eval.app_names[0], env.controller)
             # launch_app returns as soon as the activity starts; the first screenshot was then often the
             # splash (35/86 blank in eval_6b16d60d), and capable models rightly terminated "app not loaded".
@@ -153,6 +155,29 @@ class AndroidRuntime:
             "target_package": task.target_package,
             "foreground_package": self._foreground_package(sandbox_id),
         }
+
+    def _wait_for_home(self, sandbox_id: str) -> None:
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if self._foreground_package(sandbox_id) in {"com.android.launcher3", "com.google.android.apps.nexuslauncher"}:
+                time.sleep(0.6)  # Allow the transition to finish before capturing step zero.
+                return
+            time.sleep(0.2)
+        raise RuntimeOperationError("AndroidWorld home screen not ready")
+
+    def _open_app(self, sandbox_id: str, name: str) -> None:
+        from android_world.env import adb_utils
+        from alvarezgui.node_agent import android_world_env
+
+        env, _ = self._android_world[sandbox_id]
+        if name.lower() in ("webview shell", "webview", "org.chromium.webview_shell"):
+            name = "chrome"
+        if (adb_utils.get_adb_activity(name) == android_world_env.BROWSER_ACTIVITY
+                and self._tasks[sandbox_id].android_world[0].startswith("Browser")):
+            android_world_env.open_browser_page(env)
+        else:
+            adb_utils.launch_app(name, env.controller)
+        self._wait_for_app_content(env)
 
     @staticmethod
     def _wait_for_app_content(env: Any, deadline_seconds: float = APP_CONTENT_SECONDS) -> None:
@@ -250,11 +275,12 @@ class AndroidRuntime:
         if sandbox.state not in {SandboxState.READY, SandboxState.RUNNING}:
             raise InvalidStateError(f"cannot execute action in {sandbox.state}")
         # A thought-action-v1 policy records its reasoning on the action; nothing is executed from it.
+        task = self._tasks.get(sandbox_id)
         action = validate_action({key: value for key, value in action.items() if key != "thought"}
-                                 if isinstance(action, dict) else action)
+                                 if isinstance(action, dict) else action,
+                                 allow_open_app=bool(task and task.home_open_app))
         action_type = action["type"]
         self._ui_texts.pop(sandbox_id, None)
-        task = self._tasks.get(sandbox_id)
         if any(key in action for key in ("x", "x1")):
             if sandbox_id not in self._screen_sizes:
                 self.observe(sandbox_id)  # Normalized coordinates need the real screen size.
@@ -313,6 +339,8 @@ class AndroidRuntime:
             self._type_text(sandbox_id, action['text'])
         elif action_type == "back":
             self._adb(sandbox_id, "shell", "input", "keyevent", "4")
+        elif action_type == "open_app":
+            self._open_app(sandbox_id, action["app_name"].strip())
         elif action_type == "home":
             self._adb(sandbox_id, "shell", "input", "keyevent", "3")
         elif action_type == "enter":

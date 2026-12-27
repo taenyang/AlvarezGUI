@@ -18,7 +18,7 @@ from alvarezgui.h800_pool import POOL_KEYS
 from alvarezgui.node_agent.android_tasks import default_instruction
 from alvarezgui.policy_output import invalid_policy_output
 from alvarezgui.registry import ADAPTER_SQL, RegistryStore, TaskSpec, VersionNotFoundError
-from alvarezgui.task_store import RESIDENT_EVAL_SQL, IdempotencyConflictError, TaskCreateRequest, TaskStore
+from alvarezgui.task_store import AW_HOME_GROUP, IdempotencyConflictError, TaskCreateRequest, TaskStore
 
 ACTIVE_STATUSES = ("QUEUED", "ALLOCATING", "RUNNING_ENV", "WAITING_MODEL")
 
@@ -50,14 +50,14 @@ def _retry_delay_seconds(attempts: int, slot: tuple[Any, ...]) -> float:
 def _retry_due(row: dict[str, Any], attempts: int, slot: tuple[Any, ...]) -> bool:
     delay = _retry_delay_seconds(attempts, slot)
     return datetime.now(timezone.utc) >= row["updated_at"] + timedelta(seconds=delay)
-# An H800 evaluation's model is ready once its own pod published an endpoint, or the console put that
-# version online on H800 as a resident deployment (its pod serves every evaluation of the version).
-READY_MODELS_SQL = f"""ARRAY(
+
+
+# A public deployment of the same weights does not make an evaluation ready.
+READY_MODELS_SQL = """ARRAY(
                       SELECT v.version FROM jsonb_array_elements_text(ev.model_versions) AS v(version)
-                      WHERE v.version IN (SELECT me.model_version FROM evaluation_model_endpoints AS me
-                                          WHERE me.eval_id = ev.eval_id)
-                         OR v.version IN (SELECT d.model_version FROM model_deployments AS d
-                                          WHERE d.endpoint IS NOT NULL AND {RESIDENT_EVAL_SQL})
+                      WHERE ev.model_endpoint IS NOT NULL OR EXISTS (
+                          SELECT 1 FROM evaluation_model_endpoints AS me
+                          WHERE me.eval_id = ev.eval_id AND me.model_version = v.version AND me.endpoint IS NOT NULL)
                       ORDER BY v.version)"""
 ROLLOUT_PRIORITY = 5
 
@@ -84,6 +84,8 @@ def effective_capacity(capacity: dict[str, Any], limits: dict[str, Any]) -> dict
 class EvaluationRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"(?s).*\S.*")
     model_versions: list[str] = Field(min_length=1, max_length=6)
+    # Per-arm opt-in. Persist on each trial, including infrastructure retries.
+    home_open_app_versions: list[str] = Field(default_factory=list)
     tasks: list[TaskSpec] = Field(min_length=1)
     trials_per_task: int = Field(default=1, ge=1, le=50)
     max_steps: int = Field(default=5, ge=1, le=80)
@@ -116,6 +118,11 @@ class EvaluationRequest(BaseModel):
     def _bounded(self) -> "EvaluationRequest":
         from alvarezgui.node_agent.android_world_tasks import is_formal_eval_image
 
+        if self.home_open_app_versions and (
+            not set(self.home_open_app_versions) <= set(self.model_versions)
+            or any(spec.task_type != "android_world" for spec in self.tasks)
+        ):
+            raise ValueError("home_open_app_versions requires selected AndroidWorld models")
         if any(spec.task_type == "osworld" for spec in self.tasks):
             from alvarezgui.node_agent.osworld_tasks import DRIVE_TASKS, drive_settings_dir
 
@@ -176,6 +183,7 @@ class ServingFailure(BaseModel):
 class DeploymentStatusRequest(ModelEndpointRequest):
     """The launcher reports a resident H800 deployment: its endpoint, or None plus why it is not serving."""
 
+    rsi_owner: str | None = Field(default=None, min_length=1)
     error: str | None = Field(default=None, max_length=2000)
 
 
@@ -459,6 +467,8 @@ class ConsoleStore:
         if request.runtime_backend == "auto" and runtime_backend != "mixed":
             # Preserve idempotency for pre-auto requests that defaulted to Firecracker.
             fingerprint_values["runtime_backend"] = runtime_backend
+        if not request.home_open_app_versions:
+            del fingerprint_values["home_open_app_versions"]
         if request.output_format is None:
             del fingerprint_values["output_format"]
         if request.step_budget == "fixed":  # replays of requests made before step_budget existed
@@ -554,7 +564,8 @@ class ConsoleStore:
                                 runtime_backend=backends[task_index],
                             ),
                             f"{eval_id}:{model_version}:{task_index}:{seed}",
-                            {"eval_id": eval_id},
+                            {"eval_id": eval_id, **({"group_id": AW_HOME_GROUP}
+                                if model_version in request.home_open_app_versions else {})},
                         )
         return {"eval_id": eval_id, "name": evaluation_name, "runtime_backend": runtime_backend}, True
 
@@ -770,14 +781,13 @@ class ConsoleStore:
         return created
 
     def list_rollouts(self, run_id: str, round_number: int | None = None,
-                      actions_only: bool = False) -> list[dict[str, Any]]:
-        """The latest attempt of each rollout slot, with ``attempts`` counting its runs. ``actions_only``
-        keeps just step_id and action in ``step_records`` (the console's view; observations are ~25x larger)."""
+                      actions_only: bool = False, *, history_only: bool = False) -> list[dict[str, Any]]:
+        """Latest attempt per slot. History replay needs only slot keys and outcomes, never step records."""
         where, params = "t.run_id = %s", (run_id,)
         if round_number is not None:
             where, params = where + " AND t.round = %s", params + (round_number,)
         with self.connection.transaction():
-            trials = self._trials(where, params, include_steps=True, actions_only=actions_only)
+            trials = self._trials(where, params, include_steps=True, actions_only=actions_only, history_only=history_only)
         # A slot is (round, group, seed); _trials orders attempts by creation, so the last one wins.
         latest: dict[tuple[Any, ...], dict[str, Any]] = {}
         attempts: dict[tuple[Any, ...], int] = {}
@@ -857,7 +867,7 @@ class ConsoleStore:
                 return []
             rows = self.connection.execute(
                 f"""
-                SELECT t.eval_id, t.task_type, t.instruction, t.app_image, t.policy_version, t.max_steps,
+                SELECT t.eval_id, t.group_id, t.task_type, t.instruction, t.app_image, t.policy_version, t.max_steps,
                        t.temperature, t.seed, t.runtime_backend, t.status, t.updated_at, e.result, e.cancel_reason
                 FROM tasks AS t JOIN episodes AS e ON e.task_id = t.task_id
                 JOIN model_versions AS m ON m.version = t.policy_version
@@ -892,7 +902,7 @@ class ConsoleStore:
                         temperature=row["temperature"], seed=row["seed"], runtime_backend=row["runtime_backend"],
                     ),
                     f"{row['eval_id']}:{row['policy_version']}:{row['app_image']}:{row['seed']}:attempt-{attempts[slot] + 1}",
-                    {"eval_id": row["eval_id"]},
+                    {"eval_id": row["eval_id"], **({"group_id": row["group_id"]} if row["group_id"] else {})},
                 )
                 created.append(result)
         return created
@@ -905,7 +915,7 @@ class ConsoleStore:
         return [row["eval_id"] for row in rows]
 
     def _trials(self, where: str, params: tuple[Any, ...], include_steps: bool = False,
-                actions_only: bool = False) -> list[dict[str, Any]]:
+                actions_only: bool = False, history_only: bool = False) -> list[dict[str, Any]]:
         rows = self.connection.execute(
             f"""
             SELECT t.task_id, t.policy_version, t.task_type, t.app_image, t.instruction, t.seed, t.status,
@@ -917,6 +927,9 @@ class ConsoleStore:
             """,
             params,
         ).fetchall()
+        if history_only:
+            return [dict(round=r['round'], group_id=r['group_id'], seed=r['seed'], app_image=r['app_image'],
+                         outcome=trial_outcome(r['status'], r['result'])) for r in rows]
         steps_by_episode: dict[str, list[dict[str, Any]]] = {}
         if rows:
             # actions_only skips observation and keeps only what model_steps / latencies_ms read below:

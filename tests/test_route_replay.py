@@ -32,6 +32,53 @@ def sample(tmp_path):
     return row, torch.tensor([[1, 2, 3, 4, 5]]), torch.tensor([[-100, -100, 3, 4, 5]])
 
 
+def test_flat_memory_rollout_preserves_trace_and_next_prompt(tmp_path):
+    from alvarezgui import working_memory as wm
+    from alvarezgui.model import rollout_input_digest
+    from alvarezgui.policy_training import check_memory_target, validate_rows
+    from alvarezgui.training_agent import TrainingAgent, rollout_metrics
+
+    vocab = pytest.importorskip('tokenizers')
+    tok = vocab.Tokenizer(vocab.models.WordLevel({'[UNK]': 0}, unk_token='[UNK]'))
+    tok.save(str(tmp_path / 'tokenizer.json'))
+    (tmp_path / 'config.json').write_text(json.dumps(CONFIG))
+    policy = dict(output_format=wm.FORMAT, history_steps=16, memory_profile=wm.GATED,
+                  coordinate_space='normalized-1000')
+    (tmp_path / 'policy_config.json').write_text(json.dumps(policy))
+    image = Image.new('RGB', (2, 2))
+    service = SglangService('v', str(tmp_path), 'http://unused', route_dir=tmp_path / 'routes')
+    req = InferenceRequest(request_id='e-0', model_version='v', image_uri='memory://screen',
+                           instruction='A', temperature=1, trace_rollout=True)
+    raw = '{"thought":"Saved.","memory_update":{"progress":"Saved."},"type":"back"}'
+    choice = dict(message={'content': raw}, response_token_ids=[3, 4], prompt_token_ids=[1, 2],
+                  logprobs=dict(content=[dict(logprob=-1), dict(logprob=-2)]))
+    with patch('alvarezgui.sglang_adapter.urlopen') as http, patch('alvarezgui.sglang_adapter._read_image', return_value=image):
+        http.return_value.__enter__.return_value.read.return_value = json.dumps(
+            dict(choices=[choice], sglext=dict(routed_experts=encoded()))).encode()
+        reply = service.infer(req)
+    assert reply.raw_output == raw and reply.memory_normalized
+    action = dict(reply.action)
+    memory = wm.apply({}, action.pop('memory_update'))
+    trace = reply.rollout_trace.model_dump()
+    assert trace['token_ids'] == [3, 4] and trace['logprobs'] == [-1., -2.] and trace['route_key']
+    steps = [dict(step_id=0, done=False, action=action, model_output=dict(output_format=wm.FORMAT,
+             raw_output=raw, memory_after=memory, rollout_trace=trace, memory_normalized=True)),
+             dict(step_id=1, done=True, action={'type': 'back'}, model_output=dict(output_format=wm.FORMAT,
+             raw_output='{"thought":"Return.","memory_update":{},"type":"back"}'))]
+    win = dict(episode_id='e', instruction='A', group_id='g', outcome='success', reward_total=1,
+               step_records=steps, steps=2)
+    rollouts = [win, dict(win, episode_id='f', outcome='unsuccessful', reward_total=0, step_records=[], steps=0)]
+    assert rollout_metrics(rollouts)['rollout/flat_set_rate'] == .5
+    run = dict(run_id='run_x', algorithm='dr_grpo', config={'max_steps': 50})
+    rows = TrainingAgent(MagicMock(), work_root=tmp_path).rows(run, 0, rollouts, str(tmp_path))
+    validate_rows(rows, wm.FORMAT, 'dr_grpo')
+    check_memory_target(rows[0], tok)
+    assert rows[0]['conversations'][-1]['content'] == raw and rows[0]['rollout_trace'] == trace
+    assert rollout_input_digest(rows[0]['conversations'][0]['content'], image) == trace['input_digest']
+    next_req = req.model_copy(update={'history': [action], 'memory': memory})
+    assert rows[1]['conversations'][0]['content'] == service.body(next_req, image)['messages'][0]['content'][1]['text']
+
+
 def test_route_capture_and_hot_swap(tmp_path):
     (tmp_path / 'config.json').write_text(json.dumps(CONFIG))
     (tmp_path / 'policy_config.json').write_text(json.dumps(dict(output_format='action-v1',

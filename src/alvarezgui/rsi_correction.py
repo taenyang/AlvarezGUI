@@ -4,7 +4,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import time
 import uuid
+from contextlib import contextmanager
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 from alvarezgui import working_memory as wm
 from alvarezgui.action import validate_action
@@ -15,13 +19,88 @@ from alvarezgui.policy_output import parse_policy_output, retry_hint
 from alvarezgui.rsi_policy import excluded_seed
 
 
-def deployment(connection, version: str) -> HttpModelService:
+def deployment(connection, version: str, *, owner: str | None = None) -> HttpModelService:
     row = connection.execute(
-        "SELECT endpoint, token FROM model_deployments WHERE model_version = %s AND endpoint IS NOT NULL",
-        (version,)).fetchone()
+        "SELECT endpoint, token FROM model_deployments WHERE model_version = %s "
+        "AND rsi_owner IS NOT DISTINCT FROM %s AND endpoint IS NOT NULL",
+        (version, owner)).fetchone()
     if not row or not row["endpoint"]:
-        raise ValueError("同状态纠错需要先上线本轮完整底座模型；不会自动申请 GPU")
+        raise ValueError("同状态纠错需要在线底座，请先上线或确认按需部署 H800")
     return HttpModelService(row["endpoint"], 180, row["token"])
+
+
+def student_healthy(row):
+    request = Request(row['endpoint'].rstrip('/') + '/health',
+                      headers={'Authorization': 'Bearer ' + (row['token'] or '')})
+    try:
+        with urlopen(request, timeout=4) as response:
+            return response.status == 200
+    except OSError:
+        return False
+
+
+def wait_student(connection, version, owner, *, check_active, auto=True, reconnect=False):
+    """Wait only for the initially selected owner (None means a public service)."""
+    from alvarezgui.h800_launcher import CFS_ROOT
+    work = CFS_ROOT / 'alvarez-deployments' / quote(version, safe='')
+    deadline = time.monotonic() + 1200
+    loading = False
+    since = time.time()
+    while True:
+        check_active()
+        row = connection.execute("""
+            SELECT endpoint, token, error, rsi_owner FROM model_deployments WHERE model_version = %s
+        """, (version,)).fetchone()
+        if not row:
+            raise ValueError('学生模型未上线或部署已撤销')
+        if row['rsi_owner'] != owner:
+            raise ValueError('学生服务归属已变化或由另一轮使用，请检查部署后重试')
+        if row['error']:
+            raise ValueError('学生部署失败，请检查 H800 上线日志')
+        if row['endpoint'] and (not reconnect or student_healthy(row)):
+            return
+        if not loading and owner is not None:
+            # Both dedicated and pool pod.sh append this line when the container actually starts.
+            try:
+                started = (work / 'run.log').stat().st_mtime >= since
+            except FileNotFoundError:
+                started = False
+            if started:
+                loading = True
+                deadline = time.monotonic() + 1200
+                print('RSI student pod started; separate 20 min loading window', flush=True)
+        if not auto or time.monotonic() >= deadline:
+            stage = '模型加载' if loading else 'GPU 排队或服务恢复'
+            raise ValueError(f'学生部署未就绪（{stage}），请检查 H800 服务后重试')
+        time.sleep(5)
+
+
+@contextmanager
+def recording_student(connection, version: str, round_id: str, *, auto: bool, check_active):
+    """The runner holds the round advisory lock. Never replace or release a manual service."""
+    from alvarezgui.registry import RegistryStore
+
+    check_active()
+    with connection.transaction():
+        RegistryStore(connection).require_full_weights([version])
+        owner = None
+        if auto:
+            connection.execute("""
+                INSERT INTO model_deployments (model_version, rsi_owner) VALUES (%s, %s)
+                ON CONFLICT (model_version) DO NOTHING
+            """, (version, round_id))
+            row = connection.execute('SELECT rsi_owner FROM model_deployments WHERE model_version = %s FOR SHARE',
+                                     (version,)).fetchone()
+            if not row or row['rsi_owner'] not in (None, round_id):
+                raise ValueError('学生部署已撤销或另一轮正在使用临时学生部署')
+            owner = row['rsi_owner']
+    try:
+        wait_student(connection, version, owner, auto=auto, check_active=check_active)
+        yield owner
+    finally:
+        if owner is not None:
+            connection.execute('DELETE FROM model_deployments WHERE model_version = %s AND rsi_owner = %s',
+                               (version, round_id))
 
 
 def require_training_seed(seed: int) -> None:
@@ -60,7 +139,7 @@ def propose(service, version: str, seed: int, goal: str, png: bytes, history: li
     if response.output_format != expected:
         raise ModelError(f'same-state recording requires a {expected} student')
     try:
-        action = parse_policy_output(json.dumps(response.action), response.output_format)
+        action = parse_policy_output(json.dumps(response.action), response.output_format, memory_profile=memory_profile)
         if memory is not None:
             wm.apply(memory, action['memory_update'], profile=memory_profile)
     except ValueError as exc:

@@ -45,6 +45,30 @@ def test_schema_and_atomic_memory_limits():
         wm.check_tokens({}, tok, 'x' * 385)
 
 
+def test_memory_budget_excludes_template_suffix_but_supervises_it():
+    import torch
+    from alvarezgui.policy_training import _masked_batch
+
+    tok = SimpleNamespace(encode=lambda text, **kwargs: list(text), pad_token_id=0)
+    processor = SimpleNamespace(tokenizer=tok)
+    content = json.dumps({'thought': 'go', 'memory_update': {}, 'type': 'back'}).ljust(384)
+    row = dict(id='boundary', output_format=wm.FORMAT, memory={}, conversations=[dict(content=content)])
+
+    class Batch(dict):
+        input_ids = property(lambda self: self['input_ids'])
+
+    def prepare(*args, prompt_only=False, **kwargs):
+        ids = [1] if prompt_only else [1] + [2] * len(row['conversations'][0]['content']) + [3, 4]
+        return Batch(input_ids=torch.tensor([ids])), len(ids)
+
+    with patch('alvarezgui.policy_training._prepare', side_effect=prepare):
+        _, labels = _masked_batch(processor, row, torch, family=None)
+        assert labels.tolist() == [[-100] + [2] * 384 + [3, 4]]
+        row['conversations'][0]['content'] += ' '
+        with pytest.raises(DatasetValidationError, match='boundary.*completion exceeds 384 tokens'):
+            _masked_batch(processor, row, torch, family=None)
+
+
 def make_raw(tmp_path, count=19):
     pic = tmp_path / 'screen.png'
     Image.new('RGB', (30, 40)).save(pic)

@@ -22,7 +22,7 @@ from alvarezgui.config import MAX_SANDBOXES, Settings
 from alvarezgui.db import connect
 from alvarezgui.model import InferenceRequest, InvalidActionOutputError, ModelService, ModelUnavailableError
 from alvarezgui.model_http import HttpModelService
-from alvarezgui.policy_output import MAX_HISTORY, action_space_for, retry_hint
+from alvarezgui.policy_output import MAX_HISTORY, action_space_for
 from alvarezgui.node_agent.factory import runtime_from_settings
 from alvarezgui.node_agent.osworld import OsworldRuntime
 from alvarezgui.node_agent.runtime import (
@@ -43,25 +43,18 @@ from alvarezgui.queue import (
     lifecycle_stream_for_node,
     stream_for_backend,
 )
-from alvarezgui.task_store import TaskStore
+from alvarezgui.task_store import AW_HOME_GROUP, TaskStore
 
 
 log = logging.getLogger("alvarezgui.consumer")
 # Under the scheduler's 5-minute stale-ALLOCATING threshold.
 ALLOCATING_TOUCH_SECONDS = 60
-# Re-asks (with a hint) before a malformed reply fails the step.
-# ponytail: fixed count; make it a per-evaluation knob if rollouts need a different budget.
-INVALID_OUTPUT_RETRIES = 2
 
 
-def harness_hints_enabled(context: dict[str, Any]) -> bool:
-    """Whether this trial may be steered by a prompt hint.
+def home_open_app(context: dict[str, Any]) -> bool:
+    return (context.get('task_type') == 'android_world' and context.get('group_id') == AW_HOME_GROUP
+            and bool(context.get('eval_id')) and not context.get('run_id'))
 
-    A hint changes the prompt, so the step it produces is off-policy: an RL rollout row is rebuilt from the
-    plain prompt, and training on a hinted completion teaches the model against a context it never saw.
-    Hints are therefore evaluation-only; production rollouts keep every prompt byte-identical to training.
-    """
-    return bool(context.get("eval_id")) and not context.get("run_id")
 
 # Replacement after endpoint withdrawal took 37 min on eval_deb48a90 (12-19).
 H800_MODEL_WAIT_SECONDS = 2700
@@ -410,6 +403,8 @@ class Consumer:
                 if not isinstance(self.runtime, OsworldRuntime):
                     raise RuntimeOperationError('OSWorld evaluation requires the desktop runtime')
                 initialized = self.runtime.initialize_task(*args, reference_timing=True)
+            elif home_open_app(context):
+                initialized = self.runtime.initialize_task(*args, home_open_app=True)
             else:
                 initialized = self.runtime.initialize_task(*args)
         except Exception as exc:
@@ -474,9 +469,7 @@ class Consumer:
                 observation = self.runtime.observe(sandbox_id)
                 action, model_output = self._next_action(context, observation, sandbox_id, lease_id)
             except InvalidActionOutputError as exc:
-                # Raised only after _next_action spent its hinted retries. Record the rejected output as a
-                # step (its raw text becomes a training row with the episode's penalty), then end the
-                # episode as invalid output; nothing ran on the screen.
+                # Record the first rejected output for audit. No device action or memory commit.
                 invalid = str(exc)
                 action = {"type": "terminate", "reason": "invalid_output"}
                 model_output = {"raw_output": exc.raw_output, "model_version": context["policy_version"],
@@ -585,26 +578,11 @@ class Consumer:
                 timeout_ms=int(self.settings.model_request_timeout_seconds * 1000),
                 seed=_step_seed(context.get("seed"), context["current_step"]),
                 action_space=action_space_for(context.get("task_type", "")),
+                allow_open_app=home_open_app(context),
                 trace_rollout=bool(context.get('run_id')) and not context.get('eval_id'),
             )
-            # A malformed reply re-asks with a hint naming the fault, up to INVALID_OUTPUT_RETRIES times:
-            # a plain retry would repeat it under greedy decoding. Retries are not recorded as steps
-            # (nothing ran on the screen); one malformed reply used to end the episode at step 1.
-            # Evaluation-only: the retried completion was produced under a hint, so it is off-policy and
-            # must not become an RL training row. A rollout keeps its unretried invalid output, which is
-            # exactly the format failure the policy has to learn to avoid.
-            retries = INVALID_OUTPUT_RETRIES if harness_hints_enabled(context) else 0
-            for remaining in range(retries, -1, -1):
-                try:
-                    response = model_service.infer(request)
-                    break
-                except InvalidActionOutputError as exc:
-                    if remaining == 0:
-                        raise
-                    log.info("task %s step %s: re-asking after %r",
-                             context["task_id"], context["current_step"], (exc.raw_output or "")[:80])
-                    request = request.model_copy(update={"hint": retry_hint(
-                        exc.raw_output, exc.output_format or "action-v1")})
+            # One prediction per decision. Only service unavailability is retried by _run_episode.
+            response = model_service.infer(request)
             model_output = {
                 "raw_output": response.raw_output,
                 "model_version": response.model_version,
@@ -614,7 +592,6 @@ class Consumer:
                 **({'rollout_trace': response.rollout_trace.model_dump(exclude_none=True)}
                    if request.trace_rollout and response.rollout_trace else {}),
                 **({'memory_normalized': True} if getattr(response, 'memory_normalized', False) is True else {}),
-                **({"invalid_retries": retries - remaining} if remaining < retries else {}),
             }
             # A thought-action-v1 reply carries its reasoning alongside the action. Keep it on the recorded
             # step (recent_actions feeds it back as history) but never hand it to the runtime, whose action
@@ -627,7 +604,7 @@ class Consumer:
                 delta = payload.pop('memory_update')
                 model_output.update(memory_update=delta, memory_after=wm.apply(request.memory, delta))
             action = validate_action({k: v for k, v in payload.items() if k != "thought"},
-                                     request.action_space)
+                                     request.action_space, allow_open_app=request.allow_open_app)
             if isinstance(thought, str) and thought.strip():
                 action = {**action, "thought": thought}
             if not self._store_call("heartbeat_lease", lease_id, sandbox_id, self.lease_ttl):

@@ -363,6 +363,10 @@ class H800LauncherTest(unittest.TestCase):
             serve_round(1, "abc-r0")  # Round 1 sampled with the round-0 policy...
             launcher.tick()  # ...and skipped; round 2's service starts in the same tick.
             self.assertEqual(list(launcher.deployments), ["alvarez-roll-abc-2"])
+            self.assertEqual(agent.metrics.call_args.args[:2], ('run_abc', 1))
+            self.assertEqual(agent.metrics.call_args.args[2]['sampling/train_rows'], 0)
+            self.assertEqual(agent.metrics.call_args.args[2]['sampling/slots'], 1)
+            self.assertEqual(json.loads((run_dir / 'round-0/rollout-summary.json').read_text())['sampling/train_rows'], 1)
             serve_round(2, "abc-r0")
             (run_dir / "round-2/REQUESTED").write_text("abc-r0")  # Resume a pre-backend round.
             launcher.tick()
@@ -379,6 +383,34 @@ class H800LauncherTest(unittest.TestCase):
             self.assertEqual(agent.finish.call_args.args[3], (root / "alvarez-checkpoints/run_abc/round-2").as_uri())
             agent.publish.assert_called_once_with(run | {"run_id": "run_abc"}, "abc-r2")
             self.assertTrue((run_dir / "DONE").exists())
+
+    def test_online_retention_waits_for_policy_swap_and_runs_once(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            launcher = FakeLauncher(root, root, MagicMock())
+            run = {'run_id': 'run_abc', 'algorithm': 'dr_grpo', 'base_model': 'base',
+                   'config': {'rounds': 20, 'checkpoint_every': 5}}
+            run_dir = root / 'alvarez-runs/run_abc'
+            work = run_dir / 'round-17'
+            output = root / 'alvarez-checkpoints/run_abc/round-17'
+            work.mkdir(parents=True)
+            output.mkdir(parents=True)
+            (work / 'spec.json').write_text(json.dumps({'output_dir': str(output)}))
+            (work / 'rollout-summary.json').write_text('{}')
+            (output / 'metrics.json').write_text('{"step_count": 8}')
+            launcher.save_online_state(run_dir, {'round': 17, 'step_offset': 10, 'resident': True})
+            launcher.trained_resident = MagicMock(return_value=True)
+            launcher.agent.register.return_value = 'run_abc-r17'
+            launcher.rollout_service_ready = MagicMock(side_effect=[False, True, True])
+            launcher.agent.finished_rollouts.return_value = None
+            self.assertTrue(launcher.advance_online(run, run_dir))
+            state = json.loads((run_dir / 'online.json').read_text())
+            self.assertEqual((state['round'], state['policy_path'], state['step_offset']), (18, str(output), 18))
+            self.assertFalse(launcher.advance_online(run, run_dir))  # Still serving r16.
+            launcher.agent.prune_checkpoints.assert_not_called()
+            self.assertFalse(launcher.advance_online(run, run_dir))  # Swapped, queue rollouts.
+            self.assertFalse(launcher.advance_online(run, run_dir))  # Polling must not repeat cleanup.
+            launcher.agent.prune_checkpoints.assert_called_once_with(run, 'run_abc-r17', online_uri=output.as_uri())
 
     def test_resident_online_run_keeps_one_worker_and_one_rollout_service(self) -> None:
         """One worker and one sglang service for the whole run, weights swapped
@@ -543,6 +575,32 @@ class H800LauncherTest(unittest.TestCase):
             self.assertEqual(launcher.deployments, {})
             self.assertEqual((run_dir / "DONE").read_text(), "control plane status DELETED\n")
             launcher.agent.finish.assert_not_called()
+
+    def test_memory_sft_checks_all_rows_before_allocating_a_pod(self) -> None:
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from alvarezgui import working_memory as wm
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            launcher = FakeLauncher(root, root / 'gpu', MagicMock())
+            model = root / 'base'
+            model.mkdir()
+            (model / 'model.safetensors').touch()
+            data = root / 'train.jsonl'
+            image = root / 'img.png'
+            image.touch()
+            data.write_text(''.join(json.dumps(dict(id=str(n), memory={}, image=str(image), conversations=[
+                dict(content='{"memory_update":{}}'.ljust(n))])) + '\n' for n in [384, 385]))
+            run = dict(run_id='run_budget', algorithm='sft', base_model_checkpoint_uri=model.as_uri(),
+                       dataset_source=data.as_uri(), config=dict(output_format=wm.FORMAT))
+            tok = SimpleNamespace(encode=lambda text, **kw: list(text))
+            with patch.dict('sys.modules', tokenizers=SimpleNamespace(Tokenizer=MagicMock())), \
+                    patch('tokenizers.Tokenizer.from_file', return_value=tok):
+                launcher.start(run)
+            self.assertFalse(launcher.deployments)
+            launcher.agent.finish.assert_called_once()
+            self.assertIn("row '385': completion exceeds 384 tokens", launcher.agent.finish.call_args.args[2]['error'])
 
     def test_lora_sft_stages_original_adapter_but_keeps_full_base_and_eval_baseline(self) -> None:
         from unittest.mock import patch
@@ -796,6 +854,78 @@ class H800LauncherTest(unittest.TestCase):
             launcher.advance_serving(evaluation, root / "alvarez-serving/eval_a")
             self.assertIn("alvarez-eval-a-m0", launcher.deployments)  # An error retry reactivates the model.
 
+    def test_staggered_retries_stage_missing_model_without_replacing_existing_slot(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory, "cfs")
+            launcher = FakeLauncher(root, Path(directory, "gpu"), MagicMock())
+            launcher.serving_model = lambda version: Path(directory, version)
+            evaluation = {"eval_id": "eval_a", "model_versions": ["base", "sft"],
+                          "active_versions": ["sft"], "output_format": "desktop-thought-action-v1"}
+            launcher.start_serving(evaluation)
+            work = root / "alvarez-serving/eval_a"
+            first = work / "models/0"
+            token = (first / "token").read_bytes()
+            self.assertEqual(json.loads((first / "spec.json").read_text())["model_version"], "sft")
+            # A different version becomes retryable after the serving directory was created.
+            evaluation["active_versions"] = ["base", "sft"]
+            launcher.advance_serving(evaluation, work)
+            second = work / "models/1"
+            self.assertEqual(sorted(launcher.deployments), ["alvarez-eval-a-m0", "alvarez-eval-a-m1"])
+            spec = json.loads((second / "spec.json").read_text())
+            self.assertEqual((spec["model_version"], spec["index"], spec["output_format"]),
+                             ("base", 1, evaluation["output_format"]))
+            self.assertEqual((first / "token").read_bytes(), token)
+            second_token = (second / "token").read_bytes()
+            self.assertNotEqual(second_token, token)
+            evaluation["active_versions"] = ["base"]
+            launcher.advance_serving(evaluation, work)
+            self.assertEqual(list(launcher.deployments), ["alvarez-eval-a-m1"])
+            self.assertEqual((second / "token").read_bytes(), second_token)
+            self.assertEqual(launcher.model_dirs(work), [first, second])
+
+    def test_base_retry_inherits_paired_protocol_even_when_trained_arm_is_finished(self):
+        from alvarezgui import working_memory as wm
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            launcher = FakeLauncher(root / 'cfs', root / 'gpu', MagicMock())
+            launcher.serving_model = lambda version: root / version
+            for version in ('base', 'sft', 'other'):
+                (root / version).mkdir()
+            config = root / 'sft/policy_config.json'
+            config.write_text(json.dumps({'output_format': wm.FORMAT, 'memory_profile': wm.PATCH}))
+            evaluation = dict(eval_id='eval_pair', model_versions=['base', 'sft'], active_versions=['base'])
+            work = launcher.stage_eval_model(evaluation, root, 0, 'base')
+            spec = json.loads((work / 'spec.json').read_text())
+            self.assertEqual((spec['output_format'], spec['base_memory_profile']), (wm.FORMAT, wm.PATCH))
+            with self.assertRaisesRegex(ValueError, 'differs from trained'):
+                launcher._evaluation_protocol(dict(evaluation, output_format='action-v1'), root / 'base')
+            (root / 'other/policy_config.json').write_text(json.dumps({'output_format': 'desktop-thought-action-v1'}))
+            self.assertEqual(launcher._evaluation_protocol(dict(model_versions=['base', 'other']), root / 'base'),
+                             {'output_format': 'desktop-thought-action-v1'})
+            with self.assertRaisesRegex(ValueError, 'ambiguous'):
+                launcher._evaluation_protocol(dict(model_versions=['base', 'sft', 'other']), root / 'base')
+
+    def test_only_late_retry_remains_after_interrupted_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory, "cfs")
+            launcher = FakeLauncher(root, Path(directory, "gpu"), MagicMock())
+            launcher.serving_model = lambda version: Path(directory, version)
+            evaluation = {"eval_id": "eval_a", "model_versions": ["base", "sft"], "active_versions": ["base"]}
+            launcher.start_serving(evaluation)
+            work = root / "alvarez-serving/eval_a"
+            second = work / "models/1"
+            second.mkdir()
+            (second / "spec.json.tmp").write_text('{"index":')
+            evaluation["active_versions"] = ["sft"]
+            launcher.advance_serving(evaluation, work)
+            self.assertEqual(list(launcher.deployments), ["alvarez-eval-a-m1"])
+            self.assertEqual(json.loads((second / "spec.json").read_text())["model_version"], "sft")
+            self.assertFalse((second / "spec.json.tmp").exists())
+            launcher.stop_serving("eval_a", work, "no trial left")
+            self.assertFalse(launcher.deployments)
+            self.assertFalse(any((model / "token").exists() for model in launcher.model_dirs(work)))
+
     def test_model_pod_restart_cap_fails_the_evaluation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory, "cfs")
@@ -809,9 +939,8 @@ class H800LauncherTest(unittest.TestCase):
             self.assertIn("m1", launcher.serving_failed.call_args.args[2])
             self.assertIn("restarted more than", launcher.serving_failed.call_args.args[2])
 
-    def test_resident_deployment_serves_a_version_and_its_evaluation_gets_no_pod(self) -> None:
-        """The console puts a version online on H800: one pod serves it, an evaluation of it reuses that pod,
-        and withdrawing the version deletes the pod."""
+    def test_public_deployment_never_serves_evaluation_or_rollout(self) -> None:
+        """Even identical weights require independent public, evaluation and rollout services."""
         with tempfile.TemporaryDirectory() as directory:
             root, serving = Path(directory, "cfs"), Path(directory, "gpu")
             model = root / "alvarez-models/M"
@@ -854,29 +983,21 @@ class H800LauncherTest(unittest.TestCase):
             deployments[0]["endpoint"] = "http://10.0.0.5:4321"  # What the control plane stored.
             launcher.tick()
             self.assertEqual(reports(), [("http://10.0.0.5:4321", None)])  # Unchanged: not republished.
-            self.assertEqual(launcher.resident_versions, {"M"})
-
-            # An evaluation of that version gets no pod of its own: its trials use the resident endpoint.
             evaluation = {"eval_id": "eval_a", "model_versions": ["M", "other"], "model_endpoint": None}
             launcher.serving_model = lambda version: model
             launcher.start_serving(evaluation)
             pod = root / "alvarez-serving/eval_a/models/0/spec.json"
-            self.assertEqual(sorted(launcher.deployments), sorted([name, "alvarez-eval-a-m0"]))
-            self.assertEqual(json.loads(pod.read_text())["model_version"], "other")
-
-            # The strict resident still serves rollouts, never compatibility evaluations.
-            deployments[0]['eval_memory_compat'] = 'flat-set-v1'
+            self.assertEqual(set(launcher.deployments), {name, 'alvarez-eval-a-m0', 'alvarez-eval-a-m1'})
+            self.assertEqual(json.loads(pod.read_text())['model_version'], 'M')
+            rollout = root / 'alvarez-runs/run_abc/round-0'
+            rollout.mkdir(parents=True)
+            state = dict(policy_version='M', policy_path=str(model))
+            self.assertFalse(launcher.rollout_service_ready({'run_id': 'run_abc'}, state, rollout))
+            self.assertIn('alvarez-roll-abc-0', launcher.deployments)
+            deployments.clear()
             launcher.tick_deployments()
-            self.assertEqual(launcher.resident_versions, {'M'})
-            launcher.start_serving({'eval_id': 'eval_b', 'model_versions': ['M']})
-            dedicated = root / 'alvarez-serving/eval_b/models/0/spec.json'
-            self.assertEqual(json.loads(dedicated.read_text())['model_version'], 'M')
-
-            deployments.clear()  # Taken offline from the console.
-            launcher.tick()
-            self.assertEqual(sorted(launcher.deployments), [])
             self.assertFalse(work.exists())
-            self.assertEqual(launcher.resident_versions, set())
+            self.assertEqual(set(launcher.deployments), {'alvarez-eval-a-m0', 'alvarez-eval-a-m1', 'alvarez-roll-abc-0'})
 
     def test_failed_deployment_is_reported_once_and_restarted_when_asked_again(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1005,13 +1126,11 @@ class H800LauncherTest(unittest.TestCase):
             for folder, backend in [(work.parent, 'sglang'), (work, 'hf')]:
                 (folder / 'serve').mkdir(parents=True)
                 (folder / 'serve/spec.json').write_text(json.dumps({'backend': backend}))
-            self.assertEqual(launcher.rollout_backend('base', work), 'hf')
-            launcher.resident_versions.add('base')
-            self.assertIsNone(launcher.rollout_backend('base', work))
-            published = launcher.deployment_work('base')
-            published.mkdir(parents=True)
-            (published / 'spec.json').write_text(json.dumps({'models': {'base': {'backend': 'sglang'}}}))
-            self.assertEqual(launcher.rollout_backend('base', work), 'sglang')
+            self.assertEqual(launcher.rollout_backend(work), 'hf')
+            (work / 'serve/spec.json').unlink()
+            self.assertEqual(launcher.rollout_backend(work), 'sglang')
+            (work.parent / 'serve/spec.json').unlink()
+            self.assertIsNone(launcher.rollout_backend(work))
 
     def test_rl_training_uses_rollout_output_format(self) -> None:
         from unittest.mock import patch

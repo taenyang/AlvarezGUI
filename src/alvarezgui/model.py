@@ -28,6 +28,7 @@ class InferenceRequest(BaseModel):
     # Which device the screenshot is from. A base model is prompted in that space's format; a fine-tuned
     # checkpoint must have been trained on it (serving refuses the mismatch instead of mis-acting).
     action_space: Literal["android", "desktop"] = "android"
+    allow_open_app: bool = False
     trace_rollout: bool = False
 
 

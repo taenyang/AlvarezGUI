@@ -241,52 +241,33 @@ class PolicyModelServiceTest(unittest.TestCase):
         self.assertEqual(trial_outcome("FAILED", {"error": str(error.exception)}), "invalid_output")
         self.assertEqual(recorded[-1][4], tap)  # The step keeps the action the model chose.
 
-    def test_malformed_reply_is_re_asked_with_a_hint_before_the_step_fails(self) -> None:
-        from alvarezgui.consumer import Consumer, INVALID_OUTPUT_RETRIES
-        from alvarezgui.model import InferenceResponse
-        from alvarezgui.policy_output import policy_instruction
+    def test_first_malformed_reply_fails_without_reasking_or_committing_memory(self):
+        from alvarezgui.consumer import Consumer
 
         consumer = Consumer.__new__(Consumer)
         consumer.lease_ttl = consumer.wait_mode = None
-        consumer.settings = SimpleNamespace(model_request_timeout_seconds=1, artifact_root=None)
+        consumer.settings = SimpleNamespace(model_request_timeout_seconds=1, osworld_eval_timing='reference')
         consumer.runtime = Mock()
-        consumer._store_call = lambda method, *args: [] if method == "recent_actions" else True
-        context = {"status": "RUNNING_ENV", "current_step": 0, "max_steps": 20, "policy_version": "v",
-                   "task_id": "t", "episode_id": "e", "instruction": "Do it.",
-                   "eval_id": "eval_x", "run_id": None}
-        bad = InvalidActionOutputError("rejected", raw_output='{"type":"tap","x":499,703}',
-                                       output_format="action-v1")
-        good = InferenceResponse(request_id="r", action={"type": "tap", "x": 499, "y": 703},
-                                 raw_output='{"type":"tap","x":499,"y":703}', model_version="v", latency_ms=1)
-
-        # One malformed reply, then a valid one: the step survives and records how many re-asks it took.
-        consumer.model_service = Mock(infer=Mock(side_effect=[bad, good]))
-        action, output = consumer._next_action(context, {"image_uri": "memory://s"}, "s", "l")
-        self.assertEqual(action, {"type": "tap", "x": 499, "y": 703})
-        self.assertEqual(output["invalid_retries"], 1)
-        first, second = [call.args[0] for call in consumer.model_service.infer.call_args_list]
-        self.assertIsNone(first.hint)  # the first attempt is the prompt every checkpoint was trained on
-        self.assertEqual(first.instruction, second.instruction)
-        self.assertIn('{"type":"tap","x":499,703}', second.hint)
-
-        # Always malformed: the step fails only after the retries are spent, keeping the last evidence.
-        consumer.model_service = Mock(infer=Mock(side_effect=InvalidActionOutputError(
-            "rejected", raw_output='{"type":"tap","x":1,2}', output_format="action-v1")))
-        with self.assertRaises(InvalidActionOutputError) as caught:
-            consumer._next_action(context, {"image_uri": "memory://s"}, "s", "l")
-        self.assertEqual(caught.exception.raw_output, '{"type":"tap","x":1,2}')
-        self.assertEqual(consumer.model_service.infer.call_count, INVALID_OUTPUT_RETRIES + 1)
-        # The hint only ever appends: without it the prompt is byte-identical to the trained one.
-        self.assertTrue(policy_instruction("Do it.", hint=second.hint).startswith(policy_instruction("Do it.")))
-
-        # An RL rollout keeps its unretried invalid output: one ask, then the step fails. The retried
-        # completion would be off-policy, so it must never reach a training row as if it were sampled.
-        consumer.model_service = Mock(infer=Mock(side_effect=InvalidActionOutputError(
-            "rejected", raw_output='{"type":"tap","x":1,2}', output_format="action-v1")))
-        with self.assertRaises(InvalidActionOutputError):
-            consumer._next_action({**context, "eval_id": None, "run_id": "run_x"},
-                                  {"image_uri": "memory://s"}, "s", "l")
-        self.assertEqual(consumer.model_service.infer.call_count, 1)
+        memory = {'progress': 'unchanged'}
+        context = dict(status='RUNNING_ENV', current_step=0, max_steps=20, policy_version='v', memory=memory,
+                       task_id='t', episode_id='e', instruction='Do it.')
+        for task_type, evaluation in [('android_world', True), ('osworld', True), ('android_world', False)]:
+            with self.subTest(task_type=task_type, evaluation=evaluation):
+                context.update(task_type=task_type, eval_id='eval_x' if evaluation else None,
+                               run_id=None if evaluation else 'run_x')
+                raw = '{"type":"tap","x":499,703}'
+                bad = InvalidActionOutputError('invalid action-v1 output', raw_output=raw, output_format='action-v1')
+                consumer.model_service = Mock(infer=Mock(side_effect=[bad]))
+                consumer._store_call = lambda method, *args: [] if method == 'recent_actions' else True
+                with self.assertRaises(InvalidActionOutputError) as caught:
+                    consumer._next_action(context, {'image_uri': 'memory://s'}, 's', 'l')
+                self.assertEqual(caught.exception.raw_output, raw)
+                consumer.model_service.infer.assert_called_once()
+                request = consumer.model_service.infer.call_args.args[0]
+                self.assertIsNone(request.hint)
+                self.assertEqual(request.trace_rollout, not evaluation)
+                self.assertEqual(memory, {'progress': 'unchanged'})
+                consumer.runtime.execute.assert_not_called()
 
     def test_osworld_budget_scores_last_real_action_once_without_an_extra_step(self):
         from alvarezgui.consumer import Consumer
@@ -448,23 +429,45 @@ class PolicyModelServiceTest(unittest.TestCase):
                 _parse_action(raw)
             self.assertIn(repr(raw), str(caught.exception))
 
-    def test_desktop_base_example_does_not_change_trained_checkpoint_prompt(self):
+    def test_eval_serving_parity_for_base_and_trained_on_both_backends(self):
+        from PIL import Image
         from alvarezgui.model import InferenceRequest
         from alvarezgui.policy_output import policy_instruction
+        from alvarezgui.sglang_adapter import SglangService
 
-        request = InferenceRequest(request_id='r', model_version='v', instruction='solve',
-                                   action_space='desktop', image_uri='data:,')
-        for trained in (True, False):
-            with tempfile.TemporaryDirectory() as directory:
-                if trained:
-                    Path(directory, 'policy_config.json').write_text(json.dumps({
-                        'output_format': 'desktop-action-v1', 'coordinate_space': 'normalized-1000'}))
-                service = PolicyModelService(lambda _: directory, loader=lambda _: (object(), object(), None))
-                with patch('alvarezgui.model_service._read_image', return_value=object()), patch.object(
-                        service, '_generate', return_value=('{"type":"enter"}', 0.25)) as generate:
-                    service.infer(request)
-                    prompt = generate.call_args.args[2][0]['content'][-1]['text']
-                    self.assertEqual(prompt, policy_instruction('solve', 'desktop-action-v1', base_model=not trained))
+        image = Image.new('RGB', (4, 4))
+        history = [dict(type='tap', x=i, y=12, foreground='hidden.package') for i in range(16)]
+        for space, fmt in [('desktop', 'desktop-thought-action-v1'), ('android', 'thought-action-v1')]:
+            req = InferenceRequest(request_id='r', model_version='v', instruction='solve', history=history,
+                                   action_space=space, image_uri='data:,', hint='not for eval', max_tokens=777)
+            expected = policy_instruction('solve', fmt, history)
+            self.assertNotIn('hidden.package', expected)
+            self.assertNotIn('Example syntax only', expected)
+            self.assertEqual(expected.count('"type":"tap","x":'), 17)
+            for trained in (True, False):
+                with self.subTest(space=space, trained=trained), tempfile.TemporaryDirectory() as directory:
+                    Path(directory, 'config.json').write_text(json.dumps({'model_type': 'qwen3_5_moe'}))
+                    if trained:
+                        Path(directory, 'policy_config.json').write_text(json.dumps(dict(
+                            output_format=fmt, coordinate_space='normalized-1000', history_steps=2,
+                            history_outcomes=True, max_tokens=96)))
+                    sg = SglangService('v', directory, 'http://unused', output_format=fmt, evaluation=True)
+                    hf = PolicyModelService(lambda _: directory, loader=lambda _: (object(), object(), None),
+                                            output_format=fmt, evaluation=True)
+                    body = sg.body(req, image)
+                    self.assertEqual(body['messages'][0]['content'][-1]['text'], expected)
+                    self.assertEqual(body['max_tokens'], 256)
+                    with patch('alvarezgui.model_service._read_image', return_value=image), patch.object(
+                            hf, '_generate', return_value=('{"thought":"Go","type":"enter"}', 0.25)) as generate:
+                        hf.infer(req)
+                        self.assertEqual(generate.call_args.args[2][0]['content'][-1]['text'], expected)
+                        self.assertEqual(generate.call_args.args[3].max_tokens, 256)
+                        for raw in ('Next: {"thought":"Go","type":"enter"}',
+                                    '{"thought":"Go","type":"enter","type":"enter"}'):
+                            generate.return_value = raw, 0.25
+                            with self.assertRaises(InvalidActionOutputError) as error:
+                                hf.infer(req)
+                            self.assertEqual(error.exception.raw_output, raw)
 
     def test_checkpoint_protocol_controls_prompt_budget_and_strict_parsing(self) -> None:
         from alvarezgui.model import InferenceRequest

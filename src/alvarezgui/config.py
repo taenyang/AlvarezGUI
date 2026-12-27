@@ -46,6 +46,9 @@ class Settings(BaseSettings):
         default="",
         validation_alias="ALVAREZ_SCHEDULER_BACKENDS",
     )
+    osworld_strict_offline_index: Path | None = Field(
+        default=None, validation_alias="ALVAREZ_OSWORLD_STRICT_OFFLINE_INDEX",
+    )
     docker_binary: str = Field(
         default="docker",
         validation_alias=AliasChoices("ALVAREZ_DOCKER_BINARY", "DOCKER_BINARY"),
@@ -119,8 +122,14 @@ class Settings(BaseSettings):
     osworld_download_proxy: str = Field(default="", validation_alias="ALVAREZ_OSWORLD_DOWNLOAD_PROXY")
     # Optional pinned, offline source for worker-side fixture downloads only.
     osworld_fixture_dir: Path | None = Field(default=None, validation_alias="ALVAREZ_OSWORLD_FIXTURE_DIR")
+    # General queue: pin known fixtures locally, without opting into offline-only routing.
+    osworld_fixture_cache_dir: Path | None = Field(default=None, validation_alias="ALVAREZ_OSWORLD_FIXTURE_CACHE_DIR")
+    # Optional proxy only for package installation during scoring, not for the agent's browser.
+    osworld_grading_proxy: str = Field(default="", validation_alias="ALVAREZ_OSWORLD_GRADING_PROXY")
     # Passed to selected processes inside the disposable desktop, never to the worker itself.
     osworld_guest_proxy: str = Field(default="", validation_alias="ALVAREZ_OSWORLD_GUEST_PROXY")
+    osworld_desktop_proxy: bool = Field(default=False, validation_alias="ALVAREZ_OSWORLD_DESKTOP_PROXY")
+    osworld_offline_vscode: bool = Field(default=False, validation_alias="ALVAREZ_OSWORLD_OFFLINE_VSCODE")
     docker_startup_timeout_seconds: float = Field(
         default=180.0,
         gt=0,

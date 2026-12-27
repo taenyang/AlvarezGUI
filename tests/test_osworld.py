@@ -205,6 +205,90 @@ class OsworldRuntimeTest(unittest.TestCase):
             self.assertEqual(command[-2:], ['libreoffice.libreoffice-writer', '0'])
             compile(command[2], '<first paint>', 'exec')
 
+    def _reference_code(self, command):
+        runtime = self.runtime()
+        runtime.create('ref', reference_timing=True)
+        self.addCleanup(runtime.destroy, 'ref')
+        task = json.loads((self.tasks / 'domain/task1.json').read_text())
+        task['config'] = [{'type': 'launch', 'parameters': {'command': command}}, {'type': 'activate_window'}]
+        with mock.patch.object(osworld_tasks, 'load_task', return_value=task), \
+                mock.patch.object(runtime, '_disable_key_autorepeat'), mock.patch.object(runtime, '_apply_setup'), \
+                mock.patch('alvarezgui.node_agent.osworld.time.sleep') as sleep:
+            runtime.initialize_task('ref', 'osworld', 'osworld:vs_code/test', '')
+            sleep.assert_called_once_with(60)
+        controller = Mock()
+        runtime._environments['ref'] = types.SimpleNamespace(controller=controller)
+        return runtime, controller
+
+    @staticmethod
+    def _editor_png(body, marker=0):
+        from io import BytesIO
+        from PIL import Image, ImageDraw
+
+        image = Image.new('RGB', (1920, 1080), '#1f1f1f')
+        draw = ImageDraw.Draw(image)
+        for x in range(160, 560, 16):
+            draw.line((x, 140, x, 210), fill='white', width=4)
+            if body:
+                draw.line((x + 600, 400, x + 600, 800), fill='white', width=4)
+        image.putpixel((0, 0), (marker, 0, 0))
+        stream = BytesIO()
+        image.save(stream, format='PNG')
+        return stream.getvalue()
+
+    def test_reference_code_returns_only_the_checked_frame_and_never_rechecks_actions(self):
+        from urllib.parse import urlsplit
+
+        runtime, controller = self._reference_code(['code'])
+        toolbar = self._editor_png(False)
+        body = self._editor_png(True)
+        last = self._editor_png(True, 99)
+        # A transient title must not let the empty restored Settings pane through.
+        listing = '0xff 0 code.Code host Welcome - Visual Studio Code'
+        self.server.replies['/execute'] = {'returncode': 0, 'output': listing}
+        controller.get_screenshot.side_effect = [toolbar] * 4 + [body] * 3 + [toolbar] + [body] * 3 + [last, toolbar]
+        with mock.patch('alvarezgui.node_agent.osworld.time.sleep'):
+            obs = runtime.observe('ref')
+        self.assertEqual(controller.get_screenshot.call_count, 12)
+        self.assertEqual(Path(urlsplit(obs['image_uri']).path).read_bytes(), last)
+        self.assertEqual(obs['screen_hash'], hashlib.sha256(last).hexdigest())
+        controller.execute_python_command.assert_not_called()
+        self.assertTrue(all(payload['command'] == ['wmctrl', '-lx'] for _, payload in self.server.calls))
+        calls = len(self.server.calls)
+        self.assertEqual(runtime.observe('ref')['screen_hash'], hashlib.sha256(toolbar).hexdigest())
+        self.assertEqual(len(self.server.calls), calls)
+
+    def test_reference_code_accepts_sparse_file_but_checks_settings_title(self):
+        runtime, controller = self._reference_code(['code', '/home/user/test.py'])
+        toolbar = self._editor_png(False)
+        body = self._editor_png(True)
+        controller.get_screenshot.side_effect = [toolbar] * 4 + [body] * 4
+        with mock.patch('alvarezgui.node_agent.osworld.time.sleep'):
+            self.server.replies['/execute'] = {'returncode': 0, 'output': '0xff 0 code.Code host test.py - Visual Studio Code'}
+            self.assertEqual(runtime.observe('ref')['screen_hash'], hashlib.sha256(toolbar).hexdigest())
+            runtime._vscode_first_frame['ref'] = False
+            self.server.replies['/execute']['output'] = '0xff 0 code.Code host Settings - Visual Studio Code'
+            controller.get_screenshot.side_effect = [toolbar] * 4 + [body] * 4
+            self.assertEqual(runtime.observe('ref')['screen_hash'], hashlib.sha256(body).hexdigest())
+
+    def test_reference_code_timeout_does_not_publish_or_fall_back(self):
+        runtime, controller = self._reference_code(['code'])
+        controller.get_screenshot.return_value = self._editor_png(False)
+        with mock.patch.object(runtime, '_post', return_value={'returncode': 0, 'output': '0xff 0 code.Code host Settings - Visual Studio Code'}), \
+                mock.patch('alvarezgui.node_agent.osworld.time.monotonic', side_effect=[0, 0, 1, 61]), \
+                mock.patch('alvarezgui.node_agent.osworld.time.sleep'), mock.patch.object(runtime, '_screenshot') as fallback:
+            with self.assertRaisesRegex(RuntimeOperationError, 'first frame timed out: paint'):
+                runtime.observe('ref')
+            fallback.assert_not_called()
+        self.assertIn('ref', runtime._vscode_first_frame)
+        self.assertFalse(list(runtime.config.state_dir.rglob('screen-*.png')))
+        controller.get_screenshot.return_value = None
+        self.server.replies['/execute'] = {'returncode': 0, 'output': '0xff 0 code.Code host Settings - Visual Studio Code'}
+        with self.assertRaisesRegex(RuntimeOperationError, 'first frame unavailable'):
+            runtime.observe('ref')
+        runtime.destroy('ref')
+        self.assertNotIn('ref', runtime._vscode_first_frame)
+
     def test_file_getter_downloads_into_the_cache_and_grades_json(self) -> None:
         (self.tasks / "domain" / "task3.json").write_text(json.dumps({
             "instruction": "Set word wrap.",
@@ -372,6 +456,31 @@ class OsworldRuntimeTest(unittest.TestCase):
                 runtime._fetch(url, cached)
             self.assertEqual(cached.read_bytes(), b'changed')
             self.assertFalse(list(cached.parent.glob('*.part.*')))
+
+    def test_general_worker_cache_only_fetches_unlisted_urls(self):
+        root = Path(self.tmp.name) / 'fixtures'
+        root.mkdir()
+        url = 'https://example.test/input'
+        key = hashlib.sha256(url.encode()).hexdigest()
+        (root / 'manifest.json').write_text(json.dumps({key: hashlib.sha256(b'local').hexdigest()}))
+        with self.assertRaises(ValueError):
+            self.runtime(fixture_cache_dir=root, fixture_dir=root)
+        runtime = self.runtime(fixture_cache_dir=root)
+        target = root / 'out'
+        with mock.patch.object(runtime._session, 'get') as get:
+            with self.assertRaisesRegex(RuntimeOperationError, 'missing offline fixture'):
+                runtime._fetch(url, target)
+            (root / key).write_bytes(b'bad')
+            with self.assertRaisesRegex(RuntimeOperationError, 'checksum mismatch'):
+                runtime._fetch(url, target)
+            (root / key).write_bytes(b'local')
+            self.assertEqual(runtime._fetch(url, target).read_bytes(), b'local')
+            get.assert_not_called()
+            response = get.return_value.__enter__.return_value
+            response.status_code = 200
+            response.iter_content.return_value = [b'other']
+            self.assertEqual(runtime._fetch(url + '?new', target).read_bytes(), b'other')
+            get.assert_called_once()
 
     def test_offline_fixture_manifest_must_be_valid_at_startup(self):
         root = Path(self.tmp.name)
@@ -656,6 +765,25 @@ class OsworldRuntimeTest(unittest.TestCase):
             upload.assert_called_once()
             self.assertEqual(len(self.server.calls), 3)
 
+    def test_pinned_sysstat_needs_no_download_proxy(self):
+        from alvarezgui.node_agent.osworld import _SYSSTAT_SHA256, _SYSSTAT_URL
+
+        fixtures = Path(self.tmp.name) / 'fixtures'
+        fixtures.mkdir()
+        key = hashlib.sha256(_SYSSTAT_URL.encode()).hexdigest()
+        (fixtures / 'manifest.json').write_text(json.dumps({key: _SYSSTAT_SHA256}))
+        step = {'type': 'command', 'parameters': {'shell': True, 'command':
+                'echo {CLIENT_PASSWORD} | sudo -S apt-get update && echo {CLIENT_PASSWORD} | sudo -S apt-get install sysstat'}}
+        for options in ({'fixture_dir': fixtures},
+                        {'fixture_cache_dir': fixtures, 'guest_proxy': 'http://example.test:8891'}):
+            runtime = self.runtime(**options)
+            runtime.create('s')
+            with mock.patch.object(runtime, '_stage_sysstat', return_value='command -v sar') as stage:
+                runtime._apply_setup('s', [step])
+                stage.assert_called_once_with('s')
+                self.assertEqual(self.server.calls[-1][1]['command'], 'command -v sar')
+            runtime.destroy('s')
+
     def test_system_setup_checks_missing_account_and_directory_only(self) -> None:
         runtime = self.runtime()
         runtime.create("s")
@@ -733,6 +861,67 @@ class OsworldRuntimeTest(unittest.TestCase):
                 self.assertEqual(launched[3:], command[1:])
             else:
                 self.assertEqual(launched, command)
+
+    def test_desktop_proxy_is_opt_in_and_applied_before_task_setup(self):
+        proxy = 'http://example.test:8891'
+        for options in ({}, {'guest_proxy': 'https://example.test:8891'},
+                        {'guest_proxy': proxy, 'fixture_dir': self.tasks}):
+            with self.assertRaisesRegex(ValueError, 'desktop proxy'):
+                self.runtime(desktop_proxy=True, **options)
+        runtime = self.runtime(guest_proxy=proxy, desktop_proxy=True)
+        runtime.create('s')
+        self.server.replies['/execute'] = {'returncode': 0}
+        runtime.initialize_task('s', 'osworld', 'osworld:domain/task1', '')
+        self.assertEqual([path for path, _ in self.server.calls], ['/execute', '/setup/execute'])
+        args = self.server.calls[0][1]['command']
+        self.assertEqual(args[-2:], ['example.test', '8891'])
+        self.assertIn('ignore-hosts', args[2])
+        self.assertNotIn(proxy, str(runtime._docker.call_args))
+        self.server.replies['/execute'] = {'returncode': 1}
+        with self.assertRaisesRegex(RuntimeOperationError, 'GNOME desktop proxy'):
+            runtime.initialize_task('s', 'osworld', 'osworld:domain/task1', '')
+        self.assertEqual(self.server.calls[-1][0], '/execute')
+
+    def test_offline_vscode_only_fails_marketplace_lookup_on_editor_launch(self):
+        fixtures = Path(self.tmp.name) / 'offline'
+        fixtures.mkdir()
+        (fixtures / 'manifest.json').write_text(json.dumps({'a' * 64: 'b' * 64}))
+        for options in ({}, {'fixture_cache_dir': fixtures},
+                        {'fixture_dir': fixtures, 'guest_proxy': 'http://example.test:8891'}):
+            with self.assertRaisesRegex(ValueError, 'offline VS Code'):
+                self.runtime(offline_vscode=True, **options)
+        for enabled in (False, True):
+            runtime = self.runtime(fixture_dir=fixtures, offline_vscode=enabled)
+            env = Mock()
+            launch = env.setup_controller._launch_setup
+            for command, setup in [(['code', '/home/user/project'], True), (['code'], False),
+                                   (['google-chrome'], True), ('code', True)]:
+                step = {'type': 'launch', 'parameters': {'command': command}}
+                original = command[:]
+                with mock.patch.object(runtime, '_environment', return_value=env):
+                    runtime._apply_setup('s', [step], initializing=setup)
+                expected = original
+                if enabled and setup and original[:1] == ['code']:
+                    expected = ['code', '--host-resolver-rules=MAP marketplace.visualstudio.com ~NOTFOUND',
+                                *original[1:]]
+                self.assertEqual(launch.call_args.kwargs['command'], expected)
+                self.assertEqual(command, original)
+
+    def test_grading_proxy_does_not_change_setup_or_browser(self):
+        proxy = 'http://example.test:8891'
+        with self.assertRaises(ValueError):
+            self.runtime(grading_proxy='http://user:secret@example.test:8891')
+        runtime = self.runtime(grading_proxy=proxy)
+        runtime.create('s')
+        step = {'type': 'command', 'parameters': {'command': 'pip install pysrt', 'shell': True}}
+        runtime._apply_setup('s', [step])
+        self.assertEqual(self.server.calls[-1][1]['command'], 'pip install pysrt')
+        runtime._apply_setup('s', [step], initializing=False)
+        self.assertEqual(self.server.calls[-1][1]['command'], f'pip install --proxy {proxy} pysrt')
+        self.assertFalse(runtime.config.guest_proxy)
+        self.server.replies['/setup/execute'] = {'returncode': 1}
+        with self.assertRaisesRegex(RuntimeOperationError, 'dependency setup failed'):
+            runtime._apply_setup('s', [step], initializing=False)
 
     def test_download_proxy_does_not_enable_guest_proxy(self) -> None:
         runtime = self.runtime(download_proxy="http://example.test:8891")
@@ -1394,7 +1583,7 @@ class OsworldTaskTest(unittest.TestCase):
         pending = TASK_SETS["osworld-eval-pending"]
         self.assertEqual(verified["purpose"], pending["purpose"])
         self.assertEqual(verified["purpose"], "eval")
-        self.assertEqual((len(verified["tasks"]), len(pending["tasks"])), (348, 20))
+        self.assertEqual((len(verified["tasks"]), len(pending["tasks"])), (347, 21))
         passed = {t["app_image"] for t in verified["tasks"]}
         waiting = {t["app_image"] for t in pending["tasks"]}
         official = {f"osworld:{entry}" for entry in osworld_tasks.no_drive_tasks()}
@@ -1404,7 +1593,8 @@ class OsworldTaskTest(unittest.TestCase):
         self.assertEqual(len(passed | waiting), 368)
         self.assertEqual(passed | waiting, official | drive)
         self.assertEqual(waiting - official, drive)
-        self.assertEqual(len(waiting & official), 12)
+        self.assertEqual(len(waiting & official), 13)
+        self.assertIn('osworld:multi_apps/3f05f3b9-29ba-4b6b-95aa-2204697ffc06', waiting)
         with mock.patch.object(osworld_tasks, "drive_settings_dir", return_value=None):
             request = EvaluationRequest(model_versions=["m"], tasks=verified["tasks"])
             self.assertEqual(request.backend_for(request.tasks[0]), "osworld")
@@ -1425,6 +1615,9 @@ class OsworldTaskTest(unittest.TestCase):
             failed = {"task": "chrome/a", "stage": "grade", "ok": False}
             path.write_text("\n".join(map(json.dumps, [passed, failed])))
             self.assertEqual(pending_from_report(path, entries), ["chrome/a"])
+            held = 'multi_apps/3f05f3b9-29ba-4b6b-95aa-2204697ffc06'
+            path.write_text(json.dumps(dict(passed, task=held)))
+            self.assertEqual(pending_from_report(path, [held]), [held])
             for rows in ([passed], [passed, failed, passed], [passed, dict(failed, ok=True)],
                          [passed, dict(failed, task="os/extra")]):
                 path.write_text("\n".join(map(json.dumps, rows)))

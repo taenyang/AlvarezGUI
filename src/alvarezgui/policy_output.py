@@ -104,7 +104,7 @@ MAX_TOKENS = {wm.FORMAT: wm.OUTPUT_TOKENS, "action-v1": 128, "thought-action-v1"
               "desktop-action-v1": 128, "desktop-thought-action-v1": 256}
 
 
-# Most previous actions a request carries; a checkpoint's policy_config ``history_steps`` picks how many it uses.
+# Formal evaluation uses the full window; training and collection follow the checkpoint.
 MAX_HISTORY = 16
 # The thought-action-v1 prompt asks for "at most 30 words"; training targets must obey it.
 THOUGHT_MAX_WORDS = 30
@@ -115,7 +115,7 @@ HISTORY_ANNOTATIONS = ("thought", "screen_changed", "foreground")
 
 
 def format_history_action(action: dict[str, Any], history_outcomes: bool = False,
-                          space: str = "android") -> str:
+                          space: str = "android", *, allow_open_app: bool = False) -> str:
     """One previous action as the prompt shows it: why it was taken and what it was.
 
     ``history_outcomes`` is opt-in per checkpoint: serving the foreground package to a checkpoint that
@@ -124,7 +124,7 @@ def format_history_action(action: dict[str, Any], history_outcomes: bool = False
     if not isinstance(action, dict):
         return json.dumps(validate_action(action, space), separators=(",", ":"), ensure_ascii=False)
     bare = {key: item for key, item in action.items() if key not in HISTORY_ANNOTATIONS}
-    rendered = json.dumps(validate_action(bare, space), separators=(",", ":"), ensure_ascii=False)
+    rendered = json.dumps(validate_action(bare, space, allow_open_app=allow_open_app), separators=(",", ":"), ensure_ascii=False)
     thought = action.get("thought")
     if isinstance(thought, str) and thought.strip():
         rendered = f"{thought.strip()} {rendered}"
@@ -148,7 +148,7 @@ def _desktop_example(output_format: str, kind: str = 'tap') -> str:
 def retry_hint(raw_output: str, output_format: str = "action-v1") -> str:
     """Tell the model what was wrong with its rejected output, so a retry is not the same greedy output.
 
-    Only ever appended on a retry: a first attempt keeps the prompt every checkpoint was trained on.
+    Only for interactive and collection retries. Queue evaluations never re-ask.
 
     The fault is named by re-validating the rejected text with the same parser serving used, because a
     generic "the JSON was wrong" is not actionable: 41 of 160 recorded rejections were well-formed JSON
@@ -158,7 +158,17 @@ def retry_hint(raw_output: str, output_format: str = "action-v1") -> str:
     """
     fault = ""
     try:
-        parse_policy_output(raw_output or "", output_format)
+        # Consumers lack checkpoint metadata. Diagnose flat v3 action errors without
+        # treating the write itself as the fault. This never authorizes a retry action.
+        profile = None
+        if output_format == wm.FORMAT:
+            value = json.loads(raw_output or "")
+            delta = value.get('memory_update') if isinstance(value, dict) else None
+            if isinstance(value, dict) and 'memory' in value:
+                profile = wm.PATCH  # diagnostic only; the server validates the actual profile
+            elif wm.operations(delta, wm.GATED) is not delta:
+                profile = wm.GATED
+        parse_policy_output(raw_output or "", output_format, memory_profile=profile)
     except (ValueError, TypeError) as exc:
         fault = str(exc)[:120]
     if FORMAT_ACTION_SPACES.get(output_format) == 'desktop' and fault:
@@ -178,8 +188,8 @@ def retry_hint(raw_output: str, output_format: str = "action-v1") -> str:
 
 def policy_instruction(instruction: str, output_format: str = "action-v1",
                        history: list[dict[str, Any]] | None = None, hint: str | None = None,
-                       history_outcomes: bool = False, *, base_model: bool = False, memory: dict | None = None,
-                       memory_profile: str | None = None) -> str:
+                       history_outcomes: bool = False, *, memory: dict | None = None,
+                       memory_profile: str | None = None, allow_open_app: bool = False) -> str:
     """The exact user prompt: the task, then (if any) this episode's previous actions, then the schema.
 
     Without history and hint the prompt is unchanged, so checkpoints trained before them keep their prompts.
@@ -188,27 +198,33 @@ def policy_instruction(instruction: str, output_format: str = "action-v1",
     if output_format not in OUTPUT_FORMATS:
         raise ValueError(f"unsupported output format: {output_format!r}")
     wm.validate_profile(output_format, memory_profile)
+    if allow_open_app and FORMAT_ACTION_SPACES[output_format] != 'android':
+        raise ValueError('open_app requires Android')
     if history:
         history = wm.compact_history(history, memory_profile)
     past = ""
     if history:
         past = "Previous actions in this task, oldest first:\n" + "".join(
-            f"{format_history_action(action, history_outcomes, FORMAT_ACTION_SPACES[output_format])}\n"
+            f"{format_history_action(action, history_outcomes, FORMAT_ACTION_SPACES[output_format], allow_open_app=allow_open_app)}\n"
             for action in history)
     if output_format == wm.FORMAT:
         past += wm.rendered({} if memory is None else memory)
     suffix = POLICY_SUFFIXES[output_format]
-    if memory_profile == wm.GATED:
+    if memory_profile in wm.SLOTTED:
         wm.apply({} if memory is None else memory, {}, profile=memory_profile)
-        suffix = suffix.removesuffix(wm.RULES) + wm.GATED_RULES
+        suffix = suffix.removesuffix(wm.RULES)
+        if memory_profile in wm.V4:
+            suffix = suffix.replace('"memory_update"', '"memory"') + wm.V4_RULES[memory_profile]
+        else:
+            suffix += wm.GATED_RULES
     elif memory_profile == wm.COMPACT:
         suffix += (' Keep exact cross-screen facts in source_1, source_2, etc. Replace progress or blocker '
                    'when the screen confirms a change. Delete resolved blockers. Do not log navigation.')
-    if base_model and FORMAT_ACTION_SPACES[output_format] == 'desktop':
-        # Preserve the byte-exact protocol of training rows and existing checkpoints.
-        suffix += ('\nIf the requested app is still opening, wait rather than reporting infeasible. '
-                   'For clicks, include both "x" and "y" as separate keys with unquoted integers. '
-                   f'Example syntax only: {_desktop_example(output_format)}. Use the actual target coordinates.')
+    if allow_open_app:
+        suffix = suffix.replace('Actions: tap(x,y)', 'Actions: open_app(app_name), tap(x,y)')
+        suffix += ('\nTo open an app, prefer the additional flat action {"type":"open_app","app_name":"<app name>"} '
+                   'with the same required fields as other actions. Choose the app yourself. Each attempt costs '
+                   'one step. If the app is not installed, nothing happens. Use the drawer only if necessary.')
     return f"{instruction}\n{past}{suffix}{hint or ''}"
 
 
@@ -255,17 +271,8 @@ def _reject_constant(value: str) -> None:
     raise ValueError(f"invalid JSON constant: {value}")
 
 
-def wrap_flat_memory(raw_output: str) -> str | None:
-    """Only the unambiguous flat v3 shorthand. Caller must validate the entire prediction."""
-    value = json.loads(raw_output, object_pairs_hook=_object, parse_constant=_reject_constant)
-    delta = value.get('memory_update') if isinstance(value, dict) else None
-    if not isinstance(delta, dict) or not delta or not delta.keys() <= wm.SLOTS:
-        return None
-    value['memory_update'] = {'set': wm.validate(delta)}
-    return json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
-
-
-def parse_policy_output(raw_output: str, output_format: str = "action-v1") -> dict[str, Any]:
+def parse_policy_output(raw_output: str, output_format: str = "action-v1", *,
+                        memory_profile: str | None = None, allow_open_app: bool = False) -> dict[str, Any]:
     """Validate a complete JSON prediction and return its executable action."""
     if output_format not in OUTPUT_FORMATS:
         raise ValueError(f"unsupported output format: {output_format!r}")
@@ -286,9 +293,9 @@ def parse_policy_output(raw_output: str, output_format: str = "action-v1") -> di
     if output_format == wm.FORMAT:
         if len(thought.split()) > wm.WORDS:
             raise ValueError('thought exceeds 64 words')
-        update = action_value.pop('memory_update', None)
-        wm.apply({}, update)
-    action = validate_action(action_value, FORMAT_ACTION_SPACES[output_format])
+        update = action_value.pop(wm.output_key(memory_profile), None)
+        wm.decode_update({}, update, memory_profile)
+    action = validate_action(action_value, FORMAT_ACTION_SPACES[output_format], allow_open_app=allow_open_app)
     for key in ("x", "y", "x1", "y1", "x2", "y2", "duration_ms"):
         if key in action_value and type(action_value[key]) is not int:
             raise ValueError(f"{key} must be an integer")

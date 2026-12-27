@@ -34,15 +34,17 @@ CONTRACT = {"schema_version": SCHEMA, "environment": "android_world", "action_sp
             "export_schema": ANDROID_SFT_SCHEMA}
 
 
-def contract(fmt: str, memory_profile: str | None = None) -> dict:
+def contract(fmt: str, memory_profile: str | None = None, *, legacy_v3: bool = False) -> dict:
     wm.validate_profile(fmt, memory_profile)
     if fmt == FORMAT:
         return CONTRACT
     if fmt != wm.FORMAT:
         raise ValueError('unsupported trajectory protocol')
-    return {**CONTRACT, 'output_format': fmt, 'history_steps': wm.WINDOW,
-            **({'memory_profile': memory_profile, 'prompt_version': f'android-{memory_profile}'} if memory_profile
-               else {'prompt_version': 'android-memory-v2'}),
+    version = f'android-{memory_profile}' if memory_profile else 'android-memory-v2'
+    if memory_profile == wm.GATED and not legacy_v3:
+        version += '-flat'
+    return {**CONTRACT, 'output_format': fmt, 'history_steps': wm.WINDOW, 'prompt_version': version,
+            **({'memory_profile': memory_profile} if memory_profile else {}),
             'memory_tokens': wm.MEMORY_TOKENS, 'thought_max_words': wm.WORDS, 'max_tokens': wm.OUTPUT_TOKENS}
 
 
@@ -96,6 +98,7 @@ class TrajectoryDataset:
     output_format: str = FORMAT
     legacy_archive: bool = False  # Only for verified, immutable pre-v17 exports.
     memory_profile: str | None = None
+    legacy_v3: bool = False  # Reproduce frozen exports with the original nested prompt and targets.
 
     @classmethod
     def load(cls, directory: Path, *, check_export: bool = True) -> TrajectoryDataset:
@@ -114,6 +117,7 @@ class TrajectoryDataset:
                          for name in TABLES})
         dataset.output_format = manifest['output_format']
         dataset.memory_profile = manifest.get('memory_profile')
+        dataset.legacy_v3 = manifest['prompt_version'] == 'android-structured-v3'
         dataset.legacy_archive = sidecar.is_file()
         dataset.correction_weight = manifest["correction_weight"]
         if len(dataset.sampling) != manifest["sample_count"]:
@@ -268,6 +272,13 @@ class TrajectoryDataset:
                     if fmt == wm.FORMAT:
                         target = {'thought': decision['thought'], 'memory_update': decision['memory_update'],
                                   **decision['action']}
+                    prompt = policy_instruction(instruction, fmt, previous, memory=memory, memory_profile=self.memory_profile)
+                    if self.legacy_v3:
+                        prompt = prompt.removesuffix(wm.GATED_RULES) + wm.LEGACY_GATED_RULES
+                    elif self.memory_profile == wm.GATED:
+                        target['memory_update'] = wm.target_update(target['memory_update'], self.memory_profile)
+                    elif self.memory_profile in wm.V4:
+                        target = wm.v4_target(memory, target, self.memory_profile)
                     targets[step["step_uid"]] = {
                         "id": step["legacy_id"], "episode_id": ep["legacy_episode_id"], "group_id": task,
                         **({'runtime_backend': runtime} if runtime else {}),
@@ -278,8 +289,7 @@ class TrajectoryDataset:
                         "history": previous, "history_steps": width,
                         **({'memory': memory} if fmt == wm.FORMAT else {}),
                         **({'memory_profile': self.memory_profile} if self.memory_profile else {}),
-                        "conversations": [{"role": "user", "content": policy_instruction(
-                            instruction, fmt, previous, memory=memory, memory_profile=self.memory_profile)},
+                        "conversations": [{"role": "user", "content": prompt},
                                           {"role": "assistant", "content": json.dumps(target, ensure_ascii=False,
                                                                                      separators=(',', ':'))}]}
                 if fmt == wm.FORMAT:
@@ -294,7 +304,7 @@ class TrajectoryDataset:
         for sample in self.sampling:
             key = sample["step_uid"]
             if 'memory_variant' in sample:
-                if (self.memory_profile != wm.GATED or key in originals or key not in targets
+                if (self.memory_profile not in wm.SLOTTED or key in originals or key not in targets
                         or sample.get('role') != 'memory_rebuild' or sample.get('weight') != 1):
                     raise ValueError('memory rebuild must follow a canonical v3 sample')
                 view = memory_rebuild(targets[key], sample['memory_variant'])
@@ -358,7 +368,8 @@ class TrajectoryDataset:
                    "history_only": sum(not s["supervision"]["eligible"] for s in self.steps)}
         if self.memory_profile != qc.get('memory_profile'):
             raise ValueError('inconsistent memory profile')
-        manifest = {**contract(self.output_format, self.memory_profile), "dataset_version": qc["dataset_version"], "policy_version": qc["policy_version"],
+        manifest = {**contract(self.output_format, self.memory_profile, legacy_v3=self.legacy_v3),
+                    "dataset_version": qc["dataset_version"], "policy_version": qc["policy_version"],
                     "round_id": qc["round_id"], "base_model": qc["base"]["model"],
                     "parent_dataset": qc["base"]["dataset_version"], "sample_count": len(exported),
                     "correction_weight": self.correction_weight, "source_dataset": qc.get("source_dataset"),
@@ -376,10 +387,11 @@ def verify_files(directory: Path, qc: dict, *, check_export: bool = True) -> dic
     """Check the version and all structured tables against the committed manifest before training."""
     data = (directory / 'manifest.json').read_bytes()
     manifest = json.loads(data)
+    expected = contract(qc.get('output_format', FORMAT), qc.get('memory_profile'),
+                        legacy_v3=manifest.get('prompt_version') == 'android-structured-v3')
     if (_hash(data) != qc["trajectory"]["manifest_sha256"] or
             manifest.get('memory_profile') != qc.get('memory_profile') or
-            any(manifest.get(k) != v for k, v in contract(qc.get('output_format', FORMAT),
-                                                         qc.get('memory_profile')).items()) or
+            any(manifest.get(k) != v for k, v in expected.items()) or
             manifest["dataset_version"] != directory.name or manifest["dataset_version"] != qc["dataset_version"] or
             manifest["policy_version"] != qc["policy_version"] or manifest["base_model"] != qc["base"]["model"] or
             manifest["parent_dataset"] != qc["base"]["dataset_version"] or
@@ -472,7 +484,7 @@ def assemble(raw: dict, chosen: dict, combined: list[dict], qc: dict, origins: d
         suffix = format_instruction("")
         correction = qc["corrections"].get(eid)
         provenance = {"origin_dataset": origin, "source": first["source"], "teacher_model": info.get("teacher"),
-                      "recording_round": (qc.get("source_round") or qc["round_id"]) if new else info.get("round"),
+                      "recording_round": (info.get("reused_from") or qc.get("source_round") or qc["round_id"]) if new else info.get("round"),
                       "round_id": info.get("round"), "policy_version": qc["policy_version"] if new else info.get("policy_version"),
                       "collection_mode": info.get("lane"), "student_model": info.get("student_model")}
         # Replay keeps the original identity across child datasets; two distinct recording

@@ -34,7 +34,11 @@ from alvarezgui.model import InvalidActionOutputError, ModelError  # noqa: E402
 from alvarezgui.node_agent.android_world_tasks import official_max_steps, runtime_for_task, validate_teacher_action  # noqa: E402
 from alvarezgui.rsi_correction import deployment, propose, require_training_seed, review, review_prompt, state_digest  # noqa: E402
 from alvarezgui.rsi_policy import boundary_probe, palette_selection  # noqa: E402
-from alvarezgui.teacher_capture import note_flags  # noqa: E402
+from alvarezgui.teacher_capture import audio_header_settling, note_flags  # noqa: E402
+if __package__:
+    from .rsi_guidance import RECORDING_HINTS
+else:
+    from rsi_guidance import RECORDING_HINTS
 
 PROMPT = """You are an expert Android operator recording a demonstration for training a GUI agent.
 Goal: {goal}
@@ -145,8 +149,14 @@ def parse(text):
 
 REPAIR_EXAMPLE = (
     ' Return one JSON object, no markdown. Include thought, memory_update and action even on terminate.'
-    ' Use {} if memory is unchanged; put changed slots under set. Example delta only:'
-    ' {"memory_update":{"set":{"progress":"Form open."},"delete":["blocker"]}}.'
+    ' Use {} if memory is unchanged; write changed slots directly. Example delta only:'
+    ' {"memory_update":{"progress":"Form open."}}. Use {"delete":["blocker"]} to remove a resolved error.'
+    ' Use only observed facts. Coordinates are integers 0..999, not image pixels.'
+)
+PATCH_REPAIR = (
+    ' Return one JSON object, no markdown. Include thought, memory and action even on terminate.'
+    ' Use {} if memory is unchanged; for structured-v4-patch return only changed slots, with null to remove a slot.'
+    ' Example: {"memory":{"progress":"Form open."}} or {"memory":{"blocker":null}}.'
     ' Use only observed facts. Coordinates are integers 0..999, not image pixels.'
 )
 CONSECUTIVE_ERROR_LIMIT = 6
@@ -175,7 +185,7 @@ def proposal_diagnostic(exc, stage):
     reason = str(exc)
     if reason in {
         'no action object', 'invalid mistake flag', 'invalid memory thought', 'missing memory_update',
-        'memory_update must be an object with only set/delete', 'unknown structured-v3 memory slot',
+        'expected v3 slots or explicit set/delete operations', 'unknown structured-v3 memory slot',
         'invalid or conflicting memory_update.delete keys', 'use {} for an empty update',
         'memory requires snake_case keys and nonempty strings', 'oversized memory update',
         'memory exceeds wire size; delete obsolete entries', f'memory exceeds {wm.MEMORY_TOKENS} tokens',
@@ -227,6 +237,9 @@ def recorder_events(stdout):
 def episode(model, task, seed, out, max_steps, log, *, student=None, memory_protocol=False, memory_profile=None,
             repair_proposals=False):
     wm.validate_profile(wm.FORMAT if memory_protocol else 'thought-action-v1', memory_profile)
+    patch = memory_profile == wm.PATCH
+    if memory_profile in wm.V4 and (not patch or student):
+        raise ValueError('V4 teacher recording supports direct patch demonstrations only')
     if student:
         require_training_seed(seed)
         max_steps = min(max_steps, official_max_steps(task))
@@ -264,12 +277,13 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
     history, prev_png, last_action, pending_step = [], None, None, False
     executed = []
     memory = {} if memory_protocol else None
-    repair_proposals = repair_proposals and memory_protocol and memory_profile == wm.GATED and not student
+    repair_proposals = patch or (repair_proposals and memory_protocol and memory_profile == wm.GATED and not student)
     consecutive_errors = 0
     repair = ''
     template = PROMPT
     if memory_protocol:
-        template = PROMPT.replace('30 words', '64 words').replace('"action":{{...}}', '"memory_update":{{}},"action":{{...}}')
+        output_key = wm.output_key(memory_profile)
+        template = PROMPT.replace('30 words', '64 words').replace('"action":', '"' + output_key + '":{{}},"action":')
         stats['output_format'] = wm.FORMAT
         if memory_profile:
             stats['memory_profile'] = memory_profile
@@ -293,6 +307,14 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
         while stats["steps"] < max_steps:
             # The recorder already retries transient screenshots. Never queue duplicate commands.
             look = send("look")
+            if not student and task in ('AudioRecorderRecordAudio', 'AudioRecorderRecordAudioWithFileName'):
+                # A transient banner at recording start disappears during inference.
+                # Reobserve before asking; never mask the header or reuse a proposal.
+                for _ in range(6):
+                    if look.get('event') != 'look' or not audio_header_settling(Path(look['frame']).read_bytes()):
+                        break
+                    time.sleep(0.75)
+                    look = send('look')
             if look.get("event") != "look":
                 stats["end"] = f"unexpected: {look}"
                 break
@@ -325,18 +347,22 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
             reviewing = student and takeover is None
             window = wm.WINDOW if memory_protocol else (8 if reviewing else 20)
             visible = history[-window:]
-            if memory_profile == wm.GATED:
+            if memory_profile in wm.SLOTTED:
                 # Retain action and recovery annotations, not the older reasoning.
                 visible = [line.partition(' -> ')[2] if i < len(visible) - wm.GATED_THOUGHTS else line
                            for i, line in enumerate(visible)]
             prompt = template.format(goal=goal, history="\n".join(visible) or "(none)")
             if memory_protocol:
-                rules = wm.GATED_RULES if memory_profile == wm.GATED else wm.RULES
+                rules = wm.V4_RULES[wm.PATCH] if patch else (wm.GATED_RULES if memory_profile == wm.GATED else wm.RULES)
                 prompt += '\n' + rules + '\n' + wm.rendered(memory) + repair
                 if not student:
                     prompt += f'\nAim to finish within {official_max_steps(task)} actions including terminate; {stats["steps"]} used.'
-            if RULES.get(task):
-                prompt += "\n\nTask-specific recording rules (follow them):\n" + RULES[task]
+            rules = RULES.get(task, '')
+            method = RECORDING_HINTS.get(task)
+            if method and method not in rules:
+                rules = (rules + '\n' + method).strip()
+            if rules:
+                prompt += "\n\nTask-specific recording rules (follow them):\n" + rules
                 prompt += ("\nThese rules never override the current goal or output format. Use prior evidence and "
                            "avoid unnecessary verification after completion.")
             if reviewing:
@@ -379,10 +405,18 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
                         stage = 'action'
                         validate_teacher_action(obj['action'], goal)
                         stage = 'memory'
-                        if 'memory_update' not in obj:
-                            raise ValueError('missing memory_update')
-                    next_memory = wm.apply(memory, obj.get('memory_update'), profile=memory_profile)
-                    completion = json.dumps({'thought': obj['thought'], 'memory_update': obj['memory_update'],
+                        if output_key not in obj:
+                            raise ValueError('missing ' + output_key)
+                    update = obj.get(output_key)
+                    if patch:
+                        if obj.keys() - {'thought', 'memory', 'action', 'mistake'}:
+                            raise ValueError('unexpected patch fields')
+                        update = wm.decode_update(memory, obj['memory'], memory_profile)
+                        # No silent pruning of unchanged writes or deletions of absent slots.
+                        if any(v == memory.get(k) for k, v in obj['memory'].items()):
+                            raise ValueError('only include changed memory slots')
+                    next_memory = wm.apply(memory, update, profile=memory_profile)
+                    completion = json.dumps({'thought': obj['thought'], output_key: obj[output_key],
                                              **obj['action']}, ensure_ascii=False, separators=(',', ':'))
                     if tokenizer is not None:
                         wm.check_tokens(next_memory, tokenizer, completion)
@@ -397,7 +431,7 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
             except Exception as exc:  # A reply the teacher cannot use counts against it; the screen is asked again.
                 if memory_protocol:
                     repair = ('\nPrevious proposal NOT executed. Rewrite concisely: thought 1-64 words; '
-                              'include a valid memory_update, using {} if nothing changed.')
+                              f'include a valid {output_key}, using {{}} if nothing changed.')
                 stats["format_errors"] += 1
                 stats["api_seconds"] += time.time() - t
                 if str(exc).startswith(("401", "403", "refusal")):  # the gateway refused to run this model on this frame
@@ -412,7 +446,7 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
                     stats.setdefault('proposal_errors', []).append({
                         'step': stats['steps'], 'stage': stage, 'reason': reason, 'consecutive': consecutive_errors,
                     })
-                    repair += f' Validation error: {reason}.' + REPAIR_EXAMPLE
+                    repair += f' Validation error: {reason}.' + (PATCH_REPAIR if patch else REPAIR_EXAMPLE)
                     if consecutive_errors >= CONSECUTIVE_ERROR_LIMIT or stats['format_errors'] >= TOTAL_ERROR_LIMIT:
                         stats.update(end=f'format_errors: {reason}', error=reason)
                         break
@@ -442,7 +476,7 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
             command = {"thought": thought, "action": obj["action"], "input_step": look.get('step'),
                        "input_sha256": hashlib.sha256(png).hexdigest()}
             if memory_protocol:
-                command.update(memory=memory, memory_update=obj['memory_update'])
+                command.update(memory=memory, memory_update=update)
                 if memory_profile:
                     command['memory_profile'] = memory_profile
             if reviewing:
@@ -587,6 +621,22 @@ def with_fallback(primary, fallback, task, seed, out, max_steps, log, *, student
     return stats
 
 
+def student_owner(out: Path, requested: str | None) -> str | None:
+    if requested is not None:
+        return None if requested == 'public' else requested
+    # Old in-flight runners predate --student-owner. Only accept a direct child
+    # of the recorded runner, inside its own attempt directory.
+    attempt = out.resolve()
+    work = attempt.parent.parent.parent
+    root = Path(os.environ.get('ALVAREZ_DATA_DIR', ROOT / 'var')).resolve() / 'rsi'
+    if (work.parent == root and work.name.startswith('rsi_')
+            and attempt.parent == work / 'recording' / 'attempts'
+            and (work / 'record.pid').is_file()
+            and (work / 'record.pid').read_text().strip() == str(os.getppid())):
+        return work.name
+    return None
+
+
 LOCK = threading.Lock()
 RULES = {}  # task -> extra prompt text from --rules
 
@@ -603,9 +653,12 @@ if __name__ == "__main__":
     p.add_argument("--max-steps", type=int, default=40)
     p.add_argument("--workers-per-model", type=int, default=2)
     p.add_argument("--memory", action="store_true", help="16-step thought-memory-action-v2")
-    p.add_argument("--memory-profile", choices=[wm.GATED], help="slot and history contract for --memory")
+    p.add_argument("--memory-profile", choices=[wm.GATED, wm.PATCH], help="structured memory contract for --memory")
     p.add_argument("--student-version", help="online base model for live same-state corrections on training seeds")
+    p.add_argument('--student-owner', help='RSI round ID for a temporary student, or public')
     a = p.parse_args()
+    if a.student_owner and not a.student_version:
+        p.error('--student-owner requires --student-version')
     if a.memory_profile and not a.memory:
         p.error('--memory-profile requires --memory')
     student = None
@@ -615,7 +668,12 @@ if __name__ == "__main__":
         for seed in a.seed:
             require_training_seed(seed)
         with connect(Settings(_env_file=(ROOT / '.env', ROOT / 'var/platform.env'))) as connection:
-            student = (a.student_version, deployment(connection, a.student_version))
+            try:
+                student = (a.student_version, deployment(connection, a.student_version,
+                                                         owner=student_owner(a.out, a.student_owner)))
+            except ValueError:
+                # Endpoint withdrawn between the scheduler check and starting this child.
+                sys.exit(75)
     a.out.mkdir(parents=True, exist_ok=True)
     for item in a.rules:
         task, _, file = item.partition("=")

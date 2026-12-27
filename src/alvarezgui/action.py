@@ -43,6 +43,13 @@ class BackAction(Action):
     type: Literal["back"] = "back"
 
 
+class OpenAppAction(Action):
+    type: Literal["open_app"] = "open_app"
+    # Upstream may pass an unmapped package name through adb shell. Accept only
+    # plain app names or package identifiers, never shell syntax or options.
+    app_name: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.: -]*$")
+
+
 class HomeAction(Action):
     type: Literal["home"] = "home"
 
@@ -136,11 +143,13 @@ DESKTOP_ACTIONS: dict[str, type[Action]] = {
 ACTION_SPACES: dict[str, dict[str, type[Action]]] = {"android": ANDROID_ACTIONS, "desktop": DESKTOP_ACTIONS}
 
 
-def validate_action(value: Any, space: str = "android") -> dict[str, Any]:
+def validate_action(value: Any, space: str = "android", *, allow_open_app: bool = False) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("action must be an object")
     action_type = value.get("type")
     model = ACTION_SPACES[space].get(action_type)
+    if allow_open_app and space == "android" and action_type == "open_app":
+        model = OpenAppAction
     if model is None:
         raise ValueError(f"unsupported {space} action type: {action_type!r}")
     try:

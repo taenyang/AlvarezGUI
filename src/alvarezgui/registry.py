@@ -211,6 +211,8 @@ class TrainingConfig(SFTRecipeConfig):
     # Step limit of the automatic evaluation: "official" is AndroidWorld's per-task int(10 * complexity),
     # "fixed" is the previous behavior (max_steps for online RL, SFT_EVAL_MAX_STEPS for SFT).
     eval_step_budget: Literal["fixed", "official"] = "fixed"
+    # Evaluate the candidate and any paired baseline under the same start/action protocol.
+    eval_home_open_app: bool = False
 
     @model_validator(mode="after")
     def _task_sets(self) -> "TrainingConfig":
@@ -225,6 +227,8 @@ class TrainingConfig(SFTRecipeConfig):
             if getattr(self, key) and getattr(self, key) != expanded:
                 raise ValueError(f"{key} conflicts with task set {name!r}")
             setattr(self, key, expanded)
+        if self.eval_home_open_app and (not self.eval_tasks or any(t.task_type != 'android_world' for t in self.eval_tasks)):
+            raise ValueError('eval_home_open_app requires an AndroidWorld evaluation set')
         # Trial seeds are consecutive and stored in PostgreSQL integer columns.
         first_seed = self.seed if self.eval_seed is None else self.eval_seed
         if self.eval_tasks and self.eval_trials and first_seed + self.eval_trials > 2**31:
@@ -443,7 +447,7 @@ class RegistryStore:
         for key in ("sft_plan", "recipe", "eval_seed"):
             if values["config"][key] is None:
                 values["config"].pop(key)
-        for key in ('route_replay', 'rollout_trace_sidecar'):
+        for key in ('route_replay', 'rollout_trace_sidecar', 'eval_home_open_app'):
             if not values['config'][key]:
                 values['config'].pop(key)
         fingerprint = _fingerprint(values)
@@ -655,8 +659,7 @@ class RegistryStore:
 
     def get_metrics(self, run_id: str, since_step: int = -1,
                     max_points: int | None = None) -> dict[str, list[list[float]]]:
-        """``max_points`` averages each series into at most that many equal runs of consecutive points,
-        each at its last step; shorter series come back unchanged."""
+        """Downsample measurements by mean; state/counter series retain each bucket's last value."""
         with self.connection.transaction():
             if max_points is None:
                 rows = self.connection.execute(
@@ -670,7 +673,10 @@ class RegistryStore:
             else:
                 rows = self.connection.execute(
                     """
-                    SELECT name, max(step) AS step, avg(value) AS value FROM (
+                    SELECT name, max(step) AS step,
+                           CASE WHEN name IN ('train/optimizer_step', 'train/progress', 'train/curriculum_stage',
+                                              'train/eta_seconds', 'train/grad_clip_rate')
+                                THEN (array_agg(value ORDER BY step DESC))[1] ELSE avg(value) END AS value FROM (
                         SELECT name, step, value,
                                (row_number() OVER w - 1) * %s / count(*) OVER (PARTITION BY name) AS bucket
                         FROM training_metrics
@@ -979,23 +985,28 @@ class RegistryStore:
                 SELECT version, base_model, checkpoint_uri, status, metrics, created_at, run_id, kind,
                        version = ANY(%s) AS protected, {ADAPTER_SQL} AS adapter,
                        {DEPLOYMENT_COLUMNS}
-                FROM model_versions AS m LEFT JOIN model_deployments AS d ON d.model_version = m.version
+                FROM model_versions AS m LEFT JOIN model_deployments AS d ON d.model_version = m.version AND d.rsi_owner IS NULL
                 ORDER BY created_at
                 """,
                 (list(PROTECTED_MODEL_VERSIONS),),
             ).fetchall()
 
     # --- resident H800 deployments ---------------------------------------------------
-    # A version can stay online on H800 on its own: the console requests it,
-    # the launcher keeps one pod serving it and reports the pod's endpoint, and trials of that version
-    # reuse that endpoint instead of deploying a pod per evaluation.
+    # Public services and temporary RSI students have separate ownership. Neither
+    # is a source of training or evaluation endpoints.
 
     def list_deployments(self) -> list[dict[str, Any]]:
         with self.connection.transaction():
+            # The runner holds this session lock before requesting a temporary student.
+            # If its connection died (including SIGKILL), the next launcher poll reaps it.
+            self.connection.execute("""
+                DELETE FROM model_deployments WHERE rsi_owner IS NOT NULL
+                AND pg_try_advisory_xact_lock(hashtext(rsi_owner))
+            """)
             return self.connection.execute(
                 # Seconds, not a timestamp: the launcher compares it with a file's mtime.
                 "SELECT model_version, EXTRACT(EPOCH FROM requested_at)::float8 AS requested_epoch, "
-                "endpoint, token, error, m.metrics->>'eval_memory_compat' AS eval_memory_compat "
+                "endpoint, token, error, d.rsi_owner, m.metrics->>'eval_memory_compat' AS eval_memory_compat "
                 "FROM model_deployments d JOIN model_versions m ON m.version = d.model_version ORDER BY requested_at"
             ).fetchall()
 
@@ -1010,32 +1021,37 @@ class RegistryStore:
             ).fetchone()
             if known is None:
                 return None
-            return self.connection.execute(
+            row = self.connection.execute(
                 """
                 INSERT INTO model_deployments (model_version) VALUES (%s)
                 ON CONFLICT (model_version) DO UPDATE
-                    SET requested_at = CURRENT_TIMESTAMP, error = NULL, updated_at = CURRENT_TIMESTAMP
+                    SET requested_at = CURRENT_TIMESTAMP, endpoint = NULL, token = NULL,
+                        error = NULL, updated_at = CURRENT_TIMESTAMP
+                    WHERE model_deployments.rsi_owner IS NULL
                 RETURNING model_version, endpoint, error
                 """,
                 (version,),
             ).fetchone()
+            if row is None:
+                raise RegistryConflictError('该版本正由 RSI 临时部署使用，不能改为公共服务')
+            return row
 
     def withdraw_deployment(self, version: str) -> bool:
         with self.connection.transaction():
             return self.connection.execute(
-                "DELETE FROM model_deployments WHERE model_version = %s", (version,)
+                "DELETE FROM model_deployments WHERE model_version = %s AND rsi_owner IS NULL", (version,)
             ).rowcount == 1
 
     def set_deployment_endpoint(self, version: str, endpoint: str | None, token: str | None,
-                               error: str | None) -> bool:
-        """Publish the launcher's pod (or withdraw it while it restarts); False once the console withdrew it."""
+                               error: str | None, *, rsi_owner: str | None = None) -> bool:
+        """A late status report may not publish, withdraw or fail a different owner's service."""
         with self.connection.transaction():
             return self.connection.execute(
                 """
                 UPDATE model_deployments SET endpoint = %s, token = %s, error = %s, updated_at = CURRENT_TIMESTAMP
-                WHERE model_version = %s
+                WHERE model_version = %s AND rsi_owner IS NOT DISTINCT FROM %s
                 """,
-                (endpoint, token, error, version),
+                (endpoint, token, error, version, rsi_owner),
             ).rowcount == 1
 
     def promote_model_version(self, version: str) -> dict[str, Any]:

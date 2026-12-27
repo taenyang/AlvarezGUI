@@ -6,14 +6,29 @@
 
 ## 实机验收分组
 
-控制台选择 OSWorld 时默认使用 `osworld-eval-verified`。两个内置评测集按 2026-12-17 严格验收报告划分，互不重叠，合计覆盖官方 368 题。分组固定在仓库清单中，控制面和 worker 不需要访问本机报告。
+控制台选择 OSWorld 时默认使用 `osworld-eval-verified`。两个内置评测集按 2026-12-17 严格验收报告及后续素材复核划分，互不重叠，合计覆盖官方 368 题。分组固定在仓库清单中，控制面和 worker 不需要访问本机报告。
 
 | 评测集 | 题数 | 范围 |
 |---|---:|---|
-| `osworld-eval-verified` | 348 | 实机验收通过的题，覆盖 10 个领域；并非模型答对的题 |
-| `osworld-eval-pending` | 20 | 12 道环境未通过（10 道初始化、2 道判分）及 8 道未验收的 Drive 题 |
+| `osworld-eval-verified` | 347 | 实机验收通过的题，覆盖 10 个领域；并非模型答对的题 |
+| `osworld-eval-pending` | 21 | 12 道环境未通过（10 道初始化、2 道判分）、1 道素材异常及 8 道未验收的 Drive 题 |
 
-待验收集始终可查看、下载。未配置专用 Drive 账号时不能提交整组评测；只重验其中 12 道免 Drive 题可用下文的 `--failed-from`。不要将 348 题子集的成绩当作官方全量成绩。
+待验收集始终可查看、下载。未配置专用 Drive 账号时不能提交整组评测。`--failed-from` 只重验报告里的环境失败；`multi_apps/3f05f3b9` 的一个 MP3 是上游的 2451 字节 HTML 确认页，即使冒烟完成也不能视为通过。素材修复并验证后再解除 `build_osworld_task_set.py` 的 `FIXTURE_HOLDS`。不要将 347 题子集的成绩当作官方全量成绩。
+
+## 独立桌面教师数据
+
+`ow-desktop-pilot-v1` 仅用于脚本化链路验证，不进入正式教师数据。`scripts/osworld_teacher_tasks.py` 定义 10 个领域的 50 类独立训练题，不调用官方评测实例。`scripts/collect_osworld_teacher.py` 用 `var/osworld.env` 的本机模板和 `var/platform.env` 的教师网关，按领域交错抽取，目标每类 2 个不同训练变体。它会使用实际模型服务和临时 VM；仅在已授权、节点空闲、素材可供教师查看时运行。
+
+```sh
+# 从仓库根目录运行；同一工作目录、相同计划可断点恢复。
+.venv/bin/python scripts/collect_osworld_teacher.py var/ow-teacher-1226 --jobs 6
+# 独立复验并导出到一个不存在的新目录，不提交训练。
+.venv/bin/python scripts/collect_osworld_teacher.py var/ow-teacher-1226 --export var/ow-teacher-1226/checks/rebuild
+```
+
+- `plan.json` 固定任务、留出题、审核提示和源码摘要。工作区 `STOP` 文件让在途尝试排空；`progress.json` 只计已结束尝试，原始证据在 `recording/attempt-*/` 和 `visual-review/`。同一参数至多尝试两次，失败换参数；未达配额时检查 `qc.complete`，不能把候选目录当完整发布。
+- 只用桌面 GUI 输入执行教学动作，应用和独立素材由环境初始化。按任务自定义检查实际文件、窗口、像素或播放状态，调用上游 `exact_match`，并非官方题目判分。执行前复核输入帧；对已知时钟、光标和播放进度差异有条件容忍。每条满分示范还要用独立上下文逐帧审核；只收全程 `keep/recovery`，其余整条隔离，不用事后改写教师操作。
+- 训练行使用 `desktop-thought-action-v1`，保留最近 16 步历史。教师侧稀疏记忆保存在 `steps.jsonl` 参与复核，不作为桌面模型的记忆监督。`holdout.jsonl` 为独立保留的题目定义，并非已录好的验证轨迹。桌面任务没有套用 Android 的 complexity 步数表。
 
 ## 官方清单
 
@@ -28,6 +43,20 @@
 如需对比直连和代理，单独指定 `ALVAREZ_OSWORLD_GUEST_PROXY=http://主机:端口`，默认关闭，不能含凭据。仅给任务以参数列表启动的 Chrome、VS Code，以及 apt、pip 和 VS Code 扩展安装命令传参，不设置宿主进程的 `HTTP_PROXY` / `HTTPS_PROXY`。两个桌面应用的本地地址和私网 IP 直连，H800、guest HTTP 和 CDP 仍由宿主直接访问。代理不保证网站可用；尤其是 VS Code 等待 Marketplace 请求超时后也能画出设置页，首帧通过不能证明能搜索或安装扩展。
 
 `ALVAREZ_OSWORLD_FIXTURE_DIR` 可将 Worker 的 `_fetch` 切换到本机只读素材包，默认不设置。格式与 `check_osworld_trajectories.py` 的 `assets/` 一致：`manifest.json` 将原始 URL（含查询串）的 SHA256 映射到文件内容的 SHA256，文件名为前者，均用小写十六进制。仅从可信来源生成、校验和发布目录，和沙箱可写缓存分开存放。Worker 启动时加载清单，取件时复制并校验内容及题目声明的摘要，成功后原子替换。缺失或损坏按环境错误处理，不回退到直连或素材代理；更新清单需重新加载 Worker。该设置不覆盖来宾联网、上游自带下载器或 Drive。
+
+**多机离线分流**：正式 Worker 指定 `ALVAREZ_OSWORLD_FIXTURE_DIR` 时还须在该目录提供 `tasks.json`，内容为 `{ "osworld:<domain>/<完整题号>": ["<URL 的 SHA256>", ...] }`。仅列已核对无需在线访问且素材齐全的 verified 任务，无素材的题也需列空数组。启动时检查清单成员与 `manifest.json` 索引，部署时另验每个文件内容。离线节点只消费 `alvarez:tasks:osworld:node:<NODE_ID>`，通过 `resources.osworld_images` 上报覆盖；控制面按流的 pending + lag 限制派发，优先匹配离线节点，其他任务留给普通 OSWorld 流。需 Redis 7 的消费组 lag 信息。停机或更换清单前先排空对应流、任务和租约，不能只检查普通流。
+
+**严格分流（控制面可选）**：将 `ALVAREZ_OSWORLD_STRICT_OFFLINE_INDEX` 指向版本固定的 `assets/tasks.json`。调度器启动时读取并校验该文件，按题目 `app_image` 固定分组，不按模型名分组。离线节点只能接自己上报清单与固定清单的交集；普通流从 SQL 领取阶段排除固定清单中的 OSWorld 题。任一组缺席、满载或缩容到零，都不向另一组补位；重排与重试重新按相同规则入队。未列入清单的其他 OSWorld 任务仍走普通流。此规则约束环境类型，不绑定某一台离线机器。不设置该变量时保留原先的离线优先、普通流补位逻辑。变更清单前先排空任务、租约和队列，同步控制面和 Worker 的版本后再恢复派发。
+
+`ALVAREZ_OSWORLD_DESKTOP_PROXY=true` 是普通流可选项，须搭配 `http://` 形式的 `GUEST_PROXY`，默认关闭。在任务初始化前设置一次性来宾的 GNOME HTTP/HTTPS 代理，供新打开的 GNOME Terminal 等桌面应用继承。不改宿主、基础盘或现有模板。仅配置 `GUEST_PROXY` 不会让交互终端自动继承；也不能假设每个客户端都支持 GNOME 的私网排除规则。验收须用新终端实际取文件、验证扩展 ID 和浏览器正文，不以代理端口通或网页标题为通过。
+
+`ALVAREZ_OSWORLD_OFFLINE_VSCODE=true` 仅允许使用 `FIXTURE_DIR` 且未设 `GUEST_PROXY` 的离线节点，默认关闭。只对初始化阶段以参数列表启动的 `code` 进程让 `marketplace.visualstudio.com` 解析立即失败，避免离线时恢复 Settings 正文卡在网络超时。不改来宾 DNS、用户设置、Reference 的 60 秒等待或首帧探针。需要搜索、下载扩展的题仍须留在联网节点，不能因设置页可见而放行。配置开关不会自动扩充 `tasks.json`。
+
+普通流节点可设置 `ALVAREZ_OSWORLD_FIXTURE_CACHE_DIR`（与 `FIXTURE_DIR` 互斥）。缓存清单内的 URL 只读本地，缺失或损坏不联网回退；未列入清单的普通素材仍走原下载路径。`ALVAREZ_OSWORLD_GRADING_PROXY` 仅供判分阶段安装依赖（例如 `9f3bb592` 的 `pysrt`），不代理模型浏览器。安装失败属于环境错误。
+
+2026-12-27 ow7 版：215 保留普通流，启用来宾应用和 GNOME 桌面代理；209、212、213 启用离线 VS Code，共用 274 题白名单，其余 73 题留在 215。相比上版新增 14 道本地 VS Code 题及 `2373b66a`、`a462a795`、`7882ed6e`，未扩大正式题集。347 题中从 `config` / `postconfig` 的 `download` 及 `result` / `expected` 的 `cloud_file` 提取的 601 个不同 URL 均已固定。清单共 617 项，另含 14 个既有非正式集条目和 2 个运行时依赖（浏览历史空库、sysstat）。命中缓存不代表整道题可离线执行。新增题须三台分别通过实机验收；不把仅有判分结果但编辑器首帧未验证的题放行。
+
+四机正式队列均为 Reference，实际容量以节点心跳为准。缓存仅供宿主初始化及判分取件，不把要求模型下载的目标文件预放到桌面。例如 `multi_apps/68a25bd4` 的表格可预置，论文须模型自行下载；即使宿主已缓存用于比对的论文也不能把它放进来宾。`vlc/bba3381f` 仍需访问真实测试流。白名单不是虚拟机网络隔离开关，网页可达性也不是由素材代理保证的。联网验收应在独立来宾分别验证直连、显式代理下的真实文件响应和默认 Chrome 的页面内容；不要只检查宿主机 HTTP 状态。
 
 关键配置如下，值是 [Settings](../src/alvarezgui/config.py) 的默认值，不是特定生产节点的并发承诺：
 
@@ -76,7 +105,7 @@ uv pip install --python .venv/bin/python 'numpy==1.26.4' 'playwright==1.56.0' 'g
 | 阶段 | `reference` | `fast` |
 |---|---|---|
 | 观测与输入 | 上游 `PythonController.get_screenshot()` 和 `execute_python_command()`，不启动 Agent、不发布 5001 | 模板按配置使用 Desktop Agent，其他情况使用来宾 HTTP |
-| 初始化结束到首次观测 | 等待 60 秒，不另叠加首帧探针 | 指定应用检查窗口和绘制 |
+| 初始化结束到首次观测 | 等待 60 秒；单应用 VS Code 题首次观测时再检查实际截图的绘制与稳定性 | 指定应用检查窗口和绘制 |
 | 队列模型推理期间 | Guest 持续运行，保持租约检查 | 暂停 Guest 后恢复 |
 | 键盘连发 | 在 setup 前尝试关闭并核实 GNOME 和 X11 设置，失败记警告 | 保留镜像设置 |
 | 普通输入后的额外等待 | 保留上游 PyAutoGUI 每次调用的 100 ms 默认暂停；`run.py --sleep_after_execution 0` 不再叠加延迟，不启用自适应 | Agent 关闭 PyAutoGUI 暂停，宿主默认等 300 ms，可选自适应 |
@@ -84,7 +113,7 @@ uv pip install --python .venv/bin/python 'numpy==1.26.4' 'playwright==1.56.0' 'g
 
 两种模式都保留模型显式 `wait` 的毫秒时长。`reference` 使用每个沙箱独立的上游控制器；输入仅来自校验过的结构化动作，拖动的移入和拖放合成一次调用。上游可在确认请求尚未发送时重试；动作结果不明时本地中止并报告运行错误，不改走 Agent 重放。截图不可用时不换后端补帧。队列按调度记录中的任务类型和评测 ID 在创建时选择路径；脚本直接使用 Runtime 时也应在 `create(..., reference_timing=True)` 时选择，避免启动不需要的 Agent。
 
-`reference` 不是完整官方运行器：仍有自定义动作空间、单步预算、非法输出重试、模板、网络及部分 setup/getter 适配。不能将其结果直接标为官方成绩。评测变更前后应分别报告版本和时序，旧记录没有模式标记，不回填。
+`reference` 不是完整官方运行器：仍有自定义动作空间、单步预算、严格输出解析、模板、网络及部分 setup/getter 适配。不能将其结果直接标为官方成绩。评测变更前后应分别报告版本和时序，旧记录没有模式标记，不回填。
 
 - 普通 Metric 均由固定 checkout 的 `desktop_env.evaluators.metrics` 提供，依赖缺失不使用本地替代函数。`infeasible` 单独按 FAIL 语义处理。初始化或 postconfig 要生成的 `cache_file` 缺失为环境错误，不当作拿到零分的提交。
 - 两种时序下，最后一个有效动作耗尽步数时都执行一次最终判分。最后的动作、模型输出和得分保存在同一步，不额外插入 `terminate`。显式 `terminate` / `infeasible` 不二次判分。无效输出、取消和基础设施失败不触发补判。最终奖励携带 `termination_reason` 和 `osworld_timing`。
@@ -126,15 +155,17 @@ ALVAREZ_OSWORLD_TASKS_DIR=/home/github/OSWorld/evaluation_examples/examples \
 
 - 文件读取：一般 `vm_file` 单文件和多文件统一走来宾表单接口，保留 `gives` 原始顺序、未选兄弟文件和缺失项。404 才表示文件不存在，空文件是有效内容；reference 下缺失时最多读三次、间隔 5 秒，fast 对 404 只读一次。若 `/file` 只读请求收到截断响应（`ChunkedEncodingError`），fast 等 0.5 秒再读一次，reference 复用原有三次总预算。截断后仍缺失或持续截断按环境错误处理，绝不重放动作、postconfig 或评分。与上游普通 getter 不同，传输失败、异常 HTTP 状态和宿主缓存异常不吞为缺失提交；`validate_image` 仍用上游重试。`cloud_file` 保留代理，声明校验和时先检查格式，再校验临时文件，成功后原子替换缓存。
 - 命令读取：`vm_command_line` 与 `vm_command_error` 分别读取 stdout 和 stderr，允许非零退出码及空字符串；服务端报错或缺失需要的字段为环境错误，不能用空字符串代替，也不重放命令。初始化命令非零退出的检查比上游严格，窗口 HTTP 失败和网页拦截同样不会当正常页面处理。
-- `multi_apps/2373b66a`：配置了素材代理且没有来宾代理时，先确认固定模板的 APT 候选摘要与锁定的 Jammy 包一致，才通过宿主 HTTPS 下载 Ubuntu 官方 `sysstat` 包，宿主与来宾均核验后仅在临时来宾内安装。候选不匹配走原 APT 路径；校验失败直接报错。该适配不执行采样、不生成报告，也不保证与刷新仓库后的软件版本一致。
+- `multi_apps/2373b66a`：清单已固定 `sysstat` 包时无需代理；未固定时仅在配置素材代理且未设来宾代理时尝试宿主取件。两条路径均先确认模板 APT 候选摘要与锁定的 Jammy 包一致，再经 `_fetch` 读取，宿主与来宾均核验后仅在临时来宾内安装。候选不匹配走原 APT 路径；校验失败直接报错。该适配不执行采样、不生成报告，也不保证与刷新仓库后的软件版本一致。
 
 ## 首次观测与动作格式
+
+Reference 保留 60 秒等待，然后仅对以 `code` 启动并以 `activate_window` 收尾的 `vs_code` 题，在第一次 `observe` 做只读检查。用 `wmctrl -lx` 排除未就绪的窗口，直接检查上游控制器返回的 PNG。裸 `code` 在固定模板上恢复 Settings，即使标题尚未切换也检查正文；明确打开文件或项目时只在 Settings 标题下要求正文密度，避免误拒短文件。480×270 灰度图工具栏边缘计数至少 300，Settings 正文至少 250，另要求下半区表单（`220,125` 至 `395,230`）至少 600，避免只画出搜索栏、侧栏或上半页就放行。连续三次帧间差异均低于阈值后返回最后一张原始 PNG，不重截、不改图、不向模型发送丢弃帧。60 秒采样窗口内未就绪或截图失败按环境错误处理，不调用模型；单次上游截图仍有自己的网络超时和重试预算。检查耗时计入首次观测，不计模型操作步数。后续观测、动作和判分不加等待。此项属于本地首帧保障，和仅固定等待的历史 Reference 有差异。
 
 快速模式下，初始化在 `launch` / `open` 返回后不一定能看到应用。对于以 GIMP 启动、VS Code 启动后激活、LibreOffice Calc/Writer/Impress 打开文档或 `libreoffice --impress` 启动空演示文稿收尾的单应用题，`initialize_task` 在首次模型观测前调用来宾端 `osworld_ready.py`。不在每步执行，不改变终止判分，也不替用户确认导入对话框。无启动步骤、多应用题及打开文档后还有其他操作的 Office 题不应用这项检查。
 
 探针依赖固定 Ubuntu 模板的 X11、`wmctrl` 和 Pillow。按窗口类和标题排除启动画面，再检查 480×270 灰度缩略图的工具栏绘制情况，VS Code Settings 额外检查正文。约每 150 ms 采样一次，连续三次帧间差异足够小才返回；15 秒仍未就绪或探针异常均按初始化失败处理，不把空桌面交给模型。窗口标题和阈值依赖模板、语言与布局；更换镜像时应重新对照首帧与延迟观测。稳定像素不代表所有控件都可用。`setup_s` 包含此等待，`boot_s` 和交互段吞吐不包含。
 
-SGLang 和 HF 的桌面基座模型提示带合法坐标示例；训练数据与已有检查点的首轮提示不变。桌面点击、双击、右击和拖动格式出错时，评测重试按原动作类型给出示例，仍由严格解析器拒绝非法坐标，不推测缺失值。提示有无收益需以同模型同题复测确认，不能用格式检查单测代替模型成绩。
+SGLang 和 HF 正式评测不提供基座专属等待建议、坐标示例或格式纠错重问。按同一输出协议使用最近 16 步以内的动作历史，不附加前台包名；`desktop-action-v1` / `desktop-thought-action-v1` 分别为 128 / 256 输出 tokens。必须完整输出单个合法 JSON 对象，否则保留原文并以 `invalid_output` 结束，不执行或补判。历史评测中 `invalid_retries` 表示旧协议重问后成功生成动作的额外次数，不应与新协议成绩直接对比。
 
 ## 可选：QEMU 桌面模板（仅 KVM）
 

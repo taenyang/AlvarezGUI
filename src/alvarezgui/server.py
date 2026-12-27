@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import os
 import shutil
@@ -24,7 +25,7 @@ from alvarezgui.db import connect
 from alvarezgui.model import ModelService
 from alvarezgui.node_agent.factory import runtime_from_settings
 from alvarezgui.node_agent.runtime import Runtime
-from alvarezgui.queue import client
+from alvarezgui.queue import client, osworld_node_stream
 from alvarezgui.scheduler import Scheduler
 
 log = logging.getLogger("alvarezgui.server")
@@ -84,6 +85,8 @@ def sandbox_ceiling(settings: Settings, runtime_config: Any, resources: dict[str
 
 def heartbeat(settings: Settings, consumer: Consumer) -> None:
     resources = node_resources(settings)
+    if settings.runtime_backend == 'osworld' and getattr(consumer, 'osworld_images', None) is not None:
+        resources['osworld_images'] = consumer.osworld_images
     bounds = sandbox_ceiling(settings, consumer.runtime.config, resources)
     resources["sandbox_ceiling"] = bounds
     pool = consumer.runtime.pool if settings.runtime_backend == "docker_emulator" else None
@@ -152,16 +155,32 @@ def consumer_for_settings(
     redis_client: redis.Redis,
     model_service: ModelService | None,
 ) -> Consumer:
-    return Consumer(
+    runtime = runtime_from_settings(settings)
+    images = None
+    if settings.runtime_backend == 'osworld' and settings.osworld_fixture_dir is not None:
+        from alvarezgui.node_agent.osworld_tasks import TASK_SETS
+        # Offline workers opt into a private stream. Refuse to accidentally consume
+        # the unrestricted queue with an incomplete or absent asset index.
+        index = json.loads((settings.osworld_fixture_dir / 'tasks.json').read_bytes())
+        verified = {t['app_image'] for t in TASK_SETS['osworld-eval-verified']['tasks']}
+        if not isinstance(index, dict) or not index or not set(index) <= verified:
+            raise ValueError('invalid offline OSWorld task list')
+        if any(not isinstance(ids, list) or not set(ids) <= runtime._fixture_hashes.keys() for ids in index.values()):
+            raise ValueError('missing OSWorld task fixtures')
+        images = sorted(index)
+    consumer = Consumer(
         settings,
-        runtime_from_settings(settings),
+        runtime,
         redis_client,
+        stream=osworld_node_stream(settings.node_id) if images else None,
         node_id=settings.node_id,
         model_service=model_service,
         # Inference may include loading a new checkpoint; the lease must outlive the slowest request.
         lease_ttl=timedelta(seconds=settings.model_request_timeout_seconds + 120),
         worker_count=settings.sandbox_capacity,
     )
+    consumer.osworld_images = images
+    return consumer
 
 
 def main() -> None:

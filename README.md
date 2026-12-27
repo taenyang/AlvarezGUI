@@ -86,7 +86,7 @@ for sql in migrations/*.sql; do
 done
 ```
 
-确认所有文件执行成功再继续。现有数据库先备份并对照部署记录，**不要重放早期限制后端的 SQL**。[028](migrations/028_android_memory_protocol.sql) 扩展数据集和评测的输出协议，最新迁移 [029](migrations/029_rsi_strategies.sql) 增加 RSI 策略版本表；已有库只执行尚未应用的迁移。`026` 是截图 GC 执行删除的前置条件；`027` 增加训练配方表和评测对照模型保护字段，**即使不使用配方，也要先迁移再启用新版训练 API**。启用记忆协议前，同步更新控制面、Console、RSI 脚本、两种 Android Worker、H800 Launcher 和模型服务。
+确认所有文件执行成功再继续。现有数据库先备份并对照部署记录，**不要重放早期限制后端的 SQL**。[028](migrations/028_android_memory_protocol.sql) 扩展数据集和评测的输出协议，[029](migrations/029_rsi_strategies.sql) 增加 RSI 策略版本表，[030](migrations/030_rsi_student_deployment.sql) 增加临时学生部署归属（升级控制面、任务调度和 H800 Launcher 前必须先执行）；已有库只执行尚未应用的迁移。`026` 是截图 GC 执行删除的前置条件；`027` 增加训练配方表和评测对照模型保护字段，**即使不使用配方，也要先迁移再启用新版训练 API**。启用记忆协议前，同步更新控制面、Console、RSI 脚本、两种 Android Worker、H800 Launcher 和模型服务。
 
 ### 3. 启动并验收控制面
 
@@ -116,7 +116,7 @@ done
 
 1. 确认节点在线、后端匹配、并发有余量。节点容量、已租用的 sandbox、模型 Pod 和弹性池热备分别计数，不能相加。看不到远端来宾的本地健康检查时会显示 `REMOTE`。
 2. 通过 `POST /internal/v1/model-versions` 登记已有权重（`version`、`base_model`、`checkpoint_uri`），登记不会下载模型。资源页区分完整模型、LoRA 和 checkpoint。训练、评测、RSI 选择**完整权重**，包括符合条件的完整 checkpoint；adapter 必须先合并。选择已合并版本做 LoRA SFT，平台根据 `merged_from` 追溯原 adapter 续训，不是再叠一层 LoRA。
-3. 「上线」为版本保留常驻 H800 服务，供交互和评测复用，用完需下线。按需评测不要求预先上线。不要为等待调度的同一任务重复申请资源。
+3. 「上线」为版本保留公共 H800 服务，供交互或明确选择该服务的录制使用，用完需下线。**复用 GPU 池，不按模型名共享实验端点**：RL 绑定 `run_id`，评测绑定 `eval_id` 和模型版本，RSI 临时学生绑定 `round_id`。专属端点撤回后等待原服务恢复，公共服务上线不能替代它。升级时请同步控制面、Launcher 和所有沙箱消费者，避免旧消费者继续按版本回退。
 4. 在数据页检查任务集的 `purpose`、数据集的 `schema_version` 与 `output_format`，抽看截图、历史、目标和质检报告。训练集是模型决策行，题目集是待执行的 `task_type + app_image` 列表，二者不能互换。数据包格式见 [SFT 上传与导出](docs/sft.md#上传注册和导出)。
 
 自定义题集用 `POST /api/v1/task-sets/upload` 上传，表单字段为 `name`、`label`、`purpose`（`train` 或 `eval`）、`file`（JSON 数组或含 `tasks` 的对象）。文件保存在 `${ALVAREZ_DATA_DIR}/task-sets/`。AndroidWorld 上传按训练 `0–999`、评测 `1000000–1000999` 检查 seed 区间；**区间合规不等于能正式评测**，正式请求只接受已预检的固定题面。
@@ -156,17 +156,19 @@ Console「06 · RSI 迭代」会自动选择当前基线和可用评测，预览
 
 新建轮次默认使用 `thought-memory-action-v2`，教师与学生都能看到最近 16 步和本任务的工作记忆。要沿用 `thought-action-v1`，选择对应的 LoRA + 视觉 merger 配方。建轮时固定录制和训练协议，恢复旧轮不会自动升级。配方不改变底座对照和验收规则。
 
-从完整模型的已结束评测中诊断 0/4 的操作题，核对缺失技能、录制条数和恢复要求。**点击开始录制后会自动构建数据集、提交训练、合并并评测**，不是只采集样本。教师在训练 seed 的新沙箱里操作，不直接拿评测轨迹当示范。默认 Firecracker 4 题、Emulator 2 题并发，同题串行。
+从完整模型的已结束评测中诊断 0/4 的操作题，核对缺失技能、录制条数和恢复要求。**点击开始录制后会自动构建数据集、提交训练、合并并评测**，不是只采集样本。教师在训练 seed 的新沙箱里操作，不直接拿评测轨迹当示范。默认 Firecracker 8 题、Emulator 2 题并发，同题串行。
 
 在教师原始轨迹中查截图绑定、误操作和排除原因。训练完成后按题比较同场的新旧模型，人工触发裁决。净涨、靶题提升、旧题回归、超时和基础设施异常都影响采纳；实验轮不能晋级。完整条件及暂停恢复见 [RSI 手册](docs/rsi.md)。
 
 ## 评测口径
 
+- **AndroidWorld 起点对照**：默认 A 保留预开应用。`POST /api/v1/evaluations` 可用 `home_open_app_versions: ["版本 C"]` 为所选版本开启桌面起始，限全 AndroidWorld 请求。同权重对照用指向同一 checkpoint 的两个不同版本名，并同时放入 `model_versions`。C 初始化后回桌面，允许模型输出 `{"type":"open_app","app_name":"Clock"}`（保留原协议的 thought、memory 等字段），每次尝试占一步，不传目标应用。C 不预选秒表；Browser 题仍是 WebView Shell 适配，模型主动打开后才显示题目页。此对照不等于官方全原生环境，不能用它替代 RSI 常规晋级对照。
+
 - **题面和重跑**：正式 `android_world:<任务名>:1000000` 使用冻结题面，不允许改写 `instruction`。请求的 `seed` 是 trial 起点，不会改变 `app_image` 内的题面参数。两模型 × 116 题 × 4 次 = 928 个逻辑 trial，不是 928 道独立问题。跨天日期、设备状态、服务批处理都可能影响结果，即便温度为 0 也不要跨批算提升。
 - **预算**：评测 API 缺省 `step_budget=fixed, max_steps=5`；控制台默认官方步数。`official` 仅对 AndroidWorld 使用 `int(10 × complexity)`（10–120 步），其他任务仍用请求中的 `max_steps`。不要混比旧固定 50 步和官方预算。
 - **分母**：`finished` 包括取消和基础设施 `error`，`scored` 排除两者，但包括 `invalid_output`、`max_steps` 和 `unsuccessful`。成功率是成功 trial / `scored`。`pass@k` 是有有效 trial 的题中至少成功一次的题占比；若有缺测要同时报覆盖，不能当作完整 k 次配对。
 - **终止**：AndroidWorld 通常在 `terminate` 时读任务分数，`total` 可有部分分，满分才成功。OSWorld 在最后一个合法动作耗尽预算时也判分。`graded`、`grading_coverage`、`mean_graded_reward` 与平台 `scored` 不是同一口径。
-- **两类重试**：队列评测的格式错误最多带提示重问 2 次，不执行猜测动作；RL 不带提示。基础设施错误按原槽位退避补跑，自动最多 6 次总尝试。修复后可手动重跑出错 trial，通用评测汇总按槽位取最后一次；RSI 双模型正式验收必须补齐全部 928 个可计分 trial，缺一不可。
+- **评测与重试**：正式评测每步只接受一次模型输出，格式非法保留原始输出并记 `invalid_output`，不提示重问、不执行猜测动作。AndroidWorld 与 OSWorld 同协议的 Base / SFT 对照统一历史窗口（最多 16 步）和输出预算，不加基座专属提示。基础设施错误按原槽位退避补跑，自动最多 6 次总尝试。修复后可手动重跑出错 trial，通用评测汇总按槽位取最后一次；RSI 双模型正式验收必须补齐全部 928 个可计分 trial，缺一不可。
 
 ## API 示例
 
@@ -296,6 +298,7 @@ flowchart LR
 | 主题 | 阅读入口 |
 |---|---|
 | 沙箱选型、节点配置、租约、监控与排障 | [docs/sandbox.md](docs/sandbox.md) |
+| 非控制节点代码、环境清单与滚动发布验收 | [docs/worker-runtime.md](docs/worker-runtime.md) |
 | 桌面环境、判分、Reference / Fast | [docs/osworld.md](docs/osworld.md) |
 | 训练集、计划、断点和合并 | [docs/sft.md](docs/sft.md) |
 | 在线策略优化 | [docs/rl.md](docs/rl.md) |

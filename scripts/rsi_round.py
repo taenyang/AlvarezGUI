@@ -2,7 +2,7 @@
 train one epoch on the base model and queue the paired evaluation. The console creates the round
 (POST /api/v1/rsi/rounds) and shows its progress; this script does the long-running work on this host.
 
-    .venv/bin/python scripts/rsi_round.py rsi_<id>              # record -> build -> train -> follow
+    .venv/bin/python scripts/rsi_round.py rsi_<id> --student auto  # record -> build -> train -> follow
     .venv/bin/python scripts/rsi_round.py rsi_<id> --dry-run    # print the plan, change nothing
     .venv/bin/python scripts/rsi_round.py rsi_<id> --from build # resume at a step (record|build|train)
 
@@ -11,6 +11,7 @@ A comparison round reuses a prior round's recordings and replay draw, not its tr
 """
 import argparse
 import base64
+import hashlib
 import io
 import json
 import os
@@ -22,6 +23,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from functools import lru_cache
@@ -40,16 +42,19 @@ import psycopg  # noqa: E402
 from build_teacher_dataset import load  # noqa: E402
 from alvarezgui import working_memory as wm
 from alvarezgui.skill_buckets import annotate_round  # noqa: E402
-from alvarezgui.trajectory import TrajectoryDataset, assemble  # noqa: E402
+from alvarezgui.trajectory import TrajectoryDataset, assemble, jsonl  # noqa: E402
 from alvarezgui.node_agent.android_world_tasks import TRAIN_SEEDS, NOOP_EVAL_TASKS, official_max_steps, runtime_for_task  # noqa: E402
-from alvarezgui.policy_training import validate_rows  # noqa: E402
+from alvarezgui.policy_training import flat_sft_row, validate_rows  # noqa: E402
 from rsi_guidance import (METHODS, check_guidance, failed_traces, guidance_prompt, reference,  # noqa: E402
-                          seed_plan)
+                          seed_plan, shorter_route_hint)
 from rsi_quality import raw_examples  # noqa: E402
+from rsi_self_review import REVIEWER, VisualReview, digest, verify_review  # noqa: E402
 from alvarezgui.registry import ANDROID_SFT_SCHEMA, RegistryStore, SFTRecipeConfig  # noqa: E402
 from alvarezgui.rsi import (EVAL_NAMES, GATE3, RECORD, STAGE_VERSIONS, RsiStore, check_round_contract, compatible_stage,  # noqa: E402
                             EVAL_TASKS, outdated_champion, validate_recording)
 from alvarezgui.rsi_strategy import DEFAULT_TRAINING, Strategy
+from alvarezgui.rsi_correction import recording_student, wait_student
+from alvarezgui.rsi_recipe import generate_recipe
 from alvarezgui.rsi_policy import ASSEMBLE, POLICY  # noqa: E402
 from alvarezgui.rsi_replay import base_dataset, excluded_seed, load_pool  # noqa: E402
 from alvarezgui.h800_launcher import CFS_ROOT, cfs_checkpoint  # noqa: E402
@@ -57,10 +62,13 @@ from alvarezgui.training_agent import ControlPlane  # noqa: E402
 
 DATA = Path("/home/alvarez-datasets")
 CFS = CFS_ROOT / "alvarez-data"
-PRIMARY, FALLBACK = Strategy().primary, Strategy().fallback
+DEFAULT_STRATEGY = Strategy()
+PRIMARY, FALLBACK = DEFAULT_STRATEGY.primary, DEFAULT_STRATEGY.fallback
 MAX_BUDGET_RATIO = ASSEMBLE["max_budget_ratio"]
 SOURCE_BY_TEACHER = {"claude": "opus-teacher", "gpt": "gpt-teacher"}  # policy: one source per teacher
 SANDBOX_RETRIES = 2  # fresh VMs per teacher attempt, not new seeds or model failures
+INFRA_SEED_LIMIT = 3  # distinct unresolved seeds before isolating one task
+MIN_QUALIFIED_TASK_PERCENT = 80  # only for partial builds with isolated tasks
 BENCH_TIMEOUT = 3 * 3600
 MAX_STEPS = 40  # floor for the teacher's budget; long tasks get more (teacher_steps)
 MAX_TEACHER_STEPS = 150
@@ -301,7 +309,9 @@ def append_attempt(state, entry):
     state.setdefault("attempt_log", []).append({
         "seed": entry["seed"], "attempt": entry.get("attempt"), "model": entry.get("teacher"),
         "end": entry.get("end"), "infra": str(entry.get("end")).startswith(INFRA),
-        "retry": bool(entry.get("sandbox_retry")), "lane": entry.get("lane"),
+        "retry": bool(entry.get("sandbox_retry")), "sandbox_retry": entry.get("sandbox_retry", 0),
+        "lane": entry.get("lane"),
+        **({'shortening': entry['shortening']} if 'shortening' in entry else {}),
         "correction_step": entry.get("correction_step"),
         "screen_503": entry.get("end") == "observe_failed" and entry.get("error") == "screen bridge GET /screen returned 503",
     })
@@ -326,24 +336,91 @@ def refund_stale_frames(state):
         pending['failures'] = min(pending['failures'], charged[pending['seed']])
 
 
-def replace_wedged_seed(state, seeds):
-    """On resume only, retire at most one seed per task after two full batches of screenshot 503s."""
-    pending = state.get("pending")
-    if not pending or state.get("replaced_screen_seed") or not state.get("infra_error"):
-        return
-    seed = pending["seed"]
-    pattern = [False] + [True] * SANDBOX_RETRIES
-    recent = state["attempt_log"][-2 * len(pattern):]
-    if ([a["retry"] for a in recent] != pattern * 2
-            or not all(a["seed"] == seed and a["screen_503"] for a in recent)):
-        return
-    replacement = next((s for s in seeds if s != seed and s not in state["solved"] and s not in state["failed_seeds"]), None)
-    if replacement is None:
-        return
-    reason = f"连续两批截图 503，换 seed {replacement}，保留原 {pending['failures']} 次教师失败记录"
-    state.setdefault("voided_seeds", {})[str(seed)] = reason
-    state["replaced_screen_seed"] = pending
-    state["pending"] = {"seed": replacement, "lane": pending["lane"], "failures": 0}
+def exhausted_batches(state):
+    """Count only consecutive, complete batches of the same local sandbox fault."""
+    pending = state.get('pending')
+    if not pending:
+        return 0, None
+    log = state['attempt_log']
+    width = SANDBOX_RETRIES + 1
+    reason = None
+    for count in range(2):
+        start = len(log) - (count + 1) * width
+        if start < 0:
+            return count, reason
+        for retry, item in enumerate(log[start:start + width]):
+            fault = 'screen_503' if item['screen_503'] else item['end']
+            if (fault not in ('stale_frame', 'device_frame_drift', 'screen_503', 'recorder_failed')
+                    or item['seed'] != pending['seed'] or item['lane'] != pending['lane']
+                    or item['sandbox_retry'] != retry or (reason and reason != fault)):
+                return count, reason
+            reason = fault
+    return 2, reason
+
+
+def retire_wedged_seed(state, seeds):
+    """Only retire a proven bad seed if a replacement exists or the task is isolated."""
+    batches, reason = exhausted_batches(state)
+    if batches < 2:
+        return False
+    pending = state['pending']
+    seed = pending['seed']
+    retired = state.setdefault('infra_seeds', {})
+    exclude = {seed, *state['solved'], *state['failed_seeds'], *map(int, retired),
+               state.get('replaced_screen_seed', {}).get('seed')}
+    replacement = next((s for s in seeds if s not in exclude), None)
+    isolate = len(retired) + 1 >= INFRA_SEED_LIMIT
+    if not isolate and replacement is None:
+        return False
+    retired[str(seed)] = dict(pending, reason=reason, batches=batches)
+    if reason == 'screen_503':
+        state.setdefault('replaced_screen_seed', pending)
+    message = f"{reason} 连续两批，保留原 {pending['failures']} 次教师失败记录"
+    if isolate:
+        state['skipped'] = f'环境故障隔离：{len(retired)} 个 seed 连续两批失败'
+        state['infra_isolated'] = True
+        state.pop('pending')
+    else:
+        message += f'，换 seed {replacement}'
+        state['pending'] = dict(seed=replacement, lane=pending['lane'], failures=0)
+    state.setdefault('voided_seeds', {})[str(seed)] = message
+    state.pop('infra_error', None)
+    return True
+
+
+def partial_coverage(recording, tasks, qualified):
+    isolated = {task: {'seeds': s.get('infra_seeds', {}), 'previous': s.get('past_isolations', [])}
+                for task, s in recording.items() if s.get('infra_isolated') or s.get('past_isolations')}
+    if not isolated:
+        return None
+    covered = len(tasks.intersection(qualified))
+    if covered * 100 < MIN_QUALIFIED_TASK_PERCENT * len(tasks):
+        raise ValueError(f'环境隔离后合格题型覆盖不足：{covered}/{len(tasks)}，至少 {MIN_QUALIFIED_TASK_PERCENT}%，请恢复录制')
+    return dict(isolated=isolated, covered=covered, total=len(tasks), minimum_percent=MIN_QUALIFIED_TASK_PERCENT)
+
+
+def intervention_slots(diagnosis, target, direct, state=None):
+    """Successful slot indices, not attempt numbers: retries and fallbacks stay in their slot."""
+    if not diagnosis.get('same_state'):
+        return ()
+    if diagnosis.get('stage_versions', {}).get('record', 0) < 12:
+        return (direct - 1,)
+    # Ordinary tasks round down; looping tasks start with the student and round up.
+    first = 0 if target.get('repeat_timeout') or direct == 1 else 1
+    slots = tuple(range(first, direct, 2))
+    # Imported demos are physically first in solved, but fill only the first ordinary slots.
+    reused = len((state or {}).get('reused', {}))
+    if reused > direct - len(slots):
+        raise ValueError('复用示范超出普通名额')
+    return tuple(max(i, reused + n) for n, i in enumerate(slots))
+
+
+def correction_coverage(targets, recording, corrections):
+    covered = Counter(eid.rsplit(':', 1)[0] for eid in corrections)
+    return {'planned': sum(s.get('intervention_slots', 0) for s in recording.values()),
+            'recorded': sum(lane == 'intervention' for s in recording.values() for lane in s.get('seed_lane', {}).values()),
+            'accepted': len(corrections), 'tasks': len(targets), 'covered': len(covered),
+            'missing': sorted(targets - covered.keys())}
 
 
 class Round:
@@ -533,7 +610,7 @@ class Round:
         rng = random.Random(f"{self.round_id}:{task}")
         pool = [s for s in TRAIN_SEEDS if s not in used and not excluded_seed(s)]
         rng.shuffle(pool)
-        size = count + self.choices.get("failed_seeds", RECORD["failed_seeds"])
+        size = count + self.choices.get("failed_seeds", RECORD["failed_seeds"]) + INFRA_SEED_LIMIT - 1
         target = next(t for t in self.row["targets"] if t["task"] == task)
         state = (self.row["recording"] or {}).get(task, {})
         seeds, preview = seed_plan(target, pool[:RECORD["seed_preview"]], state.get("solved", []))
@@ -559,18 +636,20 @@ class Round:
             return MAX_STEPS
         return min(MAX_TEACHER_STEPS, max(MAX_STEPS, int(20 * family[task].complexity)))
 
-    def bench(self, task: str, seed: int, out: Path, rules: str = "", *, student: bool = False) -> dict:
+    def _attempt(self, task: str, seed: int, out: Path, rules: str, *, student: bool = False,
+                 step_limit: int | None = None) -> dict:
         cmd = [str(ROOT / ".venv/bin/python"), str(ROOT / "scripts/teacher_bench.py"), "--models", self.teachers[0],
                "--fallback", self.teachers[1], "--tasks", task, "--seed", str(seed), "--out", str(out),
-               "--max-steps", str(self.teacher_steps(task)), "--workers-per-model", "1"]
+               "--max-steps", str(step_limit or self.teacher_steps(task)), "--workers-per-model", "1"]
         if self.output_format == wm.FORMAT:
             cmd += ['--memory']
             if self.memory_profile:
                 cmd += ['--memory-profile', self.memory_profile]
         if student:
             cmd += ["--student-version", self.row["base_version"]]
+            cmd += ['--student-owner', self.student_owner or 'public']
         if rules and not self.dry_run:  # the diagnosis, method only: teacher_bench appends it to every step's prompt for this task
-            rules_file = self.work / "rules" / f"{task}.txt"
+            rules_file = self.work / 'rules' / (f'{task}-{seed}-short.txt' if step_limit else f'{task}.txt')
             rules_file.parent.mkdir(parents=True, exist_ok=True)
             rules_file.write_text(rules)
             cmd += ["--rules", f"{task}={rules_file}"]
@@ -586,21 +665,70 @@ class Round:
         if self.output_format == wm.FORMAT and getattr(self, 'memory_tokenizer', None):
             env['ALVAREZ_MEMORY_TOKENIZER'] = str(self.memory_tokenizer)
         error = run_bench(cmd, env)
+        if student and error == 'bench_failed: exit 75':
+            error = 'student_unavailable'
         if error:
             return {"task": task, "seed": seed, "solved": False, "end": error, "attempt": attempt.name}
         log = attempt / "results.jsonl"
         results = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         result = results[-1] if results else {"task": task, "seed": seed, "solved": False, "end": "no result"}
-        if result.get("solved"):
-            tag = result["model"].replace("/", "_")
-            source = attempt / tag / f"{task}-{seed}"
-            if not (source / "trajectory.jsonl").is_file():
-                raise RuntimeError(f"{task}:{seed}: solved but no trajectory")
-            # Keep absolute frame paths valid, expose only successful runs to load() and the console.
-            dst = out / tag / source.name
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.symlink_to(source, target_is_directory=True)
-        return {**result, "attempt": attempt.name}
+        return {**result, 'attempt': attempt.name}
+
+    def bench(self, task: str, seed: int, out: Path, rules: str = '', *, student: bool = False,
+              recovery: bool = False) -> dict:
+        result = self._attempt(task, seed, out, rules, student=student)
+        if self.dry_run or not result.get('solved'):
+            return result
+
+        def folder(run):
+            return out / 'attempts' / run['attempt'] / run['model'].replace('/', '_') / f'{task}-{seed}'
+
+        source = folder(result)
+        path = source / 'trajectory.jsonl'
+        if not path.is_file():
+            raise RuntimeError(f'{task}:{seed}: solved but no trajectory')
+        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        limit = official_max_steps(task)
+        if not student and not recovery and len(rows) > limit and not (out / 'PAUSE').is_file():
+            # A fresh episode regenerates every screenshot, thought and memory delta.
+            # Never splice the original or publish two successes under the same ID.
+            report = dict(original=result['attempt'], original_steps=len(rows), limit=limit, accepted=False)
+            print(f'{task}:{seed}: {len(rows)} > {limit}, re-recording in a fresh sandbox', flush=True)
+            try:
+                hint = shorter_route_hint(rows, limit)
+                candidate = self._attempt(task, seed, out, rules + '\n' + hint, step_limit=limit)
+                report.update(candidate=candidate['attempt'], end=candidate.get('end'))
+                if candidate.get('solved'):
+                    replacement = folder(candidate)
+                    short = [json.loads(line) for line in (replacement / 'trajectory.jsonl').read_text().splitlines()
+                             if line.strip()]
+                    report['steps'] = len(short)
+                    self._check_short_route(task, seed, rows, short)
+                    result, source = candidate, replacement
+                    report['accepted'] = True
+            except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+                report['rejected'] = type(exc).__name__
+            result['shortening'] = report
+            print(f'{task}:{seed}: shortening {report}', flush=True)
+        dst = out / source.parent.name / source.name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.symlink_to(source, target_is_directory=True)
+        return result
+
+    def _check_short_route(self, task, seed, original, short):
+        eid = f'{task}:{seed}'
+        if (not short or len(short) > official_max_steps(task)
+                or short[0]['conversations'][-2]['content'] != original[0]['conversations'][-2]['content']
+                or not short[0].get('episode_uid') or short[0]['episode_uid'] == original[0].get('episode_uid')
+                or any(not row.get('capture') or row['reward'].get('invalid_action')
+                       or row.get('memory_profile') != self.memory_profile
+                       or ('memory_update' in row) != (self.output_format == wm.FORMAT) for row in short)):
+            raise ValueError('invalid short recording')
+        target = next(t for t in self.row['targets'] if t['task'] == task)
+        chosen, dropped = raw_examples({eid: short}, self.replay_pool().reserved, {task}, plans=[target],
+                                       settings=self.choices or ASSEMBLE)
+        if eid not in chosen:
+            raise ValueError(dropped[eid])
 
     def budget_feedback(self, task, state, rows):
         """A successful exploration is evidence for replanning, never a truncated training target."""
@@ -644,13 +772,45 @@ class Round:
 
     def record_task(self, target, state, want, clean_count, recovery_count, seeds, out, checkpoint):
         """A worker owns a private task state; only checkpoint publishes a snapshot."""
-        task = target["task"]
-        if (out / "PAUSE").is_file():
+        task = target['task']
+        if (out / 'PAUSE').is_file():
             return
+        # A previous process may already have recorded both batches on disk.
+        if state.get('infra_error') and retire_wedged_seed(state, seeds):
+            checkpoint(task, state)
+            if state.get('infra_isolated'):
+                return
+        retried = set()
+        student_retries = Counter()
+        while not (out / 'PAUSE').is_file():
+            state.pop('infra_error', None)
+            self._record_seeds(target, state, want, clean_count, recovery_count, seeds, out, checkpoint)
+            if not state.get('infra_error'):
+                return
+            seed = state['pending']['seed']
+            if (getattr(self, 'student_gate', None) and state['pending']['lane'] == 'intervention'
+                    and state['attempt_log'][-1]['end'] == 'student_unavailable' and student_retries[seed] < 2):
+                student_retries[seed] += 1
+                if not self.student_gate(reconnect=True):
+                    return
+                continue  # Fresh sandbox, same seed/lane/attempt; no teacher failure charged.
+            batches, reason = exhausted_batches(state)
+            if not batches or (batches == 1 and seed in retried):
+                return  # Mixed, global or unknown failures require operator attention.
+            if batches == 2:
+                if not retire_wedged_seed(state, seeds):
+                    return  # No eligible replacement: keep the original checkpoint.
+                checkpoint(task, state)
+                if state.get('infra_isolated'):
+                    return
+            else:
+                retried.add(seed)
+            print(f"{task}: {reason}, {batches} batch(es) exhausted; retry seed {state['pending']['seed']}", flush=True)
+
+    def _record_seeds(self, target, state, want, clean_count, recovery_count, seeds, out, checkpoint):
+        task = target['task']
         attempts_limit = state['attempt_limit']
-        replace_wedged_seed(state, seeds)
-        state.pop("skipped", None)
-        state.pop("infra_error", None)
+        state.pop('skipped', None)
         eid, history = reference(self.replay_pool(), task)
         base_rules = parse_rules(target["rules"]) if not self.dry_run else ""
         if task in METHODS:
@@ -663,7 +823,7 @@ class Round:
         if pending:
             seeds = [pending["seed"], *(s for s in seeds if s != pending["seed"])]
         for seed in seeds:
-            if seed == state.get("replaced_screen_seed", {}).get("seed"):
+            if seed == state.get('replaced_screen_seed', {}).get('seed') or str(seed) in state.get('infra_seeds', {}):
                 continue
             if len(state["solved"]) >= want or len(state["failed_seeds"]) >= state["failed_seed_limit"]:
                 break
@@ -683,10 +843,8 @@ class Round:
                 if state.get(key):
                     rules += "\n" + state[key]
             lane = "recovery" if len(state["solved"]) >= clean_count and recovery_count else "clean"
-            # One direct slot per task becomes a live intervention attempt. A student that
-            # already solves the seed supplies no targets; record a fresh, ordinary teacher demo.
-            if (self.row.get("diagnosis", {}).get("same_state") and lane == "clean"
-                    and len(state["solved"]) == clean_count - 1):
+            slots = intervention_slots(self.row.get('diagnosis', {}), target, clean_count, state)
+            if lane == 'clean' and len(state['solved']) in slots:
                 lane = "intervention"
             lane = state.get("pending", {}).get("lane", lane)
             if lane == "recovery":
@@ -708,8 +866,12 @@ class Round:
                         checkpoint(task, state)
                         return
                     checkpoint(task, state)
+                    if getattr(self, 'student_gate', None) and not self.student_gate():
+                        return
                     if lane == "intervention":
                         result = self.bench(task, seed, out, rules, student=True)
+                    elif lane == 'recovery':
+                        result = self.bench(task, seed, out, rules, recovery=True)
                     else:
                         result = self.bench(task, seed, out, rules)
                     end = str(result.get("end", ""))
@@ -717,6 +879,8 @@ class Round:
                              "teacher": result.get("model"), "attempt": result.get("attempt"), "end": end,
                              "error": result.get("error"), "sandbox_retry": retry,
                              "correction_step": result.get("correction_step")}
+                    if 'shortening' in result:
+                        entry['shortening'] = result['shortening']
                     if not end.startswith(INFRA):
                         break
                     if end.startswith(RETRYABLE_INFRA) and retry < SANDBOX_RETRIES:
@@ -763,7 +927,7 @@ class Round:
             state["skipped"] = f"{len(state['failed_seeds'])} seeds failed"
             checkpoint(task, state)
 
-    def record(self) -> None:
+    def record(self, *, student=None) -> None:
         missing = [name for name, value in (("TEACHER_GATEWAY", self.teacher_gateway), ("TEACHER_API_KEY", self.teacher_key))
                    if not value]
         if missing and not self.dry_run:
@@ -776,19 +940,29 @@ class Round:
         out = self.work / "recording"
         if not self.dry_run:
             out.mkdir(parents=True, exist_ok=True)
+        cfg = getattr(self, 'cfg', {})
         workers = self.choices.get('workers') or int(os.environ.get('RSI_RECORD_WORKERS')
-                                                   or getattr(self, 'cfg', {}).get('RSI_RECORD_WORKERS') or 4)
+                                                   or cfg.get('RSI_RECORD_WORKERS') or DEFAULT_STRATEGY.workers)
         if not 1 <= workers <= 8:
             self.fail("RSI_RECORD_WORKERS must be between 1 and 8")
         emulator_workers = self.choices.get('emulator_workers') or int(os.environ.get('RSI_EMULATOR_WORKERS')
-            or getattr(self, 'cfg', {}).get('RSI_EMULATOR_WORKERS') or 2)
+            or cfg.get('RSI_EMULATOR_WORKERS') or DEFAULT_STRATEGY.emulator_workers)
         if not 1 <= emulator_workers <= 2:
             self.fail('RSI_EMULATOR_WORKERS must be 1 or 2')
         progress = deepcopy(self.row["recording"] or {})
+        # A deliberate re-record after insufficient QC may try fresh training seeds.
+        # Other restarts (e.g. pauses, a different task's gateway outage) keep isolation.
+        for state in progress.values():
+            if state.pop('retry_isolated', False):
+                state.pop('infra_isolated', None)
+                state.setdefault('past_isolations', []).append(state.pop('infra_seeds'))
+                state.pop('skipped', None)
         targets = [dict(t) for t in self.row["targets"]]
         if len({t["task"] for t in targets}) != len(targets):
             self.fail("duplicate recording task")
         self.set(status='RECORDING', recording=progress,
+                 diagnosis={k: v for k, v in (self.row.get('diagnosis') or {}).items()
+                            if k not in ('visual_progress', 'review_sha256')},
                  note=f'Firecracker 最多 {workers} 题，Emulator 最多 {emulator_workers} 题并行，同题串行；完成后自动构建并提交训练')
         os.environ.update(TEACHER_API_KEY=self.teacher_key or "", TEACHER_GATEWAY=self.teacher_gateway or "")
         log = out / "results.jsonl"
@@ -822,7 +996,11 @@ class Round:
                          attempt_limit=self.choices.get('attempts_per_seed', RECORD['attempts_per_seed']))
             recovery_count = target.get("recovery_count", int(bool(target.get("recovery"))))
             clean_count = target["seeds"] - recovery_count
+            slots = intervention_slots(self.row.get('diagnosis', {}), target, clean_count, state)
+            state['intervention_slots'] = len(slots)
             refund_stale_frames(state)
+            if state.get('infra_isolated'):
+                continue
             if state.get("pending"):
                 want = max(want, len(state["solved"]) + 1)
             if len(state["solved"]) >= want:
@@ -854,8 +1032,60 @@ class Round:
                 progress[task] = deepcopy(state)
                 self.set(recording=progress)
 
+        def check_active():
+            self.refresh()
+            if (out / 'PAUSE').is_file():
+                self.set(status='PAUSED', note='已暂停，保留录制进度')
+                raise SystemExit('recording paused')
+
+        def needs_student(target, state, direct, seeds):
+            pending = state.get('pending')
+            if pending and pending['lane'] == 'intervention':
+                return True
+            # A failed clean fallback can still need a fresh student attempt on another seed.
+            first = len(state['solved'])
+            if pending and not set(seeds).difference(state['solved'], state['failed_seeds'], [pending['seed']]):
+                first += 1
+            return any(i >= first for i in intervention_slots(self.row['diagnosis'], target, direct, state))
+
+        # Serialize only the live-service checks, never hold the progress lock during a wait.
+        gate_lock = Lock()
+        gate_error = []
+        def student_gate(*, reconnect=False):
+            with gate_lock:
+                if gate_error or (out / 'PAUSE').is_file():
+                    return False
+                conn = self.connection_for_thread()
+                def active():
+                    if (out / 'PAUSE').is_file() or not conn.execute(
+                            "SELECT 1 FROM rsi_rounds WHERE round_id=%s AND status='RECORDING'",
+                            (self.round_id,)).fetchone():
+                        raise SystemExit('recording paused or canceled')
+                try:
+                    wait_student(conn, self.row['base_version'], self.student_owner,
+                                 check_active=active, reconnect=reconnect)
+                except SystemExit:
+                    if (out / 'PAUSE').is_file():
+                        return False
+                    raise
+                except Exception as exc:
+                    gate_error.append(str(exc))
+                    return False
+                return True
+
+        self.student_gate = None
+        service = nullcontext()
+        if student and not self.dry_run and any(needs_student(t, s, d, seeds) for t, s, _, d, _, seeds in jobs):
+            self.set(note='等待同状态纠错学生上线（GPU 排队与模型加载各限 20 分钟）')
+            self.student_gate = student_gate
+            service = recording_student(self.connection, self.row['base_version'], self.round_id,
+                                        auto=student == 'auto', check_active=check_active)
+            jobs.sort(key=lambda job: not job[0].get('repeat_timeout'))
         errors = []
-        with ThreadPoolExecutor(workers) as pool, ThreadPoolExecutor(emulator_workers) as devices:
+        with service as owner, ThreadPoolExecutor(workers) as pool, ThreadPoolExecutor(emulator_workers) as devices:
+            self.student_owner = owner
+            if student:
+                self.set(note='同状态教师纠错录制中；完成后自动构建并送训')
             futures = {}
             for job in jobs:
                 executor = devices if job[0]['runtime_backend'] == 'docker_emulator' else pool
@@ -873,6 +1103,7 @@ class Round:
         if (out / "PAUSE").is_file():
             self.set(status="PAUSED", recording=progress, note="已等待所有在途轨迹完成，保留录制进度")
             raise SystemExit("recording paused")
+        errors.extend(gate_error)
         errors.extend(state["infra_error"] for state in progress.values() if state.get("infra_error"))
         if errors:
             self.fail("；".join(errors))  # other tasks finished; resume only outstanding work
@@ -892,6 +1123,12 @@ class Round:
                 raw.update({eid: rows for eid, rows in load(teacher_dir).items() if eid in solved})
         if solved - raw.keys():
             self.fail(f"missing solved trajectories: {sorted(solved - raw.keys())}")
+        for task, state in self.row['recording'].items():
+            for seed, digest in state.get('reused', {}).items():
+                eid = f'{task}:{seed}'
+                if (state['seed_lane'][seed] != 'clean' or not self.row['diagnosis'].get('clean_reuse')
+                        or hashlib.sha256(jsonl(raw[eid]).encode()).hexdigest() != digest):
+                    self.fail(f'{eid}: 复用轨迹已变化或缺少来源')
         return raw
 
     @lru_cache(maxsize=1)
@@ -909,9 +1146,31 @@ class Round:
     def base_dataset(self) -> tuple[str, list[dict]]:
         return base_dataset(self.connection, self.row['base_version'], CFS)
 
+    def check_partial_coverage(self, qualified):
+        recording = self.row.get('recording') or {}
+        if any(s.get('infra_error') or s.get('pending') for s in recording.values()):
+            self.fail('仍有未处理的录制断点，请恢复录制后再构建')
+        try:
+            return partial_coverage(recording, {t['task'] for t in self.row['targets']}, qualified)
+        except ValueError as exc:
+            for state in recording.values():
+                if state.get('infra_isolated'):
+                    state['retry_isolated'] = True
+            self.set(status='FAILED', recording=recording, note=str(exc))
+            raise SystemExit(str(exc)) from None
+
+    def ask_review(self, parts, parse):
+        if not self.teacher_key or not self.teacher_gateway:
+            raise RuntimeError('automatic visual review requires the teacher gateway')
+        os.environ.update(TEACHER_API_KEY=self.teacher_key, TEACHER_GATEWAY=self.teacher_gateway)
+        model, verdict, _ = ask_models((REVIEWER,), lambda m: to_content(m, parts), parse)
+        return verdict if model == REVIEWER else None
+
     def build(self) -> None:
         self.refresh()
-        self.set(status="BUILDING", note="校验原始轨迹并按题组装")
+        diagnosis = {k: v for k, v in (self.row.get('diagnosis') or {}).items()
+                     if k not in ('visual_progress', 'review_sha256')}
+        self.set(status='REVIEWING', note='正在校验候选轨迹并自动审核', diagnosis=diagnosis)
         raw = self.solved_episodes()
         base_name, _ = self.base_dataset()
         pool = self.replay_pool()
@@ -921,10 +1180,19 @@ class Round:
                          for task, state in recording.items() for seed, lane in state.get("seed_lane", {}).items()
                          if lane == "intervention"}
         settings = self.choices or ASSEMBLE
+        def publish_progress(snapshot):
+            self.set(diagnosis={**(self.row.get('diagnosis') or {}), 'visual_progress': snapshot})
+
+        review = None if self.dry_run else VisualReview(self.work, self.ask_review, frame, self.refresh,
+                                                       total=len(raw), publish=publish_progress)
         chosen, dropped = raw_examples(raw, pool.reserved, tasks, plans=self.row["targets"],
-                                       interventions=interventions, settings=settings)
+                                       interventions=interventions, settings=settings, review=review)
+        if review:
+            review.progress(len(raw), finished=True)
+        coverage = self.check_partial_coverage({eid.rsplit(':', 1)[0] for eid in chosen})
         if not chosen:
-            self.fail("没有通过完整性、子型与步数校验的轨迹：" + str(Counter(dropped.values())))
+            self.fail("没有通过完整性、子型、步数与视觉审核的轨迹：" + str(Counter(dropped.values())))
+        self.set(status='BUILDING', note='审核完成，正在组装数据集')
         diagnosis = self.row.get("diagnosis", {})
         source_round = diagnosis.get("source_round")
         reference = None
@@ -978,6 +1246,7 @@ class Round:
               "episodes": len(chosen), "stage_versions": STAGE_VERSIONS, "replay_pool": replay_report,
               "selection": "raw-v1", "source_round": source_round, "corrections": corrections,
               "source_dataset": source["dataset_version"] if source_round else None,
+              **({'partial_coverage': coverage} if coverage else {}),
               "uncovered_targets": sorted(tasks - {r["group_id"] for r in new_rows}),
               "max_new_rows_per_task": settings["max_new_rows_per_task"],
               "correction_weight": settings["correction_weight"],
@@ -1002,6 +1271,19 @@ class Round:
               "replay_fraction": settings["replay_fraction"],
               "gates": {stage["key"]: {"title": stage["title"], "owner": stage["owner"]} for stage in POLICY["stages"] if stage["key"] != "gate1"},
               "gate3": None}
+        if diagnosis.get('clean_reuse'):
+            reuse = diagnosis['clean_reuse']
+            accepted = []
+            for item in qc['added']:
+                prior = recording[item['task']].get('reused', {})
+                if str(item['seed']) in prior:
+                    item['reused_from'] = reuse['round_id']
+                    accepted.append(item['episode_id'])
+            qc['clean_reuse'] = {**reuse, 'accepted': accepted}
+        if diagnosis.get('same_state'):
+            report = correction_coverage(tasks, recording, corrections)
+            qc['correction_coverage'] = report
+            diagnosis = {**diagnosis, 'correction_coverage': report}
         dataset = assemble(raw, chosen, combined, qc, pool.origins, DATA, dry_run=self.dry_run, replay_root=CFS)
         qc["skill_buckets_by_role"] = annotate_round(dataset, combined)
         exported = dataset.export(DATA)
@@ -1009,6 +1291,8 @@ class Round:
         for before, after in zip(combined, exported, strict=True):
             keys = ('id', 'runtime_backend', 'sft_weight', 'sft_bucket', 'sft_supervision', 'reward', 'done')
             if before['output_format'] == self.output_format:
+                # Only canonicalize validated v3 demonstrations, not the archived replay source.
+                before = flat_sft_row(before)
                 keys += ('conversations', 'history', 'memory', 'memory_profile')
             else:
                 # Only historical replay may be upgraded, from its original decisions.
@@ -1028,12 +1312,25 @@ class Round:
             exported = dataset.export(DATA)
             qc['memory_variants'] = dict(Counter(r.get('memory_variant', 'canonical') for r in exported))
             qc['rows'] = len(exported)
+        if diagnosis.get('recipe_inputs') and not diagnosis.get('recipe'):
+            inputs = diagnosis['recipe_inputs']
+            if self.strategy and self.strategy.get('recipe_inputs') != inputs:
+                self.fail('自动配方依据与建轮策略不一致')
+            generated = generate_recipe(inputs, exported, qc['new_rows'])
+            if diagnosis.get('auto_recipe') not in (None, generated):
+                self.fail('自动配方与已冻结计划不一致，请重新建轮')
+            diagnosis = {**diagnosis, 'auto_recipe': generated}
+            qc['auto_recipe'] = generated
         files = dataset.files(qc, exported)
+        if review is not None:
+            qc['visual_review'] = review.report
+            verify_review(qc, dataset)
+            diagnosis = {**diagnosis, 'review_sha256': digest([qc['trajectory']['manifest_sha256'], review.report])}
         if any(previous != qc["trajectory"]["manifest_sha256"] for previous in existing):
             self.fail("dataset version already contains different trajectories; create a new round")
-        print(json.dumps({k: v for k, v in qc.items() if k != "dropped"}, ensure_ascii=False, indent=2))
+        print(json.dumps({k: v for k, v in qc.items() if k not in ('dropped', 'visual_review')}, ensure_ascii=False, indent=2))
         if self.dry_run:
-            self.row["dataset_version"] = version
+            self.row.update(dataset_version=version, diagnosis=diagnosis)
             return
         (CFS / version).mkdir(parents=True, exist_ok=True)
         subprocess.run(["rsync", "-a", f"{DATA / version / 'images'}/", f"{CFS / version / 'images'}/"], check=True)
@@ -1046,7 +1343,7 @@ class Round:
             "INSERT INTO datasets (dataset_version, source, schema_version, output_format, sample_count) "
             "VALUES (%s, %s, %s, %s, %s) ON CONFLICT (dataset_version) DO NOTHING",
             (version, f"file://{DATA / version / 'train.jsonl'}", ANDROID_SFT_SCHEMA, self.output_format, len(exported)))
-        self.set(status="BUILT", dataset_version=version, note=None)
+        self.set(status="BUILT", dataset_version=version, note=None, diagnosis=diagnosis)
 
     # ---------------------------------------------------------------- train
 
@@ -1070,14 +1367,41 @@ class Round:
                     or qc.get('eval_memory_compat') != self.row.get('diagnosis', {}).get('eval_memory_compat')
                     or not compatible_stage(qc, "assemble")):
                 self.fail("stale or mismatched dataset QC; rebuild before training")
-            TrajectoryDataset.load(CFS / self.row["dataset_version"]).verify_images(CFS)
+            coverage = self.check_partial_coverage({item['task'] for item in qc.get('added', [])})
+            if qc.get('partial_coverage') != coverage:
+                self.fail('环境隔离记录与数据集覆盖报告不一致，请重新构建')
+            dataset = TrajectoryDataset.load(CFS / self.row['dataset_version'])
+            expected = digest([qc['trajectory']['manifest_sha256'], qc.get('visual_review')])
+            if self.row['diagnosis'].get('review_sha256') != expected:
+                self.fail('自动审核记录缺失或与本轮数据不符，拒绝提交')
+            verify_review(qc, dataset)
+            dataset.verify_images(CFS)
         body = {"algorithm": "sft", "base_model": base, "dataset_version": self.row["dataset_version"],
                 "environment_version": "android-firecracker-v1", "reward_version": "android-task-v1",
                 "runtime_backend": "firecracker",
                 "config": {**RECIPE, "output_format": self.output_format, "model_name": f"sft-rsi-{self.round_id[4:12]}", "eval_baseline": base}}
         diagnosis = self.row.get("diagnosis", {})
+        if diagnosis.get('eval_home_open_app'):
+            body['config']['eval_home_open_app'] = True
         if self.strategy:
             body['config'].update(self.strategy['training'], eval_seed=0)
+        if not diagnosis.get('recipe') and ('recipe_inputs' in diagnosis or 'auto_recipe' in diagnosis
+                                             or (self.strategy and 'recipe_inputs' in self.strategy)):
+            auto = diagnosis.get('auto_recipe')
+            inputs = diagnosis.get('recipe_inputs')
+            if (not auto or not inputs or auto.get('inputs') != inputs
+                    or (self.strategy and self.strategy.get('recipe_inputs') != inputs)):
+                self.fail('缺少匹配的自动配方，先重新构建数据集')
+            if not self.dry_run:
+                if qc.get('auto_recipe') != auto:
+                    self.fail('自动配方与数据集 QC 不一致，拒绝提交')
+                rows = [json.loads(line) for line in (CFS / self.row['dataset_version'] / 'train.jsonl').read_text().splitlines() if line.strip()]
+                if generate_recipe(inputs, rows, qc['new_rows']) != auto:
+                    self.fail('自动配方或采样顺序与构建时不一致，拒绝提交')
+            config = SFTRecipeConfig.model_validate(auto['config'])
+            if not config.rsi_compatible or config.output_format != self.output_format:
+                self.fail('自动配方与本轮协议不一致')
+            body['config'].update(config.model_dump(), eval_seed=0)
         if snapshot := diagnosis.get("recipe"):
             config = SFTRecipeConfig.model_validate(snapshot["config"])
             if not config.rsi_compatible or config.output_format != self.output_format:
@@ -1132,6 +1456,8 @@ class Round:
                     body = {"model_versions": [self.row["base_version"], merged, reference], "tasks": EVAL_TASKS,
                             "trials_per_task": GATE3["eval_trials"], "step_budget": "official", "temperature": 0.0,
                             "seed": 0, "run_id": self.row["run_id"], "name": f"RSI {self.round_id} 原文对照"}
+                    if self.row['diagnosis'].get('eval_home_open_app'):
+                        body['home_open_app_versions'] = body['model_versions']
                     cp.call("POST", "/api/v1/evaluations", body,
                             {"Idempotency-Key": f"{self.row['run_id']}:auto-eval"})
                     continue
@@ -1152,6 +1478,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("round_id")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument('--student', choices=('online', 'auto'),
+                        help='confirm sharing proposals and history with teacher; auto permits a temporary H800')
     parser.add_argument("--from", dest="start", choices=STEPS, default="record")
     parser.add_argument("--fallback", default=FALLBACK, help="backup teacher for episodes the primary teacher was blocked on")
     parser.add_argument("--tasks", nargs="*", help="with --from diagnose: rediagnose these targets even if they have a gap")
@@ -1179,11 +1507,19 @@ def run_steps(rnd, args) -> None:
         rnd.diagnose(set(args.tasks) if args.tasks else None)
         return  # gaps are reviewed in the console before recording is started
     if "record" in order:
+        diagnosis = rnd.row.get('diagnosis', {})
+        student = getattr(args, 'student', None)
+        if diagnosis.get('same_state') and not rnd.dry_run:
+            if not student and diagnosis.get('stage_versions', {}).get('record', 0) >= 12:
+                raise SystemExit('请确认向教师发送学生提议与历史：--student online 或 --student auto')
+            student = student or 'online'
+        elif student and not rnd.dry_run:
+            raise SystemExit('普通示范不接受 --student')
         try:
-            validate_recording(rnd.connection, rnd.row)
+            validate_recording(rnd.connection, rnd.row, auto_student=student == 'auto' or rnd.dry_run)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
-        rnd.record()
+        rnd.record(student=student)
         if rnd.dry_run:
             return  # simulated recordings have no trajectory files
     if "build" in order:

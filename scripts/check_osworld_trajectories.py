@@ -235,6 +235,10 @@ def replay(config, arm, entry, task, actions, sid, state, output, assets, delay,
                 controller.execute_python_command = record_command
                 controller.get_screenshot = record_capture
             frame = local_frame(runtime, sid)
+            if reference and entry.startswith('vs_code/') and len(screenshots) > 1:
+                # First paint may discard incomplete samples, never a post-action frame.
+                row['first_paint_discarded'] = len(screenshots) - 1
+                screenshots = screenshots[-1:]
         row['init_s'] = round(time.monotonic() - start, 3)
         row['frames'].append(save_frame(frame, folder / '0.png'))
         row['autorepeat'] = runtime._command(sid, ['gsettings', 'get', 'org.gnome.desktop.peripherals.keyboard', 'repeat']).strip()

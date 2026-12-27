@@ -97,7 +97,7 @@ sequenceDiagram
 1. **分配**：Scheduler 认领 DB 中可运行的任务，发布到 `alvarez:tasks:<backend>`，消息不携带设备或租约。评测和在线训练可能先等模型 endpoint。Consumer 有空位才读或认领消息，复查任务、episode、状态和后端，避免旧消息启动重复设备。
 2. **初始化**：创建 `sandbox_<task_id>`，初始化环境及实际题面，成功后写入运行状态和 `sandbox_leases`。因此初始化中的设备可能已占用资源但尚未出现在租约列表。分配失败先清理设备，再记录错误。Scheduler 回收过期租约及长时间未更新的 `ALLOCATING`（默认 5 分钟），Consumer 跟踪分配中的任务以减少误回收。
 3. **推理**：服务入口设置租约 TTL 为 `MODEL_REQUEST_TIMEOUT_SECONDS + 120` 秒（默认 150）。在步骤及模型调用边界续租、校验。通常暂停来宾，Reference 桌面评测除外；暂停仍占并发。模型服务暂不可用时每 10 秒检查，最长约 1,800 秒，等待 Launcher 重新发布 endpoint；这不是重新执行已提交动作。
-4. **动作**：输出先按 [policy_output.py](../src/alvarezgui/policy_output.py) 解析，再按 [action.py](../src/alvarezgui/action.py) 校验。队列仅在有 `eval_id`、无任务级 `run_id` 时允许最多 2 次提示重问。重问不增加设备步数。仍无效时保存原始输出及 `invalid_output` 占位动作，不在设备上执行占位终止；被运行时判为无效的动作也记策略错误。
+4. **动作**：输出先按 [policy_output.py](../src/alvarezgui/policy_output.py) 解析，再按 [action.py](../src/alvarezgui/action.py) 校验。正式队列评测不提供格式提示或额外回答机会。首次无效时保存原始输出及 `invalid_output` 占位动作，不在设备上执行占位终止；被运行时判为无效的动作也记策略错误。
 5. **记录与结束**：持久化动作前截图，`done` 时尽量再取一张末帧。末帧采集失败不撤销已得判分，截图存储失败则属于基础设施错误。常规结束清理租约和 sandbox；取消由 Worker 清理。`error` 的自动补跑是新尝试，不是恢复旧 VM。
 
 ### 动作和评分

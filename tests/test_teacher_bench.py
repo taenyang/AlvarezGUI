@@ -13,6 +13,23 @@ os.environ.setdefault("TEACHER_GATEWAY", "http://gateway.test")
 from scripts.teacher_bench import no_effect, palette_selection  # noqa: E402
 
 
+class StudentOwnerTest(unittest.TestCase):
+    def test_explicit_owner_and_inflight_runner(self):
+        from scripts.teacher_bench import student_owner
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, ALVAREZ_DATA_DIR=tmp):
+            work = Path(tmp) / 'rsi' / 'rsi_case'
+            attempt = work / 'recording' / 'attempts' / 'task-1'
+            attempt.mkdir(parents=True)
+            self.assertIsNone(student_owner(attempt, None))
+            (work / 'record.pid').write_text(str(os.getppid()))
+            self.assertEqual(student_owner(attempt, None), 'rsi_case')
+            self.assertIsNone(student_owner(attempt, 'public'))
+            self.assertIsNone(student_owner(work / 'other', None))
+            (work / 'record.pid').write_text('0')
+            self.assertIsNone(student_owner(attempt, None))
+            self.assertEqual(student_owner(attempt, 'rsi_case'), 'rsi_case')
+
+
 class GatewayTest(unittest.TestCase):
     def test_transient_gateway_failures_retry_without_logging_response(self):
         from scripts import teacher_bench as bench
@@ -56,7 +73,7 @@ class GatewayTest(unittest.TestCase):
 class ProposalRepairTest(unittest.TestCase):
     done = dict(thought='Done.', memory_update={}, action={'type': 'terminate', 'reason': 'done'})
     wait = dict(thought='Wait for loading.', memory_update={}, action={'type': 'wait', 'duration_ms': 500})
-    bad = dict(wait, memory_update={'progress': 'private'})
+    bad = dict(wait, memory_update={'source_9': 'private'})
 
     def record(self, turns, repair=True, profile='structured-v3'):
         from scripts import teacher_bench as bench
@@ -92,6 +109,35 @@ class ProposalRepairTest(unittest.TestCase):
             commands = [json.loads(c.args[0]) for c in proc.stdin.write.call_args_list if c.args[0].startswith(b'{')]
             return result, prompts, commands
 
+    def test_flat_memory_committed_on_execution(self):
+        update = {'progress': 'Form open.'}
+        result, _, commands = self.record([(dict(self.wait, memory_update=update), 'step'), (self.done, 'step')])
+        self.assertTrue(result['solved'])
+        self.assertEqual(commands[1]['memory'], update)
+
+    def test_patch_teacher_and_export_use_only_changed_slots(self):
+        from scripts.build_teacher_dataset import build
+        profile = 'structured-v4-patch'
+        first = dict(thought='Waiting for loading.', memory={'blocker': 'Loading'}, action=self.wait['action'])
+        last = dict(thought='Done.', memory={'blocker': None}, action=self.done['action'])
+        result, prompts, commands = self.record([
+            (self.wait, None), (dict(first, memory={'set': {'blocker': 'Loading'}}), None),
+            (first, 'stale_frame'), (first, 'step'), (first, None), (last, 'step')], profile=profile)
+        self.assertTrue(result['solved'])
+        self.assertEqual(result['format_errors'], 3)
+        self.assertTrue(all('memory_update' not in p and 'Omitted slots stay unchanged' in p for p in prompts))
+        self.assertEqual([c['memory'] for c in commands], [{}, {}, first['memory']])
+        self.assertEqual(commands[-1]['memory_update'], {'delete': ['blocker']})
+        rows = [dict(id=f'BrowserDraw:7:{i}', episode_id='BrowserDraw:7', group_id='BrowserDraw', step_id=i,
+                     thought=c['thought'], memory=c['memory'], memory_update=c['memory_update'], memory_profile=profile,
+                     conversations=[{'role': 'user', 'content': 'goal'},
+                                    {'role': 'assistant', 'content': json.dumps(c['action'])}])
+                for i, c in enumerate(commands[1:])]
+        _, targets, _ = build({'BrowserDraw:7': rows}, 16, False, memory_protocol=True)
+        answers = [json.loads(x['conversations'][-1]['content']) for x in targets]
+        self.assertEqual([x['memory'] for x in answers], [first['memory'], last['memory']])
+        self.assertTrue(all('memory_update' not in x for x in answers))
+
     def test_preflight_repairs_do_not_dispatch_or_commit_bad_proposals(self):
         missing = dict(thought='Wait.', action=self.wait['action'])
         bad_action = dict(self.wait, action={'type': 'tap', 'x': 1080, 'y': 500},
@@ -101,7 +147,7 @@ class ProposalRepairTest(unittest.TestCase):
         self.assertTrue(result['solved'])
         self.assertEqual([r['stage'] for r in result['proposal_errors']], ['memory', 'memory', 'action'])
         self.assertIn('missing memory_update', prompts[1])
-        self.assertIn('only set/delete', prompts[2])
+        self.assertIn('expected v3 slots', prompts[2])
         self.assertIn('action.x', prompts[3])
         self.assertNotIn('Validation error:', prompts[4])
         self.assertEqual([cmd['action']['type'] for cmd in commands], ['wait', 'terminate'])
@@ -228,6 +274,44 @@ class InterventionTest(unittest.TestCase):
             self.assertFalse(teach.matches_review('SystemCopyToClipboard', a, b))
             for changed in (png(None), png(90, (540, 325)), png(90, (540, 1200))):
                 self.assertFalse(teach.matches_review(task, a, changed))
+
+    def test_playlist_review_requires_known_loading_page_and_safe_action(self):
+        import hashlib
+        from PIL import Image, ImageDraw
+        from alvarezgui import teacher_capture as capture
+        def png(angle, dots=False, point=None, color='black'):
+            image = Image.new('RGBA', (1080, 2400), 'white')
+            if angle is not None:
+                ImageDraw.Draw(image).arc((515, 301, 564, 349), angle, angle + 90, (255, 97, 10), width=4)
+            if dots:
+                image.putpixel((617, 1214), (117, 117, 117, 255))
+            if point:
+                ImageDraw.Draw(image).point(point, fill=color)
+            data = io.BytesIO()
+            image.save(data, 'PNG')
+            return data.getvalue()
+        a, b = png(0), png(180, True, (537, 298), (255, 215, 194))
+        def digest(image):
+            return hashlib.sha256(image.convert('RGB').tobytes()).hexdigest()
+        labels = {digest(Image.open(io.BytesIO(data)).crop(capture._VLC_LOADING)) for data in (a, b)}
+        static = Image.new('RGB', (1080, 2400), 'white')
+        for box in ((513, 299, 567, 352), (537, 298, 543, 299), (537, 352, 543, 353),
+                    (617, 1214, 652, 1221), (30, 14, 119, 49)):
+            static.paste(0, box)
+        browse = dict(type='tap', x=499, y=912)
+        def match(current, action=browse, package='org.videolan.vlc', task='VlcCreatePlaylist'):
+            return capture.match_capture(task, a, current, action, intervention=True, foreground_package=package)
+        self.assertIsNone(match(b))
+        with patch.object(capture, '_VLC_VIDEO_LOADING', digest(static)), patch.object(capture, '_VLC_LABELS', labels):
+            self.assertEqual(match(b), 'vlc_playlist_loading')
+            self.assertEqual(match(b, {'type': 'wait'}), 'vlc_playlist_loading')
+            for change in [png(None, True), png(180, True, (540, 325)), png(180, True, (538, 352)),
+                           png(180, True, (620, 1214)), png(180, True, (500, 2100)), png(180, True, (10, 95))]:
+                self.assertIsNone(match(change))
+            for action in [dict(browse, x=50), dict(browse, y=130), {'type': 'terminate'}, {'type': 'swipe'}]:
+                self.assertIsNone(match(b, action))
+            self.assertIsNone(match(b, package='another.app'))
+            self.assertIsNone(match(b, task='VlcCreateTwoPlaylists'))
 
     def test_ordinary_clock_tolerance_does_not_accept_caret_or_content(self):
         from PIL import Image, ImageDraw
@@ -516,6 +600,58 @@ class RecorderProtocolTest(unittest.TestCase):
             self.assertEqual(Path(row['image']).read_bytes(), original.read_bytes())
             verify_captures([row])
 
+    def test_progress_recheck_is_not_a_capture_exemption(self):
+        from PIL import Image
+        from alvarezgui.teacher_capture import retry_progress_frame, match_capture
+        def png(*points):
+            im = Image.new('RGBA', (1080, 2400), 'white')
+            for point in points:
+                im.putpixel(point, (0, 0, 0, 255))
+            buf = io.BytesIO()
+            im.save(buf, 'PNG')
+            return buf.getvalue()
+        a, tap = png(), dict(type='tap', x=100, y=180)
+        for task, pkg, pos in [('SystemBluetoothTurnOn', None, (616, 1040)),
+                               ('VlcCreateTwoPlaylists', 'org.videolan.vlc', (875, 768))]:
+            b = png(pos)
+            self.assertTrue(retry_progress_frame(task, a, b, pkg, tap))
+            self.assertFalse(retry_progress_frame(task, a, b, 'other', tap))
+            self.assertFalse(retry_progress_frame(task, a, png(pos, (120, 540)), pkg, tap))
+            self.assertFalse(retry_progress_frame(task, a, b, pkg, dict(type='text', text='a')))
+            self.assertIsNone(match_capture(task, a, b, tap, intervention=False, foreground_package=pkg))
+
+    def test_stopwatch_running_only_ordinary_done_on_known_clock_screen(self):
+        import hashlib
+        from PIL import Image
+        from alvarezgui import teacher_capture as capture
+        base = Image.new('RGB', (1080, 2400), (26, 35, 126))
+        def png(x, bad=None):
+            img = base.copy()
+            img.paste('white', (x, 1080, x + 45, 1180))
+            if bad:
+                img.putpixel(bad, (255, 0, 0))
+            buf = io.BytesIO()
+            img.save(buf, 'PNG')
+            return buf.getvalue()
+        original, current = png(410), png(505)
+        task = 'ClockStopWatchRunning'
+        done = dict(type='terminate', reason='done')
+        def match(frame, action=done, package='com.android.deskclock', intervention=False):
+            return capture.match_capture(task, original, frame, action, intervention=intervention,
+                                         foreground_package=package)
+        self.assertIsNone(match(current))
+        base.paste(0, (30, 14, 119, 49))
+        base.paste(0, capture._STOPWATCH_DIGITS)
+        fingerprint = hashlib.sha256(base.tobytes()).hexdigest()
+        base.paste((26, 35, 126), (0, 0, 1080, 2400))
+        with patch.object(capture, '_RUNNING_STOPWATCH', fingerprint):
+            self.assertEqual(match(current), 'stopwatch_running')
+            self.assertIsNone(match(current, intervention=True))
+            self.assertIsNone(match(current, package='other'))
+            self.assertIsNone(match(current, dict(type='tap', x=500, y=900)))
+            self.assertIsNone(match(png(505, (502, 1100))))
+            self.assertIsNone(match(png(505, (501, 2200))))
+
     def test_audio_stop_exception_never_relaxes_intervention_or_other_controls(self):
         import hashlib
         from PIL import Image
@@ -531,6 +667,12 @@ class RecorderProtocolTest(unittest.TestCase):
         self.assertIsNone(capture.match_capture(task, a, b, tap, intervention=False))
         controls = hashlib.sha256(b'\xff' * (1080 * 330 * 3)).hexdigest()
         with patch.object(capture, '_AUDIO_CONTROLS', controls):
+            self.assertTrue(capture.audio_header_settling(png((100, 300))))
+            header = Image.open(io.BytesIO(a)).crop((0, 0, 1080, 320))
+            header.paste(0, (30, 14, 119, 49))
+            with patch.object(capture, '_AUDIO_READY_HEADER', hashlib.sha256(header.tobytes()).hexdigest()):
+                self.assertFalse(capture.audio_header_settling(a))
+                self.assertTrue(capture.audio_header_settling(png((100, 300))))
             self.assertEqual(capture.match_capture(task, a, b, tap, intervention=False), 'audio_stop')
             self.assertIsNone(capture.match_capture(task, a, b, tap, intervention=True))
             self.assertIsNone(capture.match_capture(task, a, b, dict(tap, x=500), intervention=False))
@@ -623,6 +765,90 @@ class RecorderProtocolTest(unittest.TestCase):
             self.assertIsNone(match(b, dict(tap, y=600)))
             b.putpixel((180, 420), (0, 0, 0))
             self.assertIsNone(match(b, tap))
+
+    def test_playlist_overlay_dots_and_search_caret_only_allow_recapture(self):
+        import hashlib
+        from PIL import Image
+        from alvarezgui import teacher_capture as capture
+        task, package = 'VlcCreatePlaylist', 'org.videolan.vlc'
+        def frame(cursor=False, dots=False, extra=None, query=False, x=189):
+            im = Image.new('RGB', (1080, 2400), 'white')
+            if query:
+                im.paste((20, 20, 20), (200, 125, 490, 145))
+            if cursor:
+                im.paste((255, 136, 0), (x, 103, x + 3, 166))
+            if dots:
+                im.putpixel((631, 1214), (117, 117, 117))
+            if extra:
+                im.putpixel(extra, (0, 0, 0))
+            buf = io.BytesIO()
+            im.save(buf, 'PNG')
+            return buf.getvalue()
+        def digest(data, box):
+            return hashlib.sha256(Image.open(io.BytesIO(data)).crop(box).tobytes()).hexdigest()
+        a, b, c = frame(), frame(dots=True), frame(cursor=True, dots=True)
+        toolbar = (0, 72, 1080, 280)
+        labels = {digest(im, capture._VLC_LOADING) for im in (a, b)}
+        with patch.object(capture, '_VLC_LABELS', labels), \
+             patch.object(capture, '_VLC_PLAYLIST_MENU', digest(a, toolbar)):
+            self.assertTrue(capture.retry_vlc_loading(task, a, b, package))
+            self.assertFalse(capture.retry_vlc_loading(task, a, c, package))
+            tap = dict(type='tap', x=500, y=900)
+            self.assertIsNone(capture.match_capture(task, a, b, tap, intervention=False, foreground_package=package))
+        with patch.object(capture, '_VLC_LABELS', labels), \
+             patch.object(capture, '_VLC_SEARCH_LEFT', digest(a, (0, 72, 180, 280))), \
+             patch.object(capture, '_VLC_SEARCH_RIGHT', {digest(a, (900, 72, 1080, 280))}):
+            typed = frame(query=True)
+            blink = frame(cursor=True, dots=True, query=True, x=574)
+            self.assertFalse(capture.retry_vlc_loading(task, a, blink, package))
+            self.assertFalse(capture.retry_vlc_loading(task, typed, frame(True, True, query=True, x=950), package))
+            self.assertFalse(capture.retry_vlc_loading(task, blink, frame(True, query=True, x=570), package))
+            for first, second in ((a, c), (c, a), (typed, blink), (blink, typed), (typed, frame(dots=True, query=True))):
+                self.assertTrue(capture.retry_vlc_loading(task, first, second, package))
+                self.assertIsNone(capture.match_capture(task, first, second, dict(type='wait'),
+                                                        intervention=False, foreground_package=package))
+            for point in ((189, 120), (300, 1000), (630, 1214)):
+                self.assertFalse(capture.retry_vlc_loading(task, a, frame(True, True, point), package))
+
+    def test_playlist_intervention_confirms_loading_page_before_single_dispatch(self):
+        import hashlib
+        from scripts import teach_android_world as teach
+        from alvarezgui import teacher_capture as capture
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            task = 'VlcCreatePlaylist'
+            screens = []
+            for name in ('original', 'animation', 'confirmed', 'changed'):
+                path = out / name
+                path.write_bytes(name.encode())
+                screens.append(dict(image_uri=path.as_uri(), foreground_package='org.videolan.vlc'))
+            digest = hashlib.sha256(b'original').hexdigest()
+            command = dict(thought='Open Browse', action=dict(type='tap', x=499, y=912),
+                           input_step=0, input_sha256=digest, intervention=dict(actor='correction', frame_sha256=digest))
+            runtime = Mock(spec=teach.FirecrackerAndroidRuntime)
+            runtime.config = Namespace(state_dir=out)
+            runtime.initialize_task.return_value = {'instruction': 'Create playlist'}
+            runtime.observe.side_effect = [screens[i] for i in (0, 1, 3, 0, 1, 2, 2)]
+            runtime.execute.return_value = dict(done=True, reward={'total': 1, 'success': True})
+            args = Namespace(env_file=out, rootfs=None, task=task, seed=7, out=out, commands=Path('-'),
+                             resume=False, require_capture=True)
+            lines = ['look', json.dumps(command)] * 2
+            with patch.object(teach, 'runtime_from_settings', return_value=runtime), patch.object(teach, 'Settings'), \
+                 patch.object(teach, 'default_instruction', return_value='goal'), patch.object(teach.signal, 'signal'), \
+                 patch.object(teach.sys, 'stdin', io.StringIO('\n'.join(lines))), patch.object(teach, 'emit') as emit, \
+                 patch.object(teach, 'retry_vlc_loading', return_value=False), patch.object(teach.time, 'sleep'), \
+                 patch.object(capture, '_playlist_loading_frame', side_effect=lambda data: data != b'changed'):
+                self.assertEqual(teach.main(args), 0)
+                self.assertEqual(sum(c.kwargs['event'] == 'stale_frame' for c in emit.call_args_list), 1)
+                runtime.execute.assert_called_once()
+                row = json.loads((out / f'{task}-7' / 'steps.jsonl').read_text())
+                self.assertEqual(row['capture']['match'], 'vlc_playlist_loading')
+                self.assertEqual(Path(row['image']).read_bytes(), b'original')
+                self.assertEqual(Path(row['image']).with_suffix('.execution.png').read_bytes(), b'confirmed')
+                capture.verify_captures([row])
+                row['intervention']['execution_frame_sha256'] = digest
+                with self.assertRaisesRegex(ValueError, 'intervention capture mismatch'):
+                    capture.verify_captures([row])
 
     def test_playlist_loading_retry_requires_a_matching_recapture_before_terminate(self):
         import hashlib
