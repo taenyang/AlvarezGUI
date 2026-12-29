@@ -361,6 +361,8 @@ class TrajectoryDataset:
             raise ValueError("legacy archive requires the original export")
         files = {f"{name}.jsonl": jsonl(getattr(self, name)) for name in TABLES}
         if original_export is None:
+            from alvarezgui.rsi_signals import coverage
+            qc["history_coverage"] = coverage(exported)
             files["train.jsonl"] = jsonl(exported)
         summary = {"schema_version": SCHEMA, "episodes": len(self.episodes), "steps": len(self.steps),
                    "roles": dict(Counter(s["role"] for s in self.sampling)),

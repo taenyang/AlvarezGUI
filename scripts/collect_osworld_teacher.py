@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 import fcntl
 import json
 import os
@@ -22,9 +23,10 @@ from alvarezgui.rsi_review import episode_evidence
 from alvarezgui.node_agent import osworld_tasks as ow
 
 if __package__:
-    from . import osworld_teacher as ot
+    from . import osworld_teacher as ot, osworld_teacher_v2 as v2
 else:
     import osworld_teacher as ot
+    import osworld_teacher_v2 as v2
 
 VERSION = 'osworld-teacher-clean-v1'
 SEEDS = (0, 1, 2, 3, 4, 5)
@@ -32,29 +34,45 @@ HOLDOUT = 7
 MAX_PER_SKILL = 2
 
 
-def tasks():
+@dataclass(frozen=True)
+class Batch:
+    version: str
+    catalog: object
+    seeds: tuple[int, ...]
+    holdout: int
+    quota: int
+
+
+V1 = Batch(VERSION, ot, SEEDS, HOLDOUT, MAX_PER_SKILL)
+V2 = Batch('osworld-teacher-v2-workflows-01', v2, tuple(range(7)), 8, 5)
+
+
+def tasks(batch=V1):
     # Interleave domains instead of consuming the budget on the first few apps.
-    for index in range(max(map(len, ot.SKILLS.values()))):
-        for domain, skills in ot.SKILLS.items():
+    for index in range(max(map(len, batch.catalog.SKILLS.values()))):
+        for domain, skills in batch.catalog.SKILLS.items():
             if index < len(skills):
                 yield domain, skills[index]
 
 
-def plan(config):
+def plan(config, batch=V1):
     official = set(ow.no_drive_tasks()) | ow.DRIVE_TASKS
     if len(official) != 368:
         raise ValueError('unexpected evaluation catalog')
     reserved = {ow.instruction(*item.split('/'), directory=config.tasks_dir).strip().casefold() for item in official}
-    cases = [ot.Case(d, k, seed) for d, k in tasks() for seed in (*SEEDS, HOLDOUT)]
+    cases = [batch.catalog.Case(d, k, seed) for d, k in tasks(batch) for seed in (*batch.seeds, batch.holdout)]
     goals = {c.goal.strip().casefold() for c in cases}
     if len(goals) != len(cases) or goals & reserved:
         raise ValueError('duplicate or evaluation prompt')
-    return dict(version=VERSION, primary=ot.PRIMARY, fallback=ot.BACKUP, reviewer=ot.REVIEWER,
+    sources = [Path(ot.__file__), Path(ot.__file__).with_name('osworld_teacher_tasks.py')]
+    if batch != V1:
+        sources.extend([Path(batch.catalog.__file__), Path(__file__)])
+    return dict(version=batch.version, primary=ot.PRIMARY, fallback=ot.BACKUP, reviewer=ot.REVIEWER,
                 action_prompt=ot.digest(ot.TEACH), review_prompt=ot.digest(ot.REVIEW),
-                output_format=ot.FMT, holdout_seed=HOLDOUT, train_seeds=list(SEEDS), quota=MAX_PER_SKILL,
+                output_format=ot.FMT, holdout_seed=batch.holdout, train_seeds=list(batch.seeds), quota=batch.quota,
                 eval_count=len(official), eval_digest=ot.digest(sorted(official)),
                 cases=[dict(domain=c.domain, skill=c.skill, seed=c.seed, goal=c.goal, limit=c.limit) for c in cases],
-                sources={f.name:ot.sha(f.read_bytes()) for f in [Path(ot.__file__), Path(ot.__file__).with_name('osworld_teacher_tasks.py')]})
+                sources={f.name:ot.sha(f.read_bytes()) for f in sources})
 
 
 def verify(root, folder, case, tok):
@@ -82,30 +100,30 @@ def state(root):
     return events, accepted
 
 
-def progress(root):
+def progress(root, batch=V1):
     events, accepted = state(root)
     counts = Counter(e['name'] for e in accepted)
-    report = dict(target=len(list(tasks()))*MAX_PER_SKILL, attempts=len(events), accepted=len(accepted),
+    report = dict(target=len(list(tasks(batch)))*batch.quota, attempts=len(events), accepted=len(accepted),
                   skills=len(counts), domains=dict(Counter(e['domain'] for e in accepted)),
-                  complete_skills=sum(n==MAX_PER_SKILL for n in counts.values()),
+                  complete_skills=sum(n==batch.quota for n in counts.values()),
                   rows=sum(x['steps'] for x in accepted), results=dict(Counter(x['status'] for x in events)),
                   reasons=dict(Counter(x.get('reason','') for x in events if x['status']!='accepted')),
-                  missing=[f'{d}-{k}' for d,k in tasks() if not counts[f'{d}-{k}']], updated=time.time())
+                  missing=[f'{d}-{k}' for d,k in tasks(batch) if not counts[f'{d}-{k}']], updated=time.time())
     ot.save(root/'progress.json', report)
     return report
 
 
-def choose(events, d, k):
+def choose(events, d, k, batch=V1):
     past = [x for x in events if x['domain']==d and x['skill']==k]
     succeeded = {x['seed'] for x in past if x['status']=='accepted'}
-    if len(succeeded) >= MAX_PER_SKILL:
+    if len(succeeded) >= batch.quota:
         return None
-    for seed in SEEDS:
+    for seed in batch.seeds:
         if seed in succeeded:
             continue
         errors = [x for x in past if x['seed']==seed]
         if len(errors) < 2:
-            return ot.Case(d,k,seed), ot.PRIMARY if not errors else ot.BACKUP
+            return batch.catalog.Case(d,k,seed), ot.PRIMARY if not errors else ot.BACKUP
     return None
 
 
@@ -150,7 +168,7 @@ def attempt(root, config, tok, case, model, slots):
         slots.put(slot)
 
 
-def collect(root,config,tok,jobs):
+def collect(root,config,tok,jobs,batch=V1,max_attempts=None):
     if __package__:
         from .bench_osworld import preflight
     else:
@@ -158,24 +176,29 @@ def collect(root,config,tok,jobs):
     preflight(9520,jobs,config.memory)
     slots=queue.Queue()
     for i in range(jobs):slots.put(i)
+    remaining = max_attempts
     with ThreadPoolExecutor(jobs) as pool:
-        while not (root/'STOP').exists():
+        while remaining != 0 and not (root/'STOP').exists():
             events, accepted = state(root)
             counts=Counter(x['name'] for x in accepted)
-            choices=[v for d,k in tasks() if (v:=choose(events,d,k)) is not None]
+            choices=[v for d,k in tasks(batch) if (v:=choose(events,d,k,batch)) is not None]
             if not choices:break
             if not allowed():
                 time.sleep(30);continue
             # Breadth first: at most one attempt per skill per pass, rare domains first.
             choices.sort(key=lambda v:counts[v[0].name])
+            choices = choices[:remaining]
             futures=[pool.submit(attempt,root,config,tok,c,m,slots) for c,m in choices]
             for future in as_completed(futures):
-                future.result();progress(root)
-    return progress(root)
+                result = future.result()
+                if result is not None and remaining is not None:
+                    remaining -= 1
+                progress(root,batch)
+    return progress(root,batch)
 
 
-def export(root, dest, config, tok):
-    if dest.exists() or ot.read(root/'plan.json')!=plan(config):
+def export(root, dest, config, tok, batch=V1):
+    if dest.exists() or ot.read(root/'plan.json')!=plan(config,batch):
         raise ValueError('new destination and matching plan required')
     _, accepted=state(root)
     if not accepted:raise ValueError('no reviewed examples')
@@ -184,8 +207,8 @@ def export(root, dest, config, tok):
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         out=Path(tmp)/dest.name;images=out/'images';images.mkdir(parents=True)
         for event in sorted(accepted,key=lambda e:(e['name'],e['seed'])):
-            case=ot.Case(event['domain'],event['skill'],event['seed'])
-            if (case.domain,case.skill) not in set(tasks()) or case.seed not in SEEDS or case.seed in seeds[case.name]:
+            case=batch.catalog.Case(event['domain'],event['skill'],event['seed'])
+            if (case.domain,case.skill) not in set(tasks(batch)) or case.seed not in batch.seeds or case.seed in seeds[case.name]:
                 raise ValueError('unplanned or duplicate task')
             folder=root/'recording'/event['folder']
             if folder.resolve().parent!=(root/'recording').resolve():raise ValueError('invalid attempt')
@@ -194,7 +217,7 @@ def export(root, dest, config, tok):
             if signature!=event['fingerprint'] or signature in seen or audit['evidence']!=event['evidence']:
                 raise ValueError('duplicate or altered trajectory')
             seen.add(signature);seeds[case.name].add(case.seed)
-            if len(seeds[case.name])>MAX_PER_SKILL:raise ValueError('quota')
+            if len(seeds[case.name])>batch.quota:raise ValueError('quota')
             eid=f'owtrain:{case.name}:{case.seed}'
             episodes.append(dict(episode_id=eid, domain=case.domain, skill=case.skill, seed=case.seed, goal=case.goal,
                                  fingerprint=signature, steps=len(seq), teacher=event['teacher'], budget=case.limit,
@@ -225,16 +248,16 @@ def export(root, dest, config, tok):
         for name,items in [('episodes',episodes),('steps',steps),('train',rows),('sampling',samples)]:
             (out/(name+'.jsonl')).write_text(''.join(ot.compact(x)+'\n' for x in items))
         ot.save(out/'evidence.json',evidence)
-        hold=[x for x in read_plan(root) if x['seed']==HOLDOUT]
+        hold=[x for x in read_plan(root) if x['seed']==batch.holdout]
         (out/'holdout.jsonl').write_text(''.join(ot.compact(x)+'\n' for x in hold))
         qc=dict(reviewer=ot.REVIEWER,review_prompt=ot.digest(ot.REVIEW),labels=dict(Counter(x['review'] for x in samples)),
                 task_variants={k:sorted(v) for k,v in seeds.items()},holdout_type='reserved task specifications only',
-                complete=len(seeds)==50 and len(episodes)==100,derived_pilot_rows=0,official_test_rows=0,
+                complete=all(len(seeds.get(f'{d}-{k}', ()))==batch.quota for d,k in tasks(batch)),derived_pilot_rows=0,official_test_rows=0,
                 grading='original task state checks with upstream exact_match',memory='teacher context and review evidence only')
         qc.update(dataset_version=dest.name, policy_version='desktop-visual-v1', rows=len(rows),
                   base=dict(dataset_version=None, rows=0), replay_rows=0, episodes=len(episodes),
                   added=[dict(episode_id=x['episode_id'], rows=x['steps'], teacher=x['teacher'],
-                              gate1='keep',gate2='keep',round='desktop-v1') for x in episodes],
+                              gate1='keep',gate2='keep',round='desktop-v1' if batch==V1 else batch.version) for x in episodes],
                   visual_review=dict(teacher=ot.REVIEWER,episodes={e['episode_id']:e['evidence'] for e in episodes}),
                   dropped=[dict(episode_id=e['folder'],reason=e['reason']) for e in state(root)[0]
                            if e['status']!='accepted'])
@@ -256,26 +279,38 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('work',type=Path)
     parser.add_argument('--jobs',type=int,choices=range(1,9),default=6)
-    parser.add_argument('--export',type=Path)
+    parser.add_argument('--batch',choices=('v1','v2'),default='v1')
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument('--export',type=Path)
+    mode.add_argument('--max-attempts',type=int, help='cap new attempts for this invocation')
+    mode.add_argument('--plan-only',action='store_true', help='freeze plan without VM or teacher access')
     args=parser.parse_args();os.umask(0o077)
+    batch=V2 if args.batch=='v2' else V1
+    if args.max_attempts is not None and args.max_attempts < 1:
+        parser.error('--max-attempts must be positive')
     root=args.work.resolve();root.mkdir(parents=True,exist_ok=True)
-    if args.export:
+    if args.export or args.plan_only:
         config = Settings(_env_file=('.env','var/osworld.env'))
         from types import SimpleNamespace
-        print(export(root,args.export,SimpleNamespace(tasks_dir=config.osworld_tasks_dir),
-                     ot.Tokenizer.from_file(str(ot.TOK))))
-        return
-    config,tok=ot.setup();approved=plan(config)
+        config=SimpleNamespace(tasks_dir=config.osworld_tasks_dir)
+        if args.export:
+            print(export(root,args.export,config,ot.Tokenizer.from_file(str(ot.TOK)),batch))
+            return
+    else:
+        config,tok=ot.setup()
+    approved=plan(config,batch)
     with (root/'lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         if (root/'plan.json').exists():
             if ot.read(root/'plan.json')!=approved:raise ValueError('changed plan, refusing resume')
         else:ot.save(root/'plan.json',approved)
-        progress(root)
-        report=collect(root,config,tok,args.jobs);print(report,flush=True)
-        if report['accepted'] and not (root/'STOP').exists():
-            dest=root/'candidate'/VERSION
-            if not dest.exists():print(export(root,dest,config,tok),flush=True)
+        if args.plan_only:
+            print(progress(root,batch));return
+        progress(root,batch)
+        report=collect(root,config,tok,args.jobs,batch,args.max_attempts);print(report,flush=True)
+        if report['accepted'] and not (root/'STOP').exists() and (batch==V1 or report['accepted']==report['target']):
+            dest=root/'candidate'/batch.version
+            if not dest.exists():print(export(root,dest,config,tok,batch),flush=True)
 
 
 if __name__=='__main__':main()

@@ -18,7 +18,7 @@ from urllib.parse import unquote, urlparse
 from PIL import Image, ImageChops, ImageStat
 
 from alvarezgui.action import normalize_point
-from alvarezgui.node_agent.docker_emulator import DockerEmulatorConfig, DockerEmulatorRuntime
+from alvarezgui.node_agent.emulator import EmulatorConfig, EmulatorRuntime
 from alvarezgui.node_agent.runtime import RuntimeOperationError
 
 TASKS = {"wifi": "SystemWifiTurnOff", "bluetooth": "SystemBluetoothTurnOff",
@@ -207,7 +207,7 @@ def main():
         parser.error('invalid delay or inference wait')
     root = args.output.resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
-    runtime = DockerEmulatorRuntime(DockerEmulatorConfig('docker', root, elastic=True, golden_reset=True,
+    runtime = EmulatorRuntime(EmulatorConfig('docker', root, elastic=True, golden_reset=True,
         template_dir=args.template.resolve(), min_warm=0, capacity=1, max_instances=1))
     pool = runtime.pool
     pool.start('feedback-audit-' + uuid.uuid4().hex)

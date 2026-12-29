@@ -5,34 +5,34 @@ from alvarezgui.node_agent.runtime import Runtime
 
 
 def runtime_from_settings(settings: Settings) -> Runtime:
-    if settings.runtime_backend == "docker_emulator":
-        from alvarezgui.node_agent.docker_emulator import (
-            DockerEmulatorConfig, DockerEmulatorRuntime, DockerEmulatorSlot,
+    if settings.runtime_backend == "emulator":
+        from alvarezgui.node_agent.emulator import (
+            EmulatorConfig, EmulatorRuntime, EmulatorSlot,
         )
 
         slots = []
-        for raw in settings.docker_emulator_slots.split(","):
+        for raw in settings.emulator_slots.split(","):
             if raw.strip():
                 container, separator, url = raw.strip().partition("=")
                 if not separator or not container or not url:
                     raise ValueError("Emulator slots must look like container=http://127.0.0.1:5000")
-                slots.append(DockerEmulatorSlot(container, url))
-        return DockerEmulatorRuntime(
-            DockerEmulatorConfig(
+                slots.append(EmulatorSlot(container, url))
+        return EmulatorRuntime(
+            EmulatorConfig(
                 binary=settings.docker_binary,
                 state_dir=settings.data_dir,
-                container_name=settings.docker_emulator_container,
-                base_url=settings.docker_emulator_url,
+                container_name=settings.emulator_container,
+                base_url=settings.emulator_url,
                 slots=tuple(slots),
-                grpc_screenshot=settings.docker_emulator_grpc_screenshot,
-                golden_reset=settings.docker_emulator_golden_reset,
-                template_dir=settings.docker_emulator_template_dir,
-                elastic=settings.docker_emulator_elastic,
+                grpc_screenshot=settings.emulator_grpc_screenshot,
+                golden_reset=settings.emulator_golden_reset,
+                template_dir=settings.emulator_template_dir,
+                elastic=settings.emulator_elastic,
                 capacity=settings.sandbox_capacity,
-                min_warm=settings.docker_emulator_min_warm,
-                max_instances=settings.docker_emulator_max_instances,
-                idle_seconds=settings.docker_emulator_idle_seconds,
-                start_limit=settings.docker_emulator_start_limit,
+                min_warm=settings.emulator_min_warm,
+                max_instances=settings.emulator_max_instances,
+                idle_seconds=settings.emulator_idle_seconds,
+                start_limit=settings.emulator_start_limit,
                 api_timeout=settings.lifecycle_timeout_seconds,
                 guest_ready_timeout=settings.docker_startup_timeout_seconds,
                 android_world_screen=settings.android_world_screen,

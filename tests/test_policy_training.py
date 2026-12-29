@@ -383,7 +383,7 @@ class PolicyTrainingTest(unittest.TestCase):
         try:
             import copy
             import torch
-            import peft
+            import peft  # noqa: F401 - skip this integration test when PEFT is unavailable
             from accelerate import Accelerator
             from transformers import PretrainedConfig
         except ImportError:

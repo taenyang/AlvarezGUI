@@ -6,6 +6,7 @@ import unittest
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
@@ -520,6 +521,27 @@ class PolicyModelServiceTest(unittest.TestCase):
                     request_id="r", model_version="v", instruction="solve", image_uri="data:,"))
         self.assertEqual(error.exception.raw_output, body["raw_output"])
         self.assertEqual(error.exception.output_format, body["output_format"])
+
+    def test_public_model_port_retries_only_conflicts_and_stays_in_range(self) -> None:
+        import errno
+        from alvarezgui.model_service import _bind_public_server
+
+        with patch('alvarezgui.model_service._ModelServer') as bind:
+            busy = OSError(errno.EADDRINUSE, 'busy')
+            server = Mock()
+            bind.side_effect = [busy, server]
+            self.assertIs(_bind_public_server('0.0.0.0'), server)
+            self.assertEqual([c.args[0][1] for c in bind.call_args_list], [8577, 8578])
+            bind.reset_mock()
+            bind.side_effect = PermissionError(errno.EACCES, 'denied')
+            with self.assertRaises(PermissionError):
+                _bind_public_server('0.0.0.0')
+            bind.assert_called_once()
+            bind.reset_mock()
+            bind.side_effect = OSError(errno.EADDRINUSE, 'busy')
+            with self.assertRaisesRegex(OSError, '8577-8999'):
+                _bind_public_server('0.0.0.0')
+            self.assertEqual([c.args[0][1] for c in bind.call_args_list], list(range(8577, 9000)))
 
     def test_token_guards_every_request_and_ready_file_reports_bound_port(self) -> None:
         import threading

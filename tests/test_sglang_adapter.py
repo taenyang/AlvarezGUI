@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from alvarezgui.h800_launcher import H800_IMAGE, deployment_manifest, sglang_servable
-from alvarezgui.model import InferenceRequest, InvalidActionOutputError, ModelVersionNotFoundError
+from alvarezgui.model import InferenceRequest, InvalidActionOutputError
 from alvarezgui.sglang_adapter import SglangService, topk_entropy
 
 

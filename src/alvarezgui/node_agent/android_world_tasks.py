@@ -10,7 +10,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-# Device-backed tasks use the official Docker/Emulator runtime. Firecracker rejects them.
+# Device-backed tasks use the official Emulator runtime. Firecracker rejects them.
 DOCKER_TASKS = frozenset({
     "CameraTakePhoto", "CameraTakeVideo",
     "SimpleSmsReply", "SimpleSmsReplyMostRecent", "SimpleSmsResend", "SimpleSmsSend",
@@ -200,7 +200,7 @@ OFFICIAL_STEP_BUDGET = {
 
 def runtime_for_task(name: str) -> str:
     """Canonical AndroidWorld route. Callers separately validate membership and seed."""
-    return 'docker_emulator' if name in DOCKER_TASKS else 'firecracker'
+    return 'emulator' if name in DOCKER_TASKS else 'firecracker'
 
 
 def official_max_steps(task: str) -> int:
@@ -355,7 +355,7 @@ TASK_SETS: dict[str, dict] = {
     "android_world-eval": {"label": "Android World 评测", "purpose": "eval",
                            "tasks": _tasks(_GRADEABLE, EVAL_SEEDS[:1])},
     "android_world-docker-emulator-train": {
-        "label": "Android World Docker Emulator 训练", "purpose": "train",
+        "label": "Android World Emulator 训练", "purpose": "train",
         "tasks": _tasks(_DOCKER_TRAIN, TRAIN_SEEDS[:1]),
     },
 }

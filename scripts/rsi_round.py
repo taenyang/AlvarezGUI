@@ -41,6 +41,7 @@ import psycopg  # noqa: E402
 
 from build_teacher_dataset import load  # noqa: E402
 from alvarezgui import working_memory as wm
+from alvarezgui.config import canonical_backend
 from alvarezgui.skill_buckets import annotate_round  # noqa: E402
 from alvarezgui.trajectory import TrajectoryDataset, assemble, jsonl  # noqa: E402
 from alvarezgui.node_agent.android_world_tasks import TRAIN_SEEDS, NOOP_EVAL_TASKS, official_max_steps, runtime_for_task  # noqa: E402
@@ -628,7 +629,7 @@ class Round:
         A flat 40 cannot record the multi-item tasks: Opus needed a median 64-77 steps on RecipeAddMultiple*
         (official budget 60), so those recordings would all stop short and be dropped as unsolved.
         """
-        if runtime_for_task(task) == 'docker_emulator':
+        if runtime_for_task(task) == 'emulator':
             return min(MAX_TEACHER_STEPS, max(MAX_STEPS, 2 * official_max_steps(task)))
         from android_world import registry  # heavy import; only the recording step needs it
         family = registry.TaskRegistry().get_registry(registry.TaskRegistry.ANDROID_WORLD_FAMILY)
@@ -933,7 +934,7 @@ class Round:
         if missing and not self.dry_run:
             self.fail(f"{', '.join(missing)} not set: add to var/platform.env")
         if not self.row['targets'] or any(t['task'] not in EVAL_NAMES or t['task'] in NOOP_EVAL_TASKS
-                                          or t.get('runtime_backend', runtime_for_task(t['task'])) != runtime_for_task(t['task'])
+                                          or canonical_backend(t.get('runtime_backend', runtime_for_task(t['task']))) != runtime_for_task(t['task'])
                                           or not (t.get('gap') or '').strip()
                                           or not RECORD["min_variants"] <= t["seeds"] <= 6 for t in self.row["targets"]):
             self.fail('靶题必须是可录制的 AndroidWorld 正式操作题，运行环境匹配，已有诊断且每题至少两条')
@@ -989,7 +990,7 @@ class Round:
             target.update(runtime_backend=backend, replay_count=coverage[task],
                           gap_type='skill_gap' if coverage[task] else 'coverage_gap')
             state = progress.setdefault(task, {"solved": [], "failed_seeds": [], "teachers": {}, "attempt_log": []})
-            if state.get('runtime_backend', backend) != backend:
+            if canonical_backend(state.get('runtime_backend', backend)) != backend:
                 self.fail(f'{task}: runtime changed since recording')
             state['runtime_backend'] = backend
             state.update(failed_seed_limit=self.choices.get('failed_seeds', RECORD['failed_seeds']),
@@ -1088,7 +1089,7 @@ class Round:
                 self.set(note='同状态教师纠错录制中；完成后自动构建并送训')
             futures = {}
             for job in jobs:
-                executor = devices if job[0]['runtime_backend'] == 'docker_emulator' else pool
+                executor = devices if job[0]['runtime_backend'] == 'emulator' else pool
                 futures[executor.submit(self.record_task, *job, out, checkpoint)] = job[0]['task']
             for future in as_completed(futures):
                 task = futures[future]

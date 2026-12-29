@@ -6,22 +6,22 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from alvarezgui.node_agent.docker_emulator import DockerEmulatorConfig, DockerEmulatorRuntime, DockerEmulatorSlot
+from alvarezgui.node_agent.emulator import EmulatorConfig, EmulatorRuntime, EmulatorSlot
 from alvarezgui.node_agent.runtime import RuntimeOperationError, SandboxState
 from alvarezgui.queue import stream_for_backend
 
 
-class DockerEmulatorRuntimeTest(unittest.TestCase):
+class EmulatorRuntimeTest(unittest.TestCase):
     def config(self, state_dir: str, **overrides):
         values = dict(
             binary="docker", state_dir=Path(state_dir), api_timeout=1, guest_ready_timeout=1
         )
         values.update(overrides)
-        return DockerEmulatorConfig(**values)
+        return EmulatorConfig(**values)
 
     def test_episode_uses_suite_seed_remote_reward_and_releases_lock(self) -> None:
         with tempfile.TemporaryDirectory() as state_dir:
-            runtime = DockerEmulatorRuntime(self.config(state_dir))
+            runtime = EmulatorRuntime(self.config(state_dir))
             calls = []
 
             def request(method, path, **kwargs):
@@ -74,7 +74,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
 
     def test_all_device_tasks_have_a_launch_package_except_open_app(self) -> None:
         from alvarezgui.node_agent.android_world_tasks import DOCKER_TASKS, task_registry
-        from alvarezgui.node_agent.docker_emulator import APP_PACKAGES
+        from alvarezgui.node_agent.emulator import APP_PACKAGES
 
         self.assertEqual(APP_PACKAGES["settings"], "com.android.settings")
         for name in DOCKER_TASKS - {"OpenAppTaskEval"}:
@@ -83,7 +83,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
 
     def test_open_app_does_not_launch_a_candidate_app_first(self) -> None:
         with tempfile.TemporaryDirectory() as state_dir:
-            runtime = DockerEmulatorRuntime(self.config(state_dir))
+            runtime = EmulatorRuntime(self.config(state_dir))
             runtime._request = Mock(side_effect=lambda method, path, **kw: (
                 {"goal": "Open the camera app."} if path == "/task/goal" else {"status": "success"}))
             runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b"1\n", b""))
@@ -97,7 +97,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
 
     def test_failed_start_releases_episode_lock(self) -> None:
         with tempfile.TemporaryDirectory() as state_dir:
-            runtime = DockerEmulatorRuntime(self.config(state_dir, guest_ready_timeout=0))
+            runtime = EmulatorRuntime(self.config(state_dir, guest_ready_timeout=0))
             runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b"1\n", b""))
             runtime._request = Mock(side_effect=RuntimeOperationError("down"))
             with self.assertRaisesRegex(RuntimeOperationError, "did not become ready"):
@@ -109,10 +109,10 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
     def test_failed_slot_is_quarantined_and_skipped(self) -> None:
         with tempfile.TemporaryDirectory() as state_dir:
             slots = (
-                DockerEmulatorSlot("bad", "http://127.0.0.1:5000"),
-                DockerEmulatorSlot("good", "http://127.0.0.1:5001"),
+                EmulatorSlot("bad", "http://127.0.0.1:5000"),
+                EmulatorSlot("good", "http://127.0.0.1:5001"),
             )
-            runtime = DockerEmulatorRuntime(self.config(state_dir, slots=slots))
+            runtime = EmulatorRuntime(self.config(state_dir, slots=slots))
             runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b"1\n", b""))
             runtime._request = Mock(side_effect=RuntimeOperationError("down"))
             with self.assertRaises(RuntimeOperationError):
@@ -125,7 +125,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
 
     def test_all_slots_quarantined_fails_fast_then_recovers(self) -> None:
         with tempfile.TemporaryDirectory() as state_dir:
-            runtime = DockerEmulatorRuntime(self.config(state_dir))
+            runtime = EmulatorRuntime(self.config(state_dir))
             runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b"1\n", b""))
             runtime._request = Mock(side_effect=RuntimeOperationError("down"))
             with self.assertRaises(RuntimeOperationError):
@@ -140,7 +140,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
     def test_partial_initialize_is_torn_down_before_reuse(self) -> None:
         for failed_path in ("/task/initialize", "/task/goal"):
             with self.subTest(failed_path=failed_path), tempfile.TemporaryDirectory() as state_dir:
-                runtime = DockerEmulatorRuntime(self.config(state_dir))
+                runtime = EmulatorRuntime(self.config(state_dir))
                 runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b"1", b""))
                 runtime._set_screen = Mock()
 
@@ -163,7 +163,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
 
     def test_failed_cleanup_must_succeed_after_cooldown_before_reuse(self) -> None:
         with tempfile.TemporaryDirectory() as state_dir:
-            runtime = DockerEmulatorRuntime(self.config(state_dir, slot_quarantine_seconds=0))
+            runtime = EmulatorRuntime(self.config(state_dir, slot_quarantine_seconds=0))
             runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b"1", b""))
             runtime._set_screen = Mock()
             runtime._request = Mock(return_value={"goal": "Open the camera"})
@@ -189,13 +189,13 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
     def feedback_runtime(self, task="CameraTakePhoto", package="com.android.camera2"):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        runtime = DockerEmulatorRuntime(self.config(directory.name))
+        runtime = EmulatorRuntime(self.config(directory.name))
         runtime._request = Mock(return_value={"status": "success", "goal": "test", "score": 0.0})
         runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b"1", b""))
         runtime._set_screen = Mock()
         runtime._foreground_package = Mock(return_value=package)
         runtime.create("s")
-        with patch("alvarezgui.node_agent.docker_emulator.time.sleep"), \
+        with patch("alvarezgui.node_agent.emulator.time.sleep"), \
                 patch.object(runtime, "_wait_camera_ready", return_value=(0, 100, 200, 200)) as ready:
             runtime.initialize_task("s", "android_world", f"android_world:{task}:42", "")
         if package == "com.android.camera2":
@@ -211,7 +211,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
         shutter = (b'<hierarchy><node resource-id="com.android.camera2:id/shutter_button" '
                    b'enabled="true" clickable="true" bounds="[0,2022][1080,2337]"/></hierarchy>')
         runtime._adb = Mock(side_effect=[b'not xml', shutter.replace(b'enabled="true"', b'enabled="false"'), shutter])
-        with patch('alvarezgui.node_agent.docker_emulator.time.sleep'):
+        with patch('alvarezgui.node_agent.emulator.time.sleep'):
             self.assertEqual(runtime._wait_camera_ready('s'), (0, 2022, 1080, 2337))
         self.assertEqual(runtime._adb.call_count, 3)
         for call in runtime._adb.call_args_list:
@@ -240,7 +240,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
             path.write_bytes(payload)
             return payload
         with patch.object(runtime, '_capture_frame', side_effect=capture) as grab, \
-                patch('alvarezgui.node_agent.docker_emulator.time.sleep') as sleep:
+                patch('alvarezgui.node_agent.emulator.time.sleep') as sleep:
             first = runtime.observe('s')
             self.assertEqual(first['screen_hash'], hashlib.sha256(painted).hexdigest())
             self.assertEqual(grab.call_args_list[0].args[1], grab.call_args_list[1].args[1])
@@ -256,7 +256,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
         out = io.BytesIO()
         Image.new('RGB', (200, 200), 'white').save(out, format='PNG')
         with patch.object(runtime, '_capture_frame', return_value=out.getvalue()) as grab, \
-                patch('alvarezgui.node_agent.docker_emulator.time.sleep'), \
+                patch('alvarezgui.node_agent.emulator.time.sleep'), \
                 self.assertRaisesRegex(RuntimeOperationError, 'not visible'):
             runtime.observe('s')
         self.assertEqual(grab.call_count, 3)
@@ -277,8 +277,8 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
             now[0] += 10.8
             return shutter
         runtime._adb = Mock(side_effect=dump)
-        with patch('alvarezgui.node_agent.docker_emulator.time') as clock, \
-                self.assertLogs('alvarezgui.node_agent.docker_emulator', level='INFO') as logs:
+        with patch('alvarezgui.node_agent.emulator.time') as clock, \
+                self.assertLogs('alvarezgui.node_agent.emulator', level='INFO') as logs:
             clock.monotonic.side_effect = lambda: now[0]
             clock.sleep.side_effect = lambda t: now.__setitem__(0, now[0] + t)
             self.assertEqual(runtime._wait_camera_ready('s'), (0, 2022, 1080, 2337))
@@ -295,7 +295,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
             now[0] += timeout
             raise RuntimeOperationError('Docker command failed: exec') from subprocess.TimeoutExpired('exec', timeout)
         runtime._adb = Mock(side_effect=dump)
-        with patch('alvarezgui.node_agent.docker_emulator.time') as clock, \
+        with patch('alvarezgui.node_agent.emulator.time') as clock, \
                 self.assertRaisesRegex(RuntimeOperationError, 'UI dump timeout after 30.00s'):
             clock.monotonic.side_effect = lambda: now[0]
             clock.sleep.side_effect = lambda t: now.__setitem__(0, now[0] + t)
@@ -307,7 +307,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
     def test_camera_readiness_fails_closed_on_missing_controls(self):
         runtime = self.feedback_runtime()
         runtime._adb = Mock(return_value=b'<hierarchy/>')
-        with patch('alvarezgui.node_agent.docker_emulator.time.sleep'), \
+        with patch('alvarezgui.node_agent.emulator.time.sleep'), \
                 self.assertRaisesRegex(RuntimeOperationError, 'shutter did not become ready'):
             runtime._wait_camera_ready('s')
         self.assertEqual(runtime._adb.call_count, 3)
@@ -315,7 +315,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
     def test_task_http_uses_new_connections_and_never_replays_a_disconnect(self):
         import requests
         with tempfile.TemporaryDirectory() as state_dir, patch('requests.sessions.Session') as session:
-            runtime = DockerEmulatorRuntime(self.config(state_dir))
+            runtime = EmulatorRuntime(self.config(state_dir))
             client = session.return_value.__enter__.return_value
             client.request.return_value.json.return_value = {"status": "success"}
             runtime._request("GET", "/health")
@@ -331,7 +331,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
         events = []
         runtime._request.side_effect = lambda method, path, **kw: (
             events.append(path) or {"status": "success", "score": 0.0})
-        with patch("alvarezgui.node_agent.docker_emulator.time") as clock:
+        with patch("alvarezgui.node_agent.emulator.time") as clock:
             clock.sleep.side_effect = lambda seconds: events.append(seconds)
             clock.monotonic.return_value = 10.0
             runtime.execute("s", {"type": "tap", "x": 500, "y": 900})
@@ -347,7 +347,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
 
     def test_ordinary_tap_does_not_inherit_camera_or_radio_deadline(self):
         runtime = self.feedback_runtime("SimpleSmsSend", "com.simplemobiletools.smsmessenger")
-        with patch("alvarezgui.node_agent.docker_emulator.time") as clock:
+        with patch("alvarezgui.node_agent.emulator.time") as clock:
             clock.monotonic.return_value = 10.0
             runtime.execute("s", {"type": "tap", "x": 500, "y": 900})
             clock.monotonic.return_value = 10.2
@@ -358,7 +358,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
     def test_camera_without_input_scores_immediately(self):
         runtime = self.feedback_runtime()
         runtime._request.reset_mock()
-        with patch("alvarezgui.node_agent.docker_emulator.time.sleep") as sleep:
+        with patch("alvarezgui.node_agent.emulator.time.sleep") as sleep:
             result = runtime.execute("s", {"type": "terminate"})
         sleep.assert_not_called()
         runtime._request.assert_called_once()
@@ -367,7 +367,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
 
     def test_camera_explicit_wait_counts_and_destroy_forgets_deadline(self):
         runtime = self.feedback_runtime()
-        with patch("alvarezgui.node_agent.docker_emulator.time") as clock:
+        with patch("alvarezgui.node_agent.emulator.time") as clock:
             clock.monotonic.return_value = 10.0
             runtime.execute("s", {"type": "tap", "x": 500, "y": 900})
             with patch("alvarezgui.node_agent.android.time.sleep") as sleep:
@@ -388,7 +388,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
                 events.append("capture")
                 output.write_bytes(png)
         runtime._adb = adb
-        with patch("alvarezgui.node_agent.docker_emulator.time") as clock:
+        with patch("alvarezgui.node_agent.emulator.time") as clock:
             clock.sleep.side_effect = lambda seconds: events.append(seconds)
             clock.monotonic.return_value = 10.0
             runtime.execute("s", {"type": "tap", "x": 900, "y": 300})
@@ -405,7 +405,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
         screen.capture.return_value = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + (1080).to_bytes(4) + (2400).to_bytes(4)
         runtime.observe("s")
         screen.capture.side_effect = RuntimeOperationError("unavailable")
-        with patch("alvarezgui.node_agent.docker_emulator.time") as clock, \
+        with patch("alvarezgui.node_agent.emulator.time") as clock, \
                 patch("alvarezgui.node_agent.android.AndroidRuntime._capture_png", return_value=b"adb"), \
                 self.assertLogs(level="WARNING"):
             clock.monotonic.return_value = 10.0
@@ -416,9 +416,9 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
 
     def test_grpc_screen_reused_until_destroy_and_fallback_is_sticky(self) -> None:
         with tempfile.TemporaryDirectory() as state_dir, patch(
-            "alvarezgui.node_agent.docker_emulator._EmulatorScreen"
+            "alvarezgui.node_agent.emulator._EmulatorScreen"
         ) as open_screen:
-            runtime = DockerEmulatorRuntime(self.config(state_dir, grpc_screenshot=True))
+            runtime = EmulatorRuntime(self.config(state_dir, grpc_screenshot=True))
             runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b"172.17.0.10\n", b""))
             runtime._request = Mock(return_value={"status": "success"})
             runtime._adb = Mock(return_value=b"1")
@@ -444,7 +444,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
             self.assertEqual(screen.channel.close.call_count, 2)
 
     def test_grpc_waits_only_remaining_settle_time_and_rejects_truncated_frame(self) -> None:
-        from alvarezgui.node_agent.docker_emulator import _EmulatorScreen
+        from alvarezgui.node_agent.emulator import _EmulatorScreen
 
         screen = _EmulatorScreen.__new__(_EmulatorScreen)
         screen.format = Mock()
@@ -453,7 +453,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
         header = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + (1080).to_bytes(4) + (2400).to_bytes(4)
         frame = SimpleNamespace(format=SimpleNamespace(width=1080, height=2400), image=header)
         screen.stub.getScreenshot.return_value = frame
-        with patch("alvarezgui.node_agent.docker_emulator.time") as clock:
+        with patch("alvarezgui.node_agent.emulator.time") as clock:
             clock.monotonic.side_effect = [10.0, 11.0]
             with self.assertRaisesRegex(RuntimeOperationError, "incomplete"):
                 screen.capture()
@@ -462,8 +462,8 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
             clock.sleep.assert_called_once_with(0.125)
 
     def test_first_and_navigation_frames_use_adb_then_return_to_grpc(self) -> None:
-        with tempfile.TemporaryDirectory() as state_dir, patch("alvarezgui.node_agent.docker_emulator.time.sleep"):
-            runtime = DockerEmulatorRuntime(self.config(state_dir))
+        with tempfile.TemporaryDirectory() as state_dir, patch("alvarezgui.node_agent.emulator.time.sleep"):
+            runtime = EmulatorRuntime(self.config(state_dir))
             runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b"1", b""))
             runtime._request = Mock(return_value={"status": "success", "goal": "Turn off WiFi"})
             runtime._set_screen = Mock()
@@ -484,14 +484,14 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
             runtime.destroy("s")
 
     def test_benchmark_requires_disposable_local_slots(self) -> None:
-        from scripts.bench_docker_emulator import LABEL, slot_from_inspect, summary
+        from scripts.bench_emulator import LABEL, slot_from_inspect, summary
 
         info = {"Config": {"Labels": {}}, "Name": "/one", "NetworkSettings": {
             "Ports": {"5000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "32000"}]}}}
         with self.assertRaisesRegex(ValueError, "not a disposable"):
             slot_from_inspect(info)
         info["Config"]["Labels"]["alvarez.experiment"] = LABEL
-        self.assertEqual(slot_from_inspect(info), DockerEmulatorSlot("one", "http://127.0.0.1:32000"))
+        self.assertEqual(slot_from_inspect(info), EmulatorSlot("one", "http://127.0.0.1:32000"))
         info["NetworkSettings"]["Ports"]["5000/tcp"][0]["HostIp"] = "0.0.0.0"
         with self.assertRaisesRegex(ValueError, "loopback"):
             slot_from_inspect(info)
@@ -499,7 +499,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
 
     def test_http_healthy_does_not_mask_unbooted_device(self) -> None:
         with tempfile.TemporaryDirectory() as state_dir:
-            runtime = DockerEmulatorRuntime(self.config(state_dir, slot_quarantine_seconds=0))
+            runtime = EmulatorRuntime(self.config(state_dir, slot_quarantine_seconds=0))
             runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b"", b""))
             runtime._request = Mock(return_value={"status": "success"})
             with self.assertRaisesRegex(RuntimeOperationError, "boot incomplete"):
@@ -512,7 +512,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
 
     def test_invalid_first_frame_quarantines_booted_slot_before_task_setup(self) -> None:
         with tempfile.TemporaryDirectory() as state_dir:
-            runtime = DockerEmulatorRuntime(self.config(state_dir))
+            runtime = EmulatorRuntime(self.config(state_dir))
             runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b"1", b""))
             runtime._request = Mock(return_value={"status": "success"})
             runtime._capture_png = Mock(return_value=b"")
@@ -526,7 +526,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
 
     def test_cold_slot_starts_after_unsuccessful_thaw(self) -> None:
         with tempfile.TemporaryDirectory() as state_dir:
-            runtime = DockerEmulatorRuntime(self.config(state_dir))
+            runtime = EmulatorRuntime(self.config(state_dir))
             runtime._docker = Mock(side_effect=[subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)])
             runtime._adb = Mock(return_value=b"1")
             runtime._request = Mock(return_value={"status": "success"})
@@ -536,10 +536,10 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
     def test_released_slot_is_frozen_and_thawed_without_restarting(self) -> None:
         with tempfile.TemporaryDirectory() as state_dir:
             slots = (
-                DockerEmulatorSlot("one", "http://127.0.0.1:5000"),
-                DockerEmulatorSlot("two", "http://127.0.0.1:5001"),
+                EmulatorSlot("one", "http://127.0.0.1:5000"),
+                EmulatorSlot("two", "http://127.0.0.1:5001"),
             )
-            runtime = DockerEmulatorRuntime(self.config(state_dir, slots=slots))
+            runtime = EmulatorRuntime(self.config(state_dir, slots=slots))
             runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b"1\n", b""))
             runtime._request = Mock(return_value={"status": "success"})
             runtime.create("s")
@@ -552,10 +552,10 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
     def test_pool_allocates_and_reuses_slots_across_parallel_sandboxes(self) -> None:
         with tempfile.TemporaryDirectory() as state_dir:
             slots = (
-                DockerEmulatorSlot("one", "http://127.0.0.1:5000"),
-                DockerEmulatorSlot("two", "http://127.0.0.1:5001"),
+                EmulatorSlot("one", "http://127.0.0.1:5000"),
+                EmulatorSlot("two", "http://127.0.0.1:5001"),
             )
-            runtime = DockerEmulatorRuntime(self.config(state_dir, slots=slots))
+            runtime = EmulatorRuntime(self.config(state_dir, slots=slots))
             runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b"1\n", b""))
             runtime._request = Mock(return_value={"status": "success"})
             runtime.create("s1")
@@ -589,9 +589,9 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
 
         settings = Settings(
             _env_file=None, postgres_password="x", minio_root_password="password",
-            runtime_backend="docker_emulator",
-            docker_emulator_slots="one=http://127.0.0.1:5000,two=http://127.0.0.1:5001",
-            docker_emulator_grpc_screenshot=True,
+            runtime_backend="emulator",
+            emulator_slots="one=http://127.0.0.1:5000,two=http://127.0.0.1:5001",
+            emulator_grpc_screenshot=True,
         )
         runtime = runtime_from_settings(settings)
         self.assertTrue(runtime.config.grpc_screenshot)
@@ -607,16 +607,16 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
             "model_versions": ["v1"],
             "tasks": [{"task_type": "android_world", "app_image": "android_world:SimpleSmsSend:1000000"}],
         }
-        EvaluationRequest(**body, runtime_backend="docker_emulator")
+        EvaluationRequest(**body, runtime_backend="emulator")
         automatic = EvaluationRequest(**body)
-        self.assertEqual(automatic.backend_for(automatic.tasks[0]), "docker_emulator")
+        self.assertEqual(automatic.backend_for(automatic.tasks[0]), "emulator")
         with self.assertRaises(ValueError):
             EvaluationRequest(**body, runtime_backend="firecracker")
 
         body["tasks"][0]["app_image"] = "android_world:ExpenseDeleteSingle:1000000"
         EvaluationRequest(**body, runtime_backend="firecracker")
         with self.assertRaises(ValueError):
-            EvaluationRequest(**body, runtime_backend="docker_emulator")
+            EvaluationRequest(**body, runtime_backend="emulator")
 
     def test_server_capacity_does_not_read_firecracker_config(self) -> None:
         from alvarezgui.server import sandbox_ceiling
@@ -624,7 +624,7 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as state_dir:
             config = self.config(state_dir)
             bounds = sandbox_ceiling(
-                SimpleNamespace(runtime_backend="docker_emulator"),
+                SimpleNamespace(runtime_backend="emulator"),
                 config,
                 {"cpu_count": 4, "memory_total_bytes": 8 * 2**30},
             )
@@ -634,18 +634,18 @@ class DockerEmulatorRuntimeTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as state_dir:
             slots = (
-                DockerEmulatorSlot("one", "http://127.0.0.1:5000"),
-                DockerEmulatorSlot("two", "http://127.0.0.1:5001"),
+                EmulatorSlot("one", "http://127.0.0.1:5000"),
+                EmulatorSlot("two", "http://127.0.0.1:5001"),
             )
             bounds = sandbox_ceiling(
-                SimpleNamespace(runtime_backend="docker_emulator"),
+                SimpleNamespace(runtime_backend="emulator"),
                 self.config(state_dir, slots=slots),
                 {"cpu_count": 4, "memory_total_bytes": 8 * 2**30},
             )
         self.assertEqual(bounds["network"], 2)
 
-    def test_docker_emulator_has_its_own_stream(self) -> None:
-        self.assertEqual(stream_for_backend("docker_emulator"), "alvarez:tasks:docker_emulator")
+    def test_emulator_has_its_own_stream(self) -> None:
+        self.assertEqual(stream_for_backend("emulator"), "alvarez:tasks:emulator")
 
 
 if __name__ == "__main__":

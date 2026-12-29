@@ -1044,11 +1044,11 @@ class ConsoleApiTest(unittest.TestCase):
             self.assertEqual((status, json.loads(payload)["detail"]["code"]), (409, "MERGE_PENDING"))
 
     def test_catalog_exposes_configured_docker_runtime_for_training(self) -> None:
-        settings = self.settings.model_copy(update={"runtime_backend": "docker_emulator"})
+        settings = self.settings.model_copy(update={"runtime_backend": "emulator"})
         catalog = json.loads(call(create_app(settings), "GET", "/api/v1/catalog", headers=bearer())[2])
         self.assertIn("adaptive", catalog["sft_sampling_modes"])
-        self.assertEqual(catalog["runtime_backend"], "docker_emulator")
-        self.assertEqual(catalog["runtime_backends"], ["docker_emulator"])
+        self.assertEqual(catalog["runtime_backend"], "emulator")
+        self.assertEqual(catalog["runtime_backends"], ["emulator"])
 
     def test_docker_training_run_is_persisted_and_claimable(self) -> None:
         run_body = {
@@ -1056,7 +1056,7 @@ class ConsoleApiTest(unittest.TestCase):
             "base_model": "base-v1",
             "environment_version": "android-docker-v1",
             "reward_version": "android-task-v1",
-            "runtime_backend": "docker_emulator",
+            "runtime_backend": "emulator",
             "config": {"tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}]},
         }
         status, _, payload = call(
@@ -1068,9 +1068,9 @@ class ConsoleApiTest(unittest.TestCase):
         )
         self.assertEqual(status, 201)
         run = json.loads(payload)
-        self.assertEqual(run["runtime_backend"], "docker_emulator")
+        self.assertEqual(run["runtime_backend"], "emulator")
         claimed = json.loads(call(self.app, "POST", "/internal/v1/training/claim", headers=bearer())[2])["run"]
-        self.assertEqual((claimed["run_id"], claimed["runtime_backend"]), (run["run_id"], "docker_emulator"))
+        self.assertEqual((claimed["run_id"], claimed["runtime_backend"]), (run["run_id"], "emulator"))
 
     def test_fake_runtime_requests_are_rejected(self) -> None:
         run_body = {
@@ -1205,13 +1205,13 @@ class ConsoleApiTest(unittest.TestCase):
         detail = json.loads(call(self.app, "GET", f"{url}/{created['eval_id']}", headers=bearer())[2])
         self.assertEqual(detail["runtime_backend"], "mixed")
         self.assertEqual(Counter(t["requested_runtime_backend"] for t in detail["trials"]),
-                         {"firecracker": 408, "docker_emulator": 56})
+                         {"firecracker": 408, "emulator": 56})
         with connect(self.settings) as db:
             rows = db.execute("SELECT app_image, runtime_backend, max_steps FROM tasks WHERE eval_id = %s",
                               (created["eval_id"],)).fetchall()
         for row in rows:
             name = row["app_image"].split(":")[1]
-            self.assertEqual(row["runtime_backend"], "docker_emulator" if name in DOCKER_TASKS else "firecracker")
+            self.assertEqual(row["runtime_backend"], "emulator" if name in DOCKER_TASKS else "firecracker")
             self.assertEqual(row["max_steps"], official_max_steps(name))
 
     def test_run_linked_evaluation_routes_independently_of_rollout_backend(self) -> None:
@@ -1229,14 +1229,14 @@ class ConsoleApiTest(unittest.TestCase):
         with connect(self.settings) as db:
             rows = db.execute("SELECT runtime_backend, count(*) AS n FROM tasks WHERE eval_id = %s GROUP BY runtime_backend",
                               (json.loads(payload)["eval_id"],)).fetchall()
-        self.assertEqual({r["runtime_backend"]: r["n"] for r in rows}, {"firecracker": 102, "docker_emulator": 14})
+        self.assertEqual({r["runtime_backend"]: r["n"] for r in rows}, {"firecracker": 102, "emulator": 14})
 
     def test_evaluation_runtime_backend_is_persisted_on_trials(self) -> None:
         body = {
             "name": "shopping docker check",
             "model_versions": ["base-v1"],
             "tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}],
-            "runtime_backend": "docker_emulator",
+            "runtime_backend": "emulator",
         }
         status, _, payload = call(
             self.app,
@@ -1252,7 +1252,7 @@ class ConsoleApiTest(unittest.TestCase):
                 "SELECT runtime_backend FROM tasks WHERE eval_id = %s",
                 (eval_id,),
             ).fetchone()
-        self.assertEqual((json.loads(payload)["name"], row["runtime_backend"]), ("shopping docker check", "docker_emulator"))
+        self.assertEqual((json.loads(payload)["name"], row["runtime_backend"]), ("shopping docker check", "emulator"))
 
     def test_h800_evaluation_waits_for_published_endpoint_and_uses_it(self) -> None:
         body = {"model_versions": ["base-v1"], "tasks": [{"task_type": "shopping", "app_image": "android-shop-v1"}],
@@ -2212,7 +2212,7 @@ class ConsolePureTest(unittest.TestCase):
         self.assertIsNone(_step_seed(None, 3))
 
     def test_automatic_evaluation_does_not_pin_rollout_backend(self) -> None:
-        for backend in ("docker_emulator", "firecracker", None):
+        for backend in ("emulator", "firecracker", None):
             with self.subTest(backend=backend):
                 cp = MagicMock()
                 cp.call.side_effect = lambda method, path, *args: (
@@ -2819,17 +2819,127 @@ const nodes = [
   node('fc-1', 'microvm', 'firecracker'),
   node('osworld-1', 'docker', 'osworld'),
   node('fc-2', 'microvm', 'firecracker'),
-  node('emulator-1', 'docker', 'docker_emulator'),
+  node('emulator-1', 'docker', 'emulator'),
   node('gpu-1', 'gpu', null),
 ];
 assert.deepEqual([...nodeGroups(nodes)].map(([key, rows]) => [key, rows.map((n) => n.node_id)]), [
   ['microvm:firecracker', ['fc-1', 'fc-2']],
   ['docker:osworld', ['osworld-1']],
-  ['docker:docker_emulator', ['emulator-1']],
+  ['docker:emulator', ['emulator-1']],
   ['gpu:unknown', ['gpu-1']],
 ]);
 """
         subprocess.run([shutil.which("node"), "-e", javascript], check=True, capture_output=True, text=True)
+
+    def test_device_catalog_separates_local_devices_from_queue_backends(self):
+        from alvarezgui.config import Settings
+        with patch("alvarezgui.app.get_db", side_effect=lambda _: iter([MagicMock()])), \
+             patch("alvarezgui.app.RegistryStore") as store:
+            store.return_value.list_model_versions.return_value = []
+            store.return_value.list_datasets.return_value = []
+            settings = Settings(runtime_backend="firecracker", scheduler_backends="firecracker",
+                                console_password=SecretStr(PASSWORD))
+            runtime = MagicMock()
+            runtime.capabilities.return_value = {}
+            app = create_app(settings, runtime)
+            catalog = json.loads(call(app, "GET", "/api/v1/catalog", headers=bearer())[2])
+            self.assertEqual(catalog["device_backends"], ["emulator", "firecracker", "osworld"])
+            self.assertEqual(catalog["runtime_backends"], ["firecracker"])
+            catalog = json.loads(call(create_app(settings), "GET", "/api/v1/catalog", headers=bearer())[2])
+            self.assertEqual(catalog["device_backends"], [])
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required to check device forms")
+    def test_device_forms_start_closed_and_survive_list_refresh(self):
+        source = Path(__file__, "../../src/alvarezgui/console/app.js").resolve().read_text()
+        script = source[source.index("function deviceCreateForm"):source.index("function deviceScreenUrl")] + """
+const assert = require('node:assert/strict');
+const h = (tag, attrs, ...children) => ({tag, children, ...attrs, classList:{add(){}}, addEventListener(){},
+  value:tag==='select' ? children.find(c=>c?.tag==='option').value : attrs?.value || '', append(...nodes){this.children.push(...nodes)},
+  replaceChildren(...nodes){this.children=nodes}});
+const field=(name, control)=>h(name, {}, control), pageHeading=h, view=h('main'), location={};
+const catalog={runtime_backend:'firecracker', device_backends:['emulator','firecracker','osworld']};
+let render, body;
+const poll = fn => {render=fn; return fn()};
+const api = async (url, options) => {
+  if (options) {body=JSON.parse(options.body); return {sandbox_id:'pc'}}
+  return url==='/api/v1/catalog' ? catalog : [];
+};
+devicesPage().then(async () => {
+  const root=view.children[1], [phone, pc]=root.children;
+  assert.deepEqual([phone,pc].map(d=>[d.tag,d.children[0].children[0],!!d.open]),
+    [['details','启动一台手机',false], ['details','启动一台电脑',false]]);
+  pc.open=true;
+  await render();
+  assert.equal(root.children[1],pc);
+  assert.ok(pc.open);
+  const form=phone.children[1].children[0], desktop=pc.children[1].children[0];
+  const fields = f => f.children.filter(c => c && c.children[0]?.tag && ['input','select','textarea'].includes(c.children[0].tag)).map(c => c.tag);
+  assert.deepEqual(fields(form), ['Sandbox ID','运行时']);
+  assert.deepEqual(fields(desktop), ['Sandbox ID']);
+  await form.onsubmit({preventDefault(){}});
+  assert.deepEqual(body, {sandbox_id:'', task_type:'free', runtime_backend:'emulator'});
+  const runtime=form.children.find(c=>c.tag==='运行时').children[0];
+  runtime.value='firecracker';
+  await form.onsubmit({preventDefault(){}});
+  assert.equal(body.runtime_backend,'firecracker');
+  await desktop.onsubmit({preventDefault(){}});
+  assert.deepEqual(body, {sandbox_id:'', task_type:'free', runtime_backend:'osworld'});
+  assert.equal(location.hash,'#/devices/pc');
+});
+"""
+        subprocess.run(["node", "-e", script], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required to check voice input")
+    def test_device_dictation_keeps_transcripts_in_the_draft(self):
+        source = Path(__file__, "../../src/alvarezgui/console/app.js").resolve().read_text()
+        script = source[source.index("function deviceDictation"):source.index("async function deviceDetailPage")] + """
+const assert = require('node:assert/strict');
+const h = (tag, attrs, textContent) => ({...attrs, textContent, setAttribute(k,v){this[k]=v},
+  addEventListener(event, callback){this[event]=callback}});
+let mic, inputs=0;
+const input = {value:'打开', maxLength:20, dispatchEvent(e){assert.equal(e.type, 'input');inputs++}};
+const window = {isSecureContext:false, webkitSpeechRecognition:class {
+  start(){mic=this} stop(){this.onend()} abort(){this.aborted=true;this.onend()}
+  say(text,final){this.onresult({resultIndex:0,results:[Object.assign([{transcript:text}],{isFinal:final})]})}
+}};
+assert.ok(deviceDictation(input).button.disabled);
+window.isSecureContext=true;
+const voice=deviceDictation(input);
+voice.button.click();
+assert.equal(mic.lang,'zh-CN');
+mic.say('设',false); assert.equal(input.value,'打开');
+mic.say('设置',true); assert.equal(input.value,'打开设置'); assert.equal(inputs,1);
+voice.abort(); assert.ok(mic.aborted);
+mic.say('不应录入',true); assert.equal(input.value,'打开设置');
+voice.button.click(); mic.onerror({error:'not-allowed'});
+assert.match(voice.hint.textContent,/麦克风/);
+assert.equal(voice.button.textContent,'语音输入');
+delete window.webkitSpeechRecognition;
+assert.ok(deviceDictation(input).button.disabled);
+"""
+        subprocess.run(["node", "-e", script], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required to check device model choices")
+    def test_device_models_require_a_public_online_endpoint(self) -> None:
+        source = Path(__file__, "../../src/alvarezgui/console/app.js").resolve().read_text()
+        start = source.index("function onlineDeviceModels")
+        end = source.index("async function deviceDetailPage", start)
+        javascript = source[start:end] + """
+const assert = require('node:assert/strict');
+const unavailable = [
+  {version:'final', adapter:true, h800_endpoint:null},
+  {version:'loading', h800_requested_at:'now'},
+  {version:'failed', h800_error:'load failed', h800_endpoint:'http://old'},
+  {version:'retired', status:'RETIRED', h800_endpoint:'http://old'},
+];
+const merged = {version:'final-merged', status:'REGISTERED', h800_endpoint:'http://ready'};
+assert.deepEqual(onlineDeviceModels(unavailable), []);
+assert.deepEqual(onlineDeviceModels([...unavailable, merged]), [merged]);
+const adapter = {version:'online-lora', adapter:true, h800_endpoint:'http://lora'};
+const checkpoint = {version:'epoch', kind:'checkpoint', h800_endpoint:'http://epoch'};
+assert.deepEqual(onlineDeviceModels([adapter, checkpoint]), [adapter, checkpoint]);
+"""
+        subprocess.run(["node", "-e", javascript], check=True)
 
     @unittest.skipUnless(shutil.which("node"), "Node is required to check console gestures")
     def test_device_screen_gestures_match_model_actions(self) -> None:
@@ -2846,6 +2956,9 @@ assert.deepEqual(screenToAction(img, 10, 20, 10, 20, 500),
 assert.deepEqual(screenToAction(img, 10, 20, 10, 20, 20000),
                  { type: 'long_press', x: 100, y: 100, duration_ms: 10000 });
 assert.deepEqual(screenToAction(img, 10, 20, 80, 180, 1000),
+                 { type: 'swipe', x1: 100, y1: 100, x2: 800, y2: 900, duration_ms: 300 });
+assert.deepEqual(screenToAction(img, 10, 20, 10, 20, 600, true), { type: 'tap', x: 100, y: 100 });
+assert.deepEqual(screenToAction(img, 10, 20, 80, 180, 600, true),
                  { type: 'swipe', x1: 100, y1: 100, x2: 800, y2: 900, duration_ms: 300 });
 """
         subprocess.run([shutil.which("node"), "-e", javascript], check=True, capture_output=True, text=True)
@@ -2995,8 +3108,8 @@ for (const algorithm of ['grpo', 'dapo', 'dr_grpo', 'gigpo']) {
         for excluded in ("历史分析", "工程与实验记录", "WORKLOG.md", "IMPLEMENTATION_PLAN.md"):
             self.assertNotIn(excluded, readme)
         entries = re.findall(r"\]\((docs/[^)#]+\.md)\)", readme.split("## 相关文档")[1])
-        self.assertCountEqual(entries, ["docs/sandbox.md", "docs/osworld.md", "docs/sft.md", "docs/rl.md", "docs/rsi.md"])
-        self.assertEqual(GUIDE_ARTICLES, {*entries, "android-agent/README.md"})
+        self.assertCountEqual(entries, ["docs/sandbox.md", "docs/worker-runtime.md", "docs/osworld.md", "docs/sft.md", "docs/rl.md", "docs/rsi.md"])
+        self.assertEqual(GUIDE_ARTICLES, {*entries, "android-agent/README.md", "mac-agent/README.md"})
         for name in sorted(GUIDE_ARTICLES):
             with self.subTest(name=name):
                 url = f"/console/guide/{name}"

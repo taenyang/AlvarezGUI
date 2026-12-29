@@ -70,24 +70,35 @@ class ServerTest(unittest.TestCase):
         consumer.close()
 
     def test_backend_aliases_and_validation(self) -> None:
-        with patch.dict(os.environ, {"ALVAREZ_RUNTIME_BACKEND": "docker_emulator"}):
+        with patch.dict(os.environ, {"ALVAREZ_RUNTIME_BACKEND": "emulator"}):
             settings = Settings(_env_file=None, postgres_password="test", minio_root_password="12345678")
-        self.assertEqual(settings.runtime_backend, "docker_emulator")
+        self.assertEqual(settings.runtime_backend, "emulator")
         for retired in ("fake", "docker"):
             with self.assertRaises(ValidationError):
                 Settings(runtime_backend=retired, postgres_password="test", minio_root_password="12345678")
             with self.assertRaises(ValueError):
                 stream_for_backend(retired)
 
+    def test_legacy_emulator_env_is_normalized_before_routing(self) -> None:
+        with patch.dict(os.environ, {"RUNTIME_BACKEND": "docker_emulator",
+                                     "ALVAREZ_SCHEDULER_BACKENDS": "docker_emulator,emulator,firecracker",
+                                     "ALVAREZ_DOCKER_EMULATOR_ELASTIC": "true",
+                                     "ALVAREZ_DOCKER_EMULATOR_MIN_WARM": "3", "ALVAREZ_EMULATOR_MIN_WARM": "1"}, clear=True):
+            settings = Settings(_env_file=None, postgres_password="test", minio_root_password="12345678")
+        self.assertEqual(settings.runtime_backend, "emulator")
+        self.assertEqual(settings.scheduler_backend_list, ("emulator", "firecracker"))
+        self.assertTrue(settings.emulator_elastic)
+        self.assertEqual(settings.emulator_min_warm, 1)
+
     def test_control_plane_can_schedule_both_runtime_backends(self) -> None:
         settings = Settings(
             _env_file=None,
             server_mode="control_plane",
-            scheduler_backends="firecracker,docker_emulator",
+            scheduler_backends="firecracker,emulator",
             postgres_password="test",
             minio_root_password="12345678",
         )
-        self.assertEqual(settings.scheduler_backend_list, ("firecracker", "docker_emulator"))
+        self.assertEqual(settings.scheduler_backend_list, ("firecracker", "emulator"))
 
     def test_sandbox_ceiling_reflects_host_and_per_sandbox_quota(self) -> None:
         settings = Settings(postgres_password="test", minio_root_password="12345678")

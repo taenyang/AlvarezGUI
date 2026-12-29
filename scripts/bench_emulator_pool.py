@@ -12,15 +12,15 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from alvarezgui.node_agent.android_world_tasks import task_registry
-from alvarezgui.node_agent.docker_emulator import DockerEmulatorConfig, DockerEmulatorRuntime, DockerEmulatorSlot
+from alvarezgui.node_agent.emulator import EmulatorConfig, EmulatorRuntime, EmulatorSlot
 from alvarezgui.node_agent.emulator_template import metadata, prefetch
 
 if __package__:
     from . import build_emulator_template as builder
-    from .bench_docker_emulator import cpu_seconds, pss_mib, summary
+    from .bench_emulator import cpu_seconds, pss_mib, summary
 else:
     import build_emulator_template as builder
-    from bench_docker_emulator import cpu_seconds, pss_mib, summary
+    from bench_emulator import cpu_seconds, pss_mib, summary
 
 TASKS = (
     "SimpleSmsSend", "CameraTakePhoto", "SystemWifiTurnOff", "OpenAppTaskEval",
@@ -57,7 +57,7 @@ def run_level(target: Path, count: int, rounds: int, steps: int, report, *, elas
         cids[i] = cid
         url = "http://" + builder.docker("port", cid, "5000/tcp")
         builder.wait_health(cid, url, 180)
-        return DockerEmulatorSlot(name, url)
+        return EmulatorSlot(name, url)
 
     def record(**fields):
         row = {"count": count, **fields}
@@ -68,7 +68,7 @@ def run_level(target: Path, count: int, rounds: int, steps: int, report, *, elas
         with ThreadPoolExecutor(count) as pool, tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             start = time.monotonic()
             if elastic:
-                runtime = DockerEmulatorRuntime(DockerEmulatorConfig(
+                runtime = EmulatorRuntime(EmulatorConfig(
                     "docker", Path(tmp), elastic=True, template_dir=target, golden_reset=True, capacity=count,
                 ))
                 manager = runtime.pool
@@ -86,7 +86,7 @@ def run_level(target: Path, count: int, rounds: int, steps: int, report, *, elas
                 ready = time.monotonic() - start
                 ids = [cids[i] for i in range(count)]
                 list(pool.map(lambda cid: builder.docker("pause", cid), ids))
-                runtime = DockerEmulatorRuntime(DockerEmulatorConfig(
+                runtime = EmulatorRuntime(EmulatorConfig(
                     "docker", Path(tmp), slots=slots, golden_reset=True,
                 ))
             before = list(pool.map(resources, ids))

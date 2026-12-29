@@ -29,6 +29,7 @@ KEY = os.environ["TEACHER_API_KEY"]
 ROOT = Path(__file__).resolve().parents[1]
 
 from alvarezgui import working_memory as wm
+from alvarezgui.config import canonical_backend
 from alvarezgui.policy_output import THOUGHT_MAX_WORDS  # noqa: E402  (ROOT/src is on sys.path via the venv install)
 from alvarezgui.model import InvalidActionOutputError, ModelError  # noqa: E402
 from alvarezgui.node_agent.android_world_tasks import official_max_steps, runtime_for_task, validate_teacher_action  # noqa: E402
@@ -300,7 +301,7 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
         if ready.get("event") != "ready":
             stats["end"] = f"start_failed: {ready}"
             return stats
-        if ready.get('runtime_backend', stats['runtime_backend']) != stats['runtime_backend']:
+        if canonical_backend(ready.get('runtime_backend', stats['runtime_backend'])) != stats['runtime_backend']:
             stats['end'] = 'start_failed: runtime mismatch'
             return stats
         goal = ready["instruction"]
@@ -493,7 +494,7 @@ def episode(model, task, seed, out, max_steps, log, *, student=None, memory_prot
                 stats['last_stale'] = {k: ev[k] for k in ('step', 'action_type', 'rechecks') if k in ev}
                 stale += 1
                 if stale >= 3:
-                    stats['end'] = 'device_frame_drift' if stats['runtime_backend'] == 'docker_emulator' else 'stale_frame'
+                    stats['end'] = 'device_frame_drift' if stats['runtime_backend'] == 'emulator' else 'stale_frame'
                     break
                 continue  # re-observe and ask both models again; nothing was executed
             stale = 0

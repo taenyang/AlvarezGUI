@@ -32,7 +32,7 @@ def test_flaky_only_separate_backends_and_reserved_seeds(tmp_path, monkeypatch):
     pools = result['pools']
     assert {parse_app_image(t.app_image) for t in TrainingConfig(**pools['firecracker']).tasks} == {
         ('MarkorEditNote', 5), ('MarkorEditNote', 6)}
-    assert pools['docker_emulator']['tasks'][0]['app_image'].startswith('android_world:SimpleSmsSend:')
+    assert pools['emulator']['tasks'][0]['app_image'].startswith('android_world:SimpleSmsSend:')
     trials[0]['state'] = 'infra'
     with pytest.raises(ValueError, match='incomplete'):
         pool.build_pool(trials, 'base', used, 5)

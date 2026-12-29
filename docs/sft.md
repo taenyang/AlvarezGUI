@@ -124,7 +124,7 @@ rows = dataset.export(root)
 
 ### 从录制轨迹到训练行
 
-教师在 [Firecracker 或同机弹性 Docker Emulator](sandbox.md#手动交互与教师录制) 中每执行一步，就把动作前的截图和动作记录到 `steps.jsonl`。只有官方判分通过才生成 `trajectory.jsonl`。后者是教师原始示范，经程序校验后生成 `train.jsonl`，不再调用其他模型复核或改写。
+教师在 [Firecracker 或同机弹性 Emulator](sandbox.md#手动交互与教师录制) 中每执行一步，就把动作前的截图和动作记录到 `steps.jsonl`。只有官方判分通过才生成 `trajectory.jsonl`。后者是教师原始示范，经程序校验后生成 `train.jsonl`，不再调用其他模型复核或改写。
 
 `scripts/build_teacher_dataset.py` 按 episode 排序、构造历史窗口，再生成训练行。以「误点 → 返回 → 正确点击 → 完成」为例：
 
@@ -158,7 +158,7 @@ RSI 将 `teacher-rsi-<轮次标识前8位>` 的四张源表、清单、`train.js
 
 ## 3. Prompt 与 loss 掩码
 
-模型看到的是「任务指令 + 坐标系说明 + 动作 schema + 最近 N 步历史」，要它只回一个 JSON。[输出协议](../src/alvarezgui/policy_output.py) 区分设备和是否带说明；下表是服务端生成预算，不是训练序列总长度上限。
+模型看到的是「任务指令 + 坐标系说明 + 动作 schema + 最近 N 步历史」，旧协议只回一个 JSON，V7 把动作改为基座原生工具调用。[输出协议](../src/alvarezgui/policy_output.py) 区分设备和是否带说明；下表是服务端生成预算，不是训练序列总长度上限。
 
 | 协议 | 目标格式 | max_tokens |
 |---|---|---|
@@ -167,6 +167,52 @@ RSI 将 `teacher-rsi-<轮次标识前8位>` 的四张源表、清单、`train.js
 | `thought-memory-action-v2` | `thought` ≤64 词 + 必填 `memory_update` + 扁平 Android 动作 | 384 |
 | `desktop-action-v1` | 桌面动作，例如 `{"type":"hotkey","keys":["ctrl","s"]}` | 128 |
 | `desktop-thought-action-v1` | 桌面动作加非空 `thought`，训练目标 ≤30 词 | 256 |
+| `desktop-thought-memory-action-v2` | 桌面动作 + ≤64 词 `thought` + 必填 `memory` 增量（仅 `structured-v4-patch`） | 384 |
+| `android-transition-v6` | AndroidWorld 全量视觉历史 + Patch + 动作反馈 | 512 |
+| `desktop-transition-v6` | OSWorld 全量视觉历史 + Patch + 动作反馈 | 512 |
+| `android-tool-v7` | AndroidWorld 视觉历史 + Patch + 反馈 + 单次原生工具调用 | 512 |
+| `desktop-tool-v7` | OSWorld 视觉历史 + Patch + 反馈 + 单次原生工具调用 | 512 |
+
+### 双端 V7 原生工具调用全功能基线（本地候选）
+
+新双端候选直接使用 V7。V6 是冻结标注输入和历史兼容协议，不修改已审核轨迹或权重的协议名。仅接入已核对的 Qwen3.6 `qwen3_5_moe` 模板（关闭 thinking）。数据和权重必须声明 `tool_revision=decision-v1`，拒绝旧 V7 预览。训练和服务仅删除 AndroidWorld 框架追加的精确旧 JSON 示例后缀，保留目标中的原文。训练行的 `assistant.content` 是按 `observation`、`memory`、`thought` 和条件字段排列的紧凑 JSON；`assistant.tool_calls` 只含一次 `function` 调用，参数为对象。工具来自设备动作定义，`open_app` 仅在 Android 显式启用。HF 与 SGLang 注入同一份工具定义，基座实际生成 `<tool_call>` 内的 `<function=...>` 和 `<parameter=...>`，文本保留空格与换行。每步一次推理，下一步沿用已执行动作与截图历史，不引入额外工具轮次。
+
+SGLang 0.5.23 使用整轮 `ebnf`、`tool_choice=auto`、禁并行、保留 Token ID；不要额外开启服务端工具解析器或使用会强制纯 JSON 的 `required`。HF 需安装兼容的 `xgrammar`，使用相同语法。两端均用原始回复复核完整调用、记忆、首步结果和设备参数，格式错误不修补；语法不代替语义校验。工具调用计入 512 回复 tokens，工具声明是额外输入开销。保留全量原始输出用于审计。
+
+先测完整系统，暂不拆消融。两端保留原动作空间、16 步历史、最近 8 步说明、`structured-v4-patch`（512 状态 tokens），进度与阻碍分别写 `progress`、`blocker`。`visual_views=transition-v6` 只取本 episode 最近两步动作前的截图，按时间顺序缩至长边 640，标出已执行位置及拖动方向，最后一张是未标记的当前原图。首步只有原图，不补空白帧。缺帧或历史不连续时拒绝，不跨 episode 借图。
+
+`observation` 只含可见的宿主应用 `app`、上一步的 `previous_outcome` 和 `observed_target`。结果限 `success/no_effect/unexpected/partial/pending/unknown`。首步后两项必须为 `unknown`。派生数据根据前一步的 `derived-open-app` 来源设置 `synthetic_previous`，此时也必须为 `unknown`；该标记仅用于审核，不写进模型输入。真实 `open_app` 按画面判断，不根据工具名称强制未知。工作记忆仅 V7 增加 `subgoal` 和 `remaining`，二者表示计划，不是已完成的证据。
+
+| 条件 | `thought` 后的字段（按顺序） | 调用 |
+|---|---|---|
+| 正常继续 | `intent={target:{role,name},expected_effect}` | 一个非终态工具 |
+| 上一步 `no_effect` 或 `unexpected` 且继续 | `recovery={failure,strategy}`、`intent` | 一个非终态工具 |
+| 已完成 | `verification={satisfied:[逐项证据],remaining:[]}` | `finish()` 或 `finish(answer)`，映射到 `terminate(reason="done")` |
+| 桌面不可行 | `verification={blocked_by:不可行证据}` | `infeasible()` |
+
+终态不预测未来效果。`finish` 必须清空计划槽，Android 问答按现有教师规则（目标首行出现独立单词 `answer` 或 `respond`）要求非空回答。`recovery`、`verification` 只写审计记录；现有历史存储继续用内部 `transition` 投影。不得将系统元数据、后续帧、奖励或判分结果当作证据。解码只能验证结构，证据真实性需独立审核，最终结果以官方判分为准。训练损失分配为观察 10%、记忆 20%、说明 15%、意图及纠错或核验 10%、动作 45%。仅支持 SFT 和推理，不开启在线 RL。
+
+```sh
+.venv/bin/python scripts/build_v6_dataset.py --platform android --dest var/v6-android-preview
+.venv/bin/python scripts/build_v6_dataset.py --platform desktop --dest var/v6-desktop-preview
+# 已有完整冻结标注时，跳过上两条，直接指定已有的 V6 目录；不调用教师。
+.venv/bin/python scripts/build_v7_dataset.py --source var/v6-android-preview --dest var/v7-android-preview
+.venv/bin/python scripts/build_v7_dataset.py --source var/v6-desktop-preview --dest var/v7-desktop-preview
+# 以下仅在获得完整视觉标签和独立复审的决策标签后执行，不能用前两份弱预览代替。
+.venv/bin/python scripts/build_v7_dataset.py --source var/v6-android-reviewed --annotations var/android-decisions.jsonl --dest var/v7-android-reviewed
+.venv/bin/python scripts/build_v7_dataset.py --source var/v6-desktop-reviewed --annotations var/desktop-decisions.jsonl --dest var/v7-desktop-reviewed
+.venv/bin/python scripts/v6_baseline.py --android var/v7-android-reviewed --desktop var/v7-desktop-reviewed --dest var/v7-preflight
+```
+
+`pending.jsonl` 只列出缺少核验或纠错证据的源行索引，不是训练目标。使用已审核的 V6 数据重新生成索引，不能直接沿用弱预览的 request。决策补标文件每行含 `request`、`model`、`field`（`recovery` 或 `verification`）、`value`、`review`（`model`、`prompt`、`keep=true`）与 `checksum`，计算方式见 `src/alvarezgui/tool_review.py`。拒绝不匹配、重复、负面裁决或被修改的记录。未补齐时仅输出带 `pending_decisions` 标记的部分预览；正式入口要求每条轨迹有且仅有一个通过审核的终态。
+
+默认仅离线回放，`weak-preview` 不能送训，`offline.json` 不是成功率。经授权后才能使用 `--mode teacher` 向已配置的视觉网关发送历史训练帧和动作做补标、独立审核。新目录按源清单和提示冻结；同一条负面裁决不会被覆盖。正式发布还需重定位所有当前和历史图到可分发目录，核验图像摘要及标签，依次应用迁移 033、034，逐节点验证版本、工具模板、约束解码与真实推理。评测草案含占位权重名，不能直接提交。AndroidWorld 为 116 题 × 4、统一桌面起点和 OpenApp、官方预算；OSWorld 为 347 题 × 1、Reference、50 步。各平台分别同日同请求对比，旧权重不强制切 V7。视觉历史、提示和输出预算不同，结果按系统对照解释，不能归因为单一组件或纯权重收益。
+
+### OSWorld 工作记忆（本地候选，不改变旧权重）
+
+`.venv/bin/python scripts/preview_osworld_memory.py var/tmp/<新预览目录>` 复验 CFS 的 V4 原始发行集、训练动作与教师记忆转换，在本地生成 `targets.jsonl` 和 `report.json`。这是 SFT 预览，不是注册入口，不会更改现有数据集。每步只输入执行前记忆、当前截图、任务和最近 16 个动作（最近 8 个保留说明）；模型预测增量，解析后随成功执行的动作记录下一步记忆，状态预算 512 tokens。桌面不可行动作与终止动作均保留，禁止手机动作。新格式与 Android 及桌面 V1 分离，不支持直接切换旧权重配置。
+
+上线前需另行核准数据版本、迁移 032 和逐节点验收控制面、训练/推理服务及 Consumer；未部署时不可直接提交。此处的生成预算不是教师网关推理档位，当前 V5 录制和审核请求均未显式指定 `reasoning_effort`。
 
 ### Android 增量记忆协议
 
@@ -474,7 +520,9 @@ PY
 
 首次未设置时使用 launcher 的 `ALVAREZ_H800_POOL` 默认值（例如 `2,2`，每项代表一个 Pod 的卡数），未指定则关闭。Console 保存后优先于环境默认值，含显式的 0。各规格默认最多 8 个 Pod，若环境已指定更高数量则以该数量为上限。
 
-- 新建离线训练、在线 RL 常驻训练与采样、逐模型评测和 [RSI 临时学生推理](rsi.md#同状态教师纠错v16-引入v23-默认开启) 按卡数精确匹配。每个评测模型单独占一个槽位；只有一个空位时另一模型仍可申请独立 Deployment。无匹配、尚未就绪或池同步失败时走原调度。之后若有匹配空位，launcher 会复查专属 Pod：仅在单副本仍为 Pending、未绑定节点、未启动容器且任务脚本一致时，前台删除专属 Deployment 并确认旧 Pod 退出，再分配池槽。已绑定节点（包括拉镜像中）、已发布服务、合并和手动上线的常驻模型不迁移。
+- 手动「上线到 H800」、离线训练、在线 RL 常驻训练与采样、逐模型评测和 [RSI 临时学生推理](rsi.md#同状态教师纠错v16-引入v23-默认开启) 均优先使用卡数精确匹配的空槽。每个评测模型单独占一个槽位；只有一个空位时另一模型仍可申请独立 Deployment。无匹配、尚未就绪或池同步失败时走原调度。之后若有匹配空位，launcher 会复查专属 Pod：仅在单副本仍为 Pending、未绑定节点、未启动容器且任务脚本一致时，前台删除专属 Deployment 并确认旧 Pod 退出，再分配池槽。已绑定节点（包括拉镜像中）、已发布的服务和权重合并任务不迁入池中。
+- 手动上线的公共模型 HTTP API 保留 Bearer 鉴权，启动时从 `8577` 到 `8999` 依次绑定首个空闲端口，全部占用时启动失败。以资源页的实际端点为准。旧实例需用新版 Launcher 重新部署才能切换端口，重新部署会生成新令牌。SGLang 内部端口、评测、RL 和临时学生不受影响。
+- 手动部署的租约标识为 `eval_manual_<请求后缀>`，仅复用推理槽协议，不创建评测，也不与评测或 RL 共享服务。模型常驻期间独占槽位，下线或部署失败时释放租约。切换集群时，手动部署随迁，RSI 临时学生仍需等待本轮释放。
 - 只复用 Running、Ready 且空闲心跳新鲜的 Pod，独占租约保存在 `${ALVAREZ_CFS_ROOT}/alvarez-pool/<cluster>/<slot>/lease.json`。每个集群运行一个 launcher。任务结束后容器退出，Kubernetes 在同一 Pod 中重启容器，清理旧进程；重启退避期间不接新任务。被抢占的 Pod 由 Deployment 补建。原槽位只有一个未终止的 Pending Pod 时，池内 SFT 和尚未发布端点的逐模型评测可迁往同卡数的健康空槽。SFT 还要求补建 Pod 未绑定节点、无容器状态。launcher 必须先取得旧槽位的 `worker.lock`，复核租约和结束标记后才转移；旧 worker 未退出或暂无合适空槽时仍保留原租约。SFT 沿用原 run 目录和最新完整断点，断点之后未保存的步骤会重算。**省去命中时的排队和镜像冷启动，不缓存 GPU 权重，也不保证不被抢占。**
 - 用 `kubectl --kubeconfig <当前集群配置> get pods -l alvarez-pool=1 -o wide` 查看 Pod；节点心跳 `resources.pod_pool` 中的 `starting`、`idle`、`busy` 表示启动或恢复中、可分配、已接单。评测还需通过带令牌的模型健康检查才会发布地址。
 
@@ -593,7 +641,7 @@ RSI 使用 `eval_set=android_world-eval`、`eval_step_budget=official`、`eval_t
 | `eval_3aae88ba`（4 trial） | 206/388 | 62/97 | **222/387** | **70/97** |
 | `eval_2bc94d26`（95 题，4 trial） | 201/380 | 62/95 | **213/380** | **69/95** |
 
-3 道目标题（FilesDeleteFile / ClockTimerEntry / SystemCopyToClipboard）两次合计 v8 1/18、v15 11/18；其余 94 题没有掉分。当前 `android_world-eval` 共 116 题，按题自动分配 Firecracker 或 Docker Emulator。`eval_2bc94d26` 是四节点代码一致后的历史 95 题基线；前两次评测里 Browser 三题和 ClockStopWatchRunning 的分数受节点间代码不一致影响，不当作模型差异。
+3 道目标题（FilesDeleteFile / ClockTimerEntry / SystemCopyToClipboard）两次合计 v8 1/18、v15 11/18；其余 94 题没有掉分。当前 `android_world-eval` 共 116 题，按题自动分配 Firecracker 或 Emulator。`eval_2bc94d26` 是四节点代码一致后的历史 95 题基线；前两次评测里 Browser 三题和 ClockStopWatchRunning 的分数受节点间代码不一致影响，不当作模型差异。
 
 未训练的 **Qwen3.6-35B-A3B base 基线为 7/84**（`eval_458328d6…`），只作基座参照，不直接计算提升幅度。
 

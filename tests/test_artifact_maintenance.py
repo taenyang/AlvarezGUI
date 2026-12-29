@@ -3,17 +3,18 @@ import json
 import tempfile
 import unittest
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 import psycopg
 from psycopg import sql
 from psycopg.types.json import Jsonb
+from testdb import MIGRATIONS, test_settings
 
 from alvarezgui import artifact_maintenance as maintenance
+from alvarezgui import screenshot_roots
 from alvarezgui.db import connect
-from testdb import MIGRATIONS, test_settings
 
 
 class Storage:
@@ -29,8 +30,8 @@ class Storage:
 
     def add(self, key, *, days=40, payload=b"image"):
         self.objects[key] = {
-            "Key": key, "LastModified": datetime.now(timezone.utc) - timedelta(days=days),
-            "ETag": f'"{uuid.uuid4().hex}"', "payload": payload,
+            "Key": key, "LastModified": datetime.now(UTC) - timedelta(days=days),
+            "ETag": f'"{uuid.uuid4().hex}"', "payload": payload, "Size": len(payload),
         }
         return f"s3://{self.bucket}/{key}"
 
@@ -66,10 +67,11 @@ class Storage:
 
     def head_object(self, *, Bucket, Key):
         assert Bucket == self.bucket
-        return dict(self.objects[Key])
+        return dict(self.objects[Key], ContentLength=len(self.objects[Key]['payload']))
 
-    def delete_object(self, *, Bucket, Key):
+    def delete_object(self, *, Bucket, Key, IfMatch):
         assert Bucket == self.bucket
+        assert IfMatch == self.objects[Key]['ETag']
         self.deleted.append(Key)
         del self.objects[Key]
 
@@ -107,6 +109,10 @@ class MaintenanceTest(unittest.TestCase):
         self.addCleanup(patch.stopall)
         patch.object(maintenance, "connect", self.connection).start()
         patch.object(maintenance.artifacts, "client", return_value=self.storage).start()
+        # Fence tests use synthetic keys and never read deployment archives.
+        self.scan = patch.object(screenshot_roots, 'scan').start()
+        self.scan.return_value.files = 0
+        self.scan.return_value.protects.return_value = False
         with self.connection() as connection:
             connection.execute(sql.SQL("TRUNCATE {} CASCADE").format(
                 sql.SQL(", ").join(map(sql.Identifier, maintenance.REFERENCE_TABLES)),
@@ -230,6 +236,41 @@ class MaintenanceTest(unittest.TestCase):
         self.assertEqual((result["deleted"], result["errors"]), (1, 0))
         self.assertEqual(self.storage.deleted, [orphan])
         self.assertIn("checkpoints/old", self.storage.objects)
+
+    def test_gc_keeps_external_roots_through_rescan_and_conditions_delete(self):
+        folder = 'screenshots/sandbox_task_' + '1' * 32
+        def key(digit):
+            return f'{folder}/{digit * 64}-{digit * 32}.png'
+
+        protected, orphan, late = key('a'), key('b'), key('c')
+        late_uri = self.storage.add(late)
+        self.storage.add(protected)
+        self.storage.add(orphan)
+        self.storage.add('screenshots/migration/legacy.png')
+        roots = screenshot_roots.ExternalRoots(self.storage.bucket)
+        roots.read(io.BytesIO(Path(protected).name.encode()))
+        self.scan.return_value = roots
+        self.storage.after_list = lambda: self.step({'image_uri': late_uri})
+        head = self.storage.head_object
+
+        def whole_seconds(**kwargs):
+            metadata = head(**kwargs)
+            metadata['LastModified'] = metadata['LastModified'].replace(microsecond=0)
+            return metadata
+
+        with patch.object(self.storage, 'head_object', side_effect=whole_seconds):
+            result = maintenance.gc(self.settings, apply=True)
+        self.scan.assert_called_once_with(self.settings)
+        self.assertEqual((result['external'], result['unmanaged'], result['referenced']), (1, 1, 1))
+        self.assertEqual(self.storage.deleted, [orphan])
+
+    def test_gc_unreadable_archive_stops_before_listing_or_deletion(self):
+        self.storage.add('screenshots/orphan')
+        self.scan.side_effect = OSError('archive offline')
+        with patch.object(self.storage, 'get_paginator') as listing, self.assertRaises(OSError):
+            maintenance.gc(self.settings, apply=True)
+        listing.assert_not_called()
+        self.assertFalse(self.storage.deleted)
 
     def test_gc_rechecks_late_reference_and_changed_object(self):
         uri = self.storage.add("screenshots/late-reference")

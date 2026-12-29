@@ -85,13 +85,20 @@ class MigrationContractTest(unittest.TestCase):
                 connection.execute((migrations / migration).read_text())
             connection.execute((migrations / "020_docker_emulator_runtime.sql").read_text())
             self.assertEqual(TaskStore(connection).get_task(created["task_id"])["runtime_backend"], "fake")
-            for backend in ("docker", "docker_emulator", "firecracker"):
+            connection.execute("UPDATE tasks SET runtime_backend='docker_emulator' WHERE task_id=%s", (created["task_id"],))
+            connection.execute("UPDATE episodes SET actual_runtime_backend='docker_emulator' WHERE task_id=%s", (created["task_id"],))
+            for _ in range(2):
+                connection.execute((migrations / "031_emulator_runtime.sql").read_text())
+            task = TaskStore(connection).get_task(created["task_id"])
+            self.assertEqual(task["runtime_backend"], "emulator")
+            self.assertEqual(task["episode"]["actual_runtime_backend"], "emulator")
+            for backend in ("docker", "emulator", "firecracker", "osworld"):
                 connection.execute("UPDATE tasks SET runtime_backend = %s, status = 'QUEUED' WHERE task_id = %s",
                                    (backend, created["task_id"]))
                 connection.execute("UPDATE episodes SET actual_runtime_backend = %s, status = 'QUEUED' WHERE task_id = %s",
                                    (backend, created["task_id"]))
             for table, column in (("tasks", "runtime_backend"), ("episodes", "actual_runtime_backend")):
-                for backend in ("fake", "unknown"):
+                for backend in ("fake", "unknown", "docker_emulator"):
                     with self.assertRaises(psycopg.errors.CheckViolation):
                         with connection.transaction():
                             connection.execute(f"UPDATE {table} SET {column} = %s WHERE task_id = %s",

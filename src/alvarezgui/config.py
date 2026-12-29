@@ -1,10 +1,25 @@
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, Field, SecretStr
+from pydantic import AliasChoices, BeforeValidator, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 MAX_SANDBOXES = 64  # Per runtime node; the real ceiling is the smallest of this, CPU, memory and network.
+
+
+# Pre-031 installations, immutable teacher archives and idempotency keys use the former spelling.
+LEGACY_EMULATOR = "docker_emulator"
+
+
+def canonical_backend(value: Any) -> Any:
+    return "emulator" if value == LEGACY_EMULATOR else value
+
+
+RuntimeBackend = Annotated[Literal["firecracker", "emulator", "osworld"], BeforeValidator(canonical_backend)]
+
+
+def _emulator_env(option: str) -> AliasChoices:
+    return AliasChoices(f"ALVAREZ_EMULATOR_{option}", f"ALVAREZ_DOCKER_EMULATOR_{option}")
 
 
 class Settings(BaseSettings):
@@ -33,9 +48,8 @@ class Settings(BaseSettings):
     minio_host: str = "127.0.0.1"
     minio_port: int = Field(default=19000, ge=1, le=65535)
     minio_bucket: str = "alvarez"
-    runtime_backend: str = Field(
+    runtime_backend: RuntimeBackend = Field(
         default="firecracker",
-        pattern="^(firecracker|docker_emulator|osworld)$",
         validation_alias=AliasChoices("ALVAREZ_RUNTIME_BACKEND", "RUNTIME_BACKEND"),
     )
     server_mode: Literal["all", "control_plane", "worker"] = Field(
@@ -53,36 +67,36 @@ class Settings(BaseSettings):
         default="docker",
         validation_alias=AliasChoices("ALVAREZ_DOCKER_BINARY", "DOCKER_BINARY"),
     )
-    docker_emulator_container: str = Field(
-        default="androidworld-official", validation_alias="ALVAREZ_DOCKER_EMULATOR_CONTAINER"
+    emulator_container: str = Field(
+        default="androidworld-official", validation_alias=_emulator_env("CONTAINER")
     )
-    docker_emulator_url: str = Field(
-        default="http://127.0.0.1:5000", validation_alias="ALVAREZ_DOCKER_EMULATOR_URL"
+    emulator_url: str = Field(
+        default="http://127.0.0.1:5000", validation_alias=_emulator_env("URL")
     )
-    docker_emulator_slots: str = Field(
-        default="", validation_alias="ALVAREZ_DOCKER_EMULATOR_SLOTS"
+    emulator_slots: str = Field(
+        default="", validation_alias=_emulator_env("SLOTS")
     )
-    docker_emulator_grpc_screenshot: bool = Field(
-        default=False, validation_alias="ALVAREZ_DOCKER_EMULATOR_GRPC_SCREENSHOT"
+    emulator_grpc_screenshot: bool = Field(
+        default=False, validation_alias=_emulator_env("GRPC_SCREENSHOT")
     )
-    docker_emulator_golden_reset: bool = Field(
-        default=False, validation_alias="ALVAREZ_DOCKER_EMULATOR_GOLDEN_RESET"
+    emulator_golden_reset: bool = Field(
+        default=False, validation_alias=_emulator_env("GOLDEN_RESET")
     )
-    docker_emulator_template_dir: Path | None = Field(
-        default=None, validation_alias="ALVAREZ_DOCKER_EMULATOR_TEMPLATE_DIR"
+    emulator_template_dir: Path | None = Field(
+        default=None, validation_alias=_emulator_env("TEMPLATE_DIR")
     )
-    docker_emulator_elastic: bool = Field(default=False, validation_alias="ALVAREZ_DOCKER_EMULATOR_ELASTIC")
-    docker_emulator_min_warm: int = Field(
-        default=2, ge=0, le=MAX_SANDBOXES, validation_alias="ALVAREZ_DOCKER_EMULATOR_MIN_WARM"
+    emulator_elastic: bool = Field(default=False, validation_alias=_emulator_env("ELASTIC"))
+    emulator_min_warm: int = Field(
+        default=2, ge=0, le=MAX_SANDBOXES, validation_alias=_emulator_env("MIN_WARM")
     )
-    docker_emulator_max_instances: int = Field(
-        default=16, ge=1, le=MAX_SANDBOXES, validation_alias="ALVAREZ_DOCKER_EMULATOR_MAX_INSTANCES"
+    emulator_max_instances: int = Field(
+        default=16, ge=1, le=MAX_SANDBOXES, validation_alias=_emulator_env("MAX_INSTANCES")
     )
-    docker_emulator_idle_seconds: float = Field(
-        default=300, ge=0, allow_inf_nan=False, validation_alias="ALVAREZ_DOCKER_EMULATOR_IDLE_SECONDS"
+    emulator_idle_seconds: float = Field(
+        default=300, ge=0, allow_inf_nan=False, validation_alias=_emulator_env("IDLE_SECONDS")
     )
-    docker_emulator_start_limit: int = Field(
-        default=4, ge=1, le=MAX_SANDBOXES, validation_alias="ALVAREZ_DOCKER_EMULATOR_START_LIMIT"
+    emulator_start_limit: int = Field(
+        default=4, ge=1, le=MAX_SANDBOXES, validation_alias=_emulator_env("START_LIMIT")
     )
     # osworld: one desktop container per episode, driven over the guest's HTTP server.
     osworld_image: str = Field(default="", validation_alias="ALVAREZ_OSWORLD_IMAGE")
@@ -170,6 +184,9 @@ class Settings(BaseSettings):
     lifecycle_command_ttl_seconds: int = Field(default=300, ge=1, le=3600)
     artifact_retention_days: int = Field(default=30, ge=1, le=3650)
     console_password: SecretStr | None = None
+    mac_api_token: SecretStr | None = Field(
+        default=None, min_length=32, validation_alias="ALVAREZ_MAC_API_TOKEN"
+    )
     phone_api_token: SecretStr | None = Field(
         default=None, min_length=32, validation_alias="ALVAREZ_PHONE_API_TOKEN"
     )
@@ -183,13 +200,13 @@ class Settings(BaseSettings):
     @property
     def scheduler_backend_list(self) -> tuple[str, ...]:
         configured = tuple(
-            backend.strip()
+            canonical_backend(backend.strip())
             for backend in self.scheduler_backends.split(",")
             if backend.strip()
         )
         backends = configured or (self.runtime_backend,)
-        if any(backend not in {"firecracker", "docker_emulator", "osworld"} for backend in backends):
-            raise ValueError("ALVAREZ_SCHEDULER_BACKENDS must contain firecracker, docker_emulator and/or osworld")
+        if any(backend not in {"firecracker", "emulator", "osworld"} for backend in backends):
+            raise ValueError("ALVAREZ_SCHEDULER_BACKENDS must contain firecracker, emulator and/or osworld")
         return tuple(dict.fromkeys(backends))
 
     @property

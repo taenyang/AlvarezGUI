@@ -410,9 +410,17 @@ details summary { color: var(--text-secondary); cursor: pointer; }
 
 /* device lab */
 .device-grid { display: grid; gap: 14px; grid-template-columns: minmax(300px, 420px) minmax(0, 1fr); align-items: start; }
+.device-grid.desktop { grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 1200px) {
+  .device-grid.desktop { grid-template-columns: minmax(0, 1fr) 370px; }
+}
 .device-frame { position: relative; margin-top: 10px; }
 .device-side { display: grid; gap: 14px; }
 .device-side h3 { margin-top: 0; }
+.device-goal { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 8em; overflow: auto; padding: 8px 10px; border-left: 3px solid var(--series-1); background: var(--wash); font-size: 13px; }
+.device-side button[aria-pressed="true"] { color: var(--critical); border-color: currentColor; }
+.device-side .row > .hint { flex: 1 1 140px; overflow-wrap: anywhere; }
+.device-model-actions { flex-wrap: nowrap; max-width: 100%; overflow-x: auto; }
 .device-frame img { display: block; width: 100%; aspect-ratio: auto; background: var(--page-raised); border: 1px solid var(--border); border-radius: 10px; touch-action: none; cursor: crosshair; user-select: none; -webkit-user-select: none; }
 .device-overlay { position: absolute; inset: 0; pointer-events: none; }
 .device-overlay svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }

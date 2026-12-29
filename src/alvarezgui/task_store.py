@@ -9,7 +9,10 @@ from typing import Any
 import psycopg
 from psycopg.types.json import Json
 from pydantic import BaseModel, Field
-from typing import Literal
+
+from alvarezgui import transition as tr, native_tools as nt
+from alvarezgui.config import LEGACY_EMULATOR, RuntimeBackend
+from alvarezgui.policy_output import MAX_HISTORY
 
 CANCELLABLE_STATUSES = ("QUEUED", "ALLOCATING", "RUNNING_ENV", "WAITING_MODEL")
 
@@ -42,7 +45,7 @@ class TaskCreateRequest(BaseModel):
     priority: int = 5
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     seed: int | None = None
-    runtime_backend: Literal["firecracker", "docker_emulator", "osworld"] = "firecracker"
+    runtime_backend: RuntimeBackend = "firecracker"
 
 
 AW_HOME_GROUP = "android-world:home-open-app-v1"
@@ -88,6 +91,8 @@ class TaskStore:
             key: value for key, value in fingerprint_values.items() if key != "runtime_backend"
         }
         accepted_fingerprints = {fingerprint}
+        if request.runtime_backend == "emulator":
+            accepted_fingerprints.add(self._fingerprint(dict(fingerprint_values, runtime_backend=LEGACY_EMULATOR)))
         if request.runtime_backend == "firecracker":
             accepted_fingerprints.add(self._fingerprint(legacy_fingerprint_values))
         task_id = f"task_{uuid.uuid4().hex}"
@@ -198,7 +203,7 @@ class TaskStore:
             JOIN episodes AS e ON e.task_id = t.task_id
             {TASK_SERVICE_JOINS}
             WHERE t.status = 'QUEUED' AND e.status = 'QUEUED'
-              AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')
+              AND t.runtime_backend IN ('firecracker', 'docker', 'emulator', 'osworld')
               AND ((t.run_id IS NULL AND t.eval_id IS NULL) OR ({TASK_ENDPOINT_SQL}) IS NOT NULL)
         """
         params: tuple[Any, ...] = ()
@@ -249,7 +254,7 @@ class TaskStore:
     def count_active(self, runtime_backend: str | None = None) -> int:
         query = (
             "SELECT count(*) AS count FROM tasks "
-            "WHERE runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld') "
+            "WHERE runtime_backend IN ('firecracker', 'docker', 'emulator', 'osworld') "
             "AND status IN ('ALLOCATING', 'RUNNING_ENV', 'WAITING_MODEL')"
         )
         params: tuple[Any, ...] = ()
@@ -279,7 +284,7 @@ class TaskStore:
                     JOIN episodes AS e ON e.task_id = t.task_id
                     WHERE t.status = 'ALLOCATING'
                       AND e.status = 'ALLOCATING'
-                      AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')
+                      AND t.runtime_backend IN ('firecracker', 'docker', 'emulator', 'osworld')
                       AND t.sandbox_id IS NULL
                       AND t.updated_at < CURRENT_TIMESTAMP - (%s * INTERVAL '1 second')
                     FOR UPDATE OF t, e
@@ -387,13 +392,17 @@ class TaskStore:
                 SELECT t.task_id, t.task_type, t.instruction, t.app_image, t.policy_version,
                        t.max_steps, t.current_step, t.status, t.temperature, t.seed,
                        t.eval_id, t.run_id, t.group_id,
-                       (SELECT s.model_output->'memory_after' FROM steps s
-                        WHERE s.episode_id = e.episode_id AND s.step_id = t.current_step - 1) AS memory,
+                       prev.model_output->'memory_after' AS memory,
+                       prev.model_output->>'output_format' AS previous_output_format,
+                       COALESCE(m.metrics->>'output_format', ev.output_format,
+                                r.config->>'output_format') AS output_format,
                        t.runtime_backend, e.episode_id, e.status AS episode_status,
                        e.actual_runtime_backend,
                        {TASK_ENDPOINT_SQL} AS model_endpoint, {TASK_TOKEN_SQL} AS model_token
                 FROM tasks AS t
                 JOIN episodes AS e ON e.task_id = t.task_id
+                LEFT JOIN steps AS prev ON prev.episode_id = e.episode_id AND prev.step_id = t.current_step - 1
+                LEFT JOIN model_versions AS m ON m.version = t.policy_version
                 {TASK_SERVICE_JOINS}
                 WHERE t.task_id = %s AND e.episode_id = %s
                 """,
@@ -421,6 +430,46 @@ class TaskStore:
                 action["foreground"] = following["foreground"]
             history.append(action)
         return history[-limit:]
+
+    def transition_history(
+        self, episode_id: str, current_step: int, output_format: str,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """V6 sees only committed predictions, executed actions and their pre-action images.
+
+        Select the actions and frames together so a gap cannot silently shift a marker onto
+        the wrong screenshot. Foreground packages, UI trees and rewards are never prompt inputs.
+        """
+        if output_format not in nt.VISUAL or type(current_step) is not int or current_step < 0:
+            raise ValueError('invalid V6 history request')
+        if current_step == 0:
+            return [], []
+        start = max(0, current_step - MAX_HISTORY)
+        with self.connection.transaction():
+            rows = self.connection.execute(
+                """SELECT step_id, action, observation->>'image_uri' AS image_uri,
+                          model_output->'transition' AS transition, model_output->>'output_format' AS output_format,
+                          model_output->'invalid' AS invalid, reward->'invalid_action' AS invalid_action, done
+                   FROM steps WHERE episode_id = %s AND step_id >= %s AND step_id < %s
+                   ORDER BY step_id""",
+                (episode_id, start, current_step),
+            ).fetchall()
+        if len(rows) != current_step - start:
+            raise TaskStateConflictError('incomplete V6 episode history')
+        history, images = [], []
+        for step_id, row in enumerate(rows, start):
+            if (row['step_id'] != step_id or row['invalid'] or row['invalid_action'] or row['done']
+                    or row['output_format'] != output_format or not isinstance(row['action'], dict)
+                    or row['action'].get('type') in (None, 'terminate', 'infeasible')):
+                raise TaskStateConflictError('invalid V6 episode history')
+            action = dict(row['action'])
+            action.pop('foreground', None)
+            action['transition'] = tr.validate(row['transition'], first=step_id == 0)
+            history.append(action)
+            if step_id >= current_step - tr.FRAMES:
+                if not isinstance(row['image_uri'], str) or not row['image_uri'].strip():
+                    raise TaskStateConflictError('missing V6 historical screenshot')
+                images.append(row['image_uri'])
+        return history, images
 
     def create_lease(
         self,
@@ -465,7 +514,7 @@ class TaskStore:
                     FROM tasks AS t
                     JOIN episodes AS e ON e.task_id = t.task_id
                     WHERE t.task_id = %s AND e.episode_id = %s
-                      AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')
+                      AND t.runtime_backend IN ('firecracker', 'docker', 'emulator', 'osworld')
                       AND t.status = 'RUNNING_ENV'
                       AND e.status = 'RUNNING_ENV'
                 )
@@ -496,7 +545,7 @@ class TaskStore:
                 FROM sandbox_leases AS l
                 JOIN tasks AS t ON t.task_id = l.task_id
                 WHERE l.lease_id = %s AND l.sandbox_id = %s
-                  AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')
+                  AND t.runtime_backend IN ('firecracker', 'docker', 'emulator', 'osworld')
                   AND expires_at > CURRENT_TIMESTAMP
                 """,
                 (lease_id, sandbox_id),
@@ -512,7 +561,7 @@ class TaskStore:
                 FROM tasks AS t
                 WHERE l.task_id = t.task_id
                   AND l.lease_id = %s AND l.sandbox_id = %s
-                  AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')
+                  AND t.runtime_backend IN ('firecracker', 'docker', 'emulator', 'osworld')
                   AND l.expires_at > CURRENT_TIMESTAMP
                 """,
                 (ttl.total_seconds(), lease_id, sandbox_id),
@@ -552,7 +601,7 @@ class TaskStore:
                     SET status = 'QUEUED', sandbox_id = NULL,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE task_id = %s
-                      AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')
+                      AND runtime_backend IN ('firecracker', 'docker', 'emulator', 'osworld')
                       AND status IN ('ALLOCATING', 'RUNNING_ENV', 'WAITING_MODEL')
                     """,
                     (row["task_id"],),
@@ -563,7 +612,7 @@ class TaskStore:
                     SET status = 'QUEUED', updated_at = CURRENT_TIMESTAMP
                     FROM tasks AS t
                     WHERE e.task_id = t.task_id AND e.task_id = %s AND e.episode_id = %s
-                      AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')
+                      AND t.runtime_backend IN ('firecracker', 'docker', 'emulator', 'osworld')
                       AND e.status IN ('ALLOCATING', 'RUNNING_ENV', 'WAITING_MODEL')
                     """,
                     (row["task_id"], row["episode_id"]),

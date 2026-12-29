@@ -15,14 +15,14 @@ from urllib.request import url2pathname
 
 import redis
 
-from alvarezgui import working_memory as wm
+from alvarezgui import transition as tr, native_tools as nt, working_memory as wm
 from alvarezgui.action import validate_action
 from alvarezgui.artifacts import get as get_artifact, local_file, put_png, remove_local_screenshot
 from alvarezgui.config import MAX_SANDBOXES, Settings
 from alvarezgui.db import connect
 from alvarezgui.model import InferenceRequest, InvalidActionOutputError, ModelService, ModelUnavailableError
 from alvarezgui.model_http import HttpModelService
-from alvarezgui.policy_output import MAX_HISTORY, action_space_for
+from alvarezgui.policy_output import MAX_HISTORY, FORMAT_ACTION_SPACES, action_space_for
 from alvarezgui.node_agent.factory import runtime_from_settings
 from alvarezgui.node_agent.osworld import OsworldRuntime
 from alvarezgui.node_agent.runtime import (
@@ -491,6 +491,10 @@ class Consumer:
                 if result["reward"].get("invalid_action"):
                     # Treat actions refused by the runtime like unparseable output.
                     invalid = f"invalid action-v1 output: {action} is outside the task controls"
+                    if model_output and model_output.get('output_format') in nt.VISUAL:
+                        model_output['invalid'] = True
+                        for key in ('transition', 'app_before', 'app_after', 'memory_update', 'memory_after', *nt.EXTRA):
+                            model_output.pop(key, None)
                 elif (not result['done'] and context.get('task_type') == 'osworld'
                       and context['current_step'] + 1 >= context['max_steps']):
                     # postconfig may mutate the guest. Grade once, before teardown,
@@ -563,6 +567,17 @@ class Consumer:
                 self.runtime.pause(sandbox_id)
             if pause_guest and self.wait_mode == "snapshot_stop":
                 snapshot_id = self.runtime.snapshot(sandbox_id).snapshot_id
+            step = context['current_step']
+            fmt = context.get('output_format') or context.get('previous_output_format')
+            space = action_space_for(context.get('task_type', ''))
+            frames = []
+            if fmt in nt.VISUAL:
+                if FORMAT_ACTION_SPACES[fmt] != space:
+                    raise RuntimeOperationError('V6 policy does not match task action space')
+                history, uris = self._store_call('transition_history', context['episode_id'], step, fmt)
+                frames = [_model_image_uri(uri, self.settings) for uri in uris]
+            else:
+                history = self._store_call('recent_actions', context['episode_id'], MAX_HISTORY)
             request = InferenceRequest(
                 request_id=f"{context['episode_id']}-{context['current_step']}",
                 model_version=context["policy_version"],
@@ -571,13 +586,14 @@ class Consumer:
                     str(observation.get("image_uri", f"memory://{sandbox_id}")),
                     self.settings,
                 ),
-                ui_tree_uri=observation.get("ui_tree_uri"),
-                history=self._store_call("recent_actions", context["episode_id"], MAX_HISTORY),
+                ui_tree_uri=None if fmt in nt.VISUAL else observation.get("ui_tree_uri"),
+                history=history,
+                history_image_uris=frames,
                 memory=context.get("memory") or {},
                 temperature=context.get("temperature") or 0.0,
                 timeout_ms=int(self.settings.model_request_timeout_seconds * 1000),
                 seed=_step_seed(context.get("seed"), context["current_step"]),
-                action_space=action_space_for(context.get("task_type", "")),
+                action_space=space,
                 allow_open_app=home_open_app(context),
                 trace_rollout=bool(context.get('run_id')) and not context.get('eval_id'),
             )
@@ -600,9 +616,31 @@ class Consumer:
             # The snapshot is committed with record_step, never on a rejected
             # proposal or failed execution. Keep it out of device actions.
             payload = dict(response.action)
-            if response.output_format == wm.FORMAT:
+            if fmt in nt.VISUAL and response.output_format != fmt:
+                raise RuntimeOperationError('V6 model returned the wrong output format')
+            if response.output_format in nt.VISUAL:
+                # A bare base can inherit V6 from its peer at first inference. Later steps must
+                # match the committed protocol; never execute a V6 decision without its frames.
+                if (FORMAT_ACTION_SPACES[response.output_format] != space or (step and fmt != response.output_format)
+                        or response.request_id != request.request_id or response.model_version != request.model_version):
+                    raise RuntimeOperationError('unexpected V6 response')
+                prediction = tr.validate(payload.pop('transition', None), first=step == 0)
+                model_output['transition'] = prediction
+                if history:
+                    # These describe the PREVIOUS action from model predictions, not OS state.
+                    model_output['app_before'] = history[-1]['transition']['app']
+                    model_output['app_after'] = prediction['app']
+            if response.output_format in wm.FORMATS:
                 delta = payload.pop('memory_update')
-                model_output.update(memory_update=delta, memory_after=wm.apply(request.memory, delta))
+                if response.output_format in nt.SPACES:
+                    after = wm.apply(request.memory, delta, profile=wm.PATCH, fmt=response.output_format)
+                    nt.check_finish(payload, response.output_format, request.instruction, after)
+                    for key in nt.EXTRA:
+                        if key in payload:
+                            model_output[key] = payload.pop(key)
+                else:
+                    after = wm.apply(request.memory, delta)
+                model_output.update(memory_update=delta, memory_after=after)
             action = validate_action({k: v for k, v in payload.items() if k != "thought"},
                                      request.action_space, allow_open_app=request.allow_open_app)
             if isinstance(thought, str) and thought.strip():

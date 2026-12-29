@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.alvarezgui.macpreview</string>
+  <key>CFBundleExecutable</key><string>AlvarezMac</string>
+  <key>CFBundleName</key><string>Alvarez Mac</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.3.1</string>
+  <key>CFBundleVersion</key><string>6</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSScreenCaptureUsageDescription</key><string>按选择截取单窗口、应用或整个主屏。确认全双工后会持续上传所选范围截图，直到暂停或停止。</string>
+  <key>NSMicrophoneUsageDescription</key><string>在主动开启听写后采集语音，将中文指令转换成文字。</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>使用本机中文语音识别填写任务或在运行中补充指令，不上传音频。</string>
+  <key>NSLocalNetworkUsageDescription</key><string>连接你选定的局域网推理服务，检查模型并提交已确认的窗口截图。</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key><true/>
+    <key>NSExceptionDomains</key>
+    <dict>
+      <key>10.0.0.0/8</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+      <key>172.16.0.0/12</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+      <key>192.168.0.0/16</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict>
+    </dict>
+  </dict>
+</dict></plist>

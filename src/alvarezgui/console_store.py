@@ -14,9 +14,10 @@ import psycopg
 from psycopg.types.json import Json
 from pydantic import BaseModel, Field, model_validator
 
+from alvarezgui.config import LEGACY_EMULATOR, RuntimeBackend
 from alvarezgui.h800_pool import POOL_KEYS
 from alvarezgui.node_agent.android_tasks import default_instruction
-from alvarezgui.policy_output import invalid_policy_output
+from alvarezgui.policy_output import OutputFormat, invalid_policy_output
 from alvarezgui.registry import ADAPTER_SQL, RegistryStore, TaskSpec, VersionNotFoundError
 from alvarezgui.task_store import AW_HOME_GROUP, IdempotencyConflictError, TaskCreateRequest, TaskStore
 
@@ -94,13 +95,13 @@ class EvaluationRequest(BaseModel):
     step_budget: Literal["fixed", "official"] = "fixed"
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     seed: int = 0
-    runtime_backend: Literal["auto", "firecracker", "docker_emulator", "osworld"] = "auto"
+    runtime_backend: Literal["auto"] | RuntimeBackend = "auto"
     # The H800 launcher deploys the models for this evaluation; older evaluations may record "4090".
     accelerator: Literal["h800"] = "h800"
     # None: each model serves the format it was trained on (a base model defaults to action-v1).
     # Set it to collect trajectories in thought-action-v1, which a base model learns from the prompt;
     # a fine-tuned checkpoint rejects a format other than its own.
-    output_format: Literal["action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1", "thought-memory-action-v2"] | None = None
+    output_format: OutputFormat | None = None
     run_id: str | None = None
 
     def backend_for(self, spec: TaskSpec) -> str:
@@ -126,7 +127,7 @@ class EvaluationRequest(BaseModel):
         if any(spec.task_type == "osworld" for spec in self.tasks):
             from alvarezgui.node_agent.osworld_tasks import DRIVE_TASKS, drive_settings_dir
 
-            if self.output_format == 'thought-memory-action-v2':
+            if self.output_format in ('thought-memory-action-v2', 'android-transition-v6', 'android-tool-v7'):
                 raise ValueError('memory protocol is Android only')
             if any(spec.task_type != "osworld" for spec in self.tasks):
                 raise ValueError("OSWorld and Android require separate model action protocols")
@@ -134,6 +135,8 @@ class EvaluationRequest(BaseModel):
             if any(spec.app_image.removeprefix("osworld:") in DRIVE_TASKS for spec in self.tasks):
                 if drive_settings_dir() is None:
                     raise ValueError("OSWorld 题集包含 Google Drive 任务，请先配置专用测试账号；初始化可能删除云端文件")
+        elif self.output_format in ('desktop-thought-memory-action-v2', 'desktop-transition-v6', 'desktop-tool-v7'):
+            raise ValueError('desktop memory requires OSWorld tasks')
         elif self.runtime_backend == "osworld" and not self.run_id:
             raise ValueError("osworld runtime requires OSWorld tasks")
         for spec in self.tasks:
@@ -359,7 +362,7 @@ class ConsoleStore:
                        (SELECT count(*) FROM sandbox_leases l
                         JOIN tasks t ON t.task_id = l.task_id
                         WHERE l.node_id = n.node_id
-                          AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')
+                          AND t.runtime_backend IN ('firecracker', 'docker', 'emulator', 'osworld')
                           AND l.expires_at > CURRENT_TIMESTAMP) AS active_sandboxes
                 FROM nodes AS n ORDER BY n.role DESC, n.node_id
                 """
@@ -382,7 +385,7 @@ class ConsoleStore:
                 JOIN episodes AS e ON e.task_id = t.task_id
                 LEFT JOIN sandbox_leases AS l ON l.task_id = t.task_id
                 WHERE t.sandbox_id IS NOT NULL
-                  AND t.runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')
+                  AND t.runtime_backend IN ('firecracker', 'docker', 'emulator', 'osworld')
                 ORDER BY t.started_at NULLS LAST
                 """
             ).fetchall()
@@ -478,6 +481,8 @@ class ConsoleStore:
         # Replays of requests made before later fields existed: runtime_backend (then always firecracker),
         # and accelerator (then defaulting to 4090, which was left out of the fingerprint).
         variants = [fingerprint_values]
+        if fingerprint_values["runtime_backend"] == "emulator":
+            variants.append(dict(fingerprint_values, runtime_backend=LEGACY_EMULATOR))
         if fingerprint_values["runtime_backend"] == "firecracker":
             legacy = {key: value for key, value in fingerprint_values.items() if key != "runtime_backend"}
             variants.append(legacy)
@@ -574,7 +579,7 @@ class ConsoleStore:
             rows = self.connection.execute(
                 f"""
                 SELECT ev.eval_id, ev.name, ev.run_id, ev.model_versions, ev.task_set, ev.trials_per_task,
-                       ev.step_budget, ev.temperature, ev.created_at, ev.accelerator,
+                       ev.step_budget, ev.max_steps, ev.seeds, ev.temperature, ev.created_at, ev.accelerator,
                        (ev.model_endpoint IS NOT NULL
                         OR cardinality({READY_MODELS_SQL}) = jsonb_array_length(ev.model_versions)) AS model_ready,
                        {READY_MODELS_SQL} AS ready_models,

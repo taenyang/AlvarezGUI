@@ -3,7 +3,7 @@
 **Sandbox 是一次交互独占的设备环境**。它可能是 Android microVM、官方 Android Emulator 的一个槽位，或 Docker 内的 Ubuntu/QEMU 桌面。`sandbox_id` 是这次使用的标识，不等于容器名、物理主机、模型 Pod 或可跨进程恢复的设备句柄。
 
 - [选后端](#选后端) · [节点配置](#节点配置) · [任务与租约](#任务与租约) · [生命周期接口](#生命周期接口)
-- [Firecracker](#firecracker) · [Docker Emulator](#docker-emulator) · [OSWorld](#osworld)
+- [Firecracker](#firecracker) · [Emulator](#emulator) · [OSWorld](#osworld)
 - [手动交互与教师录制](#手动交互与教师录制) · [验收与排障](#验收与排障)
 
 本文讲节点共用的契约和 Android 设备池。首次安装先完成 [控制面与存储初始化](../README.md#快速开始)。[Firecracker](#firecracker) 一节介绍节点配置与模板预检，[OSWorld 专题](osworld.md) 说明桌面配置、判分和差分测试。
@@ -13,7 +13,7 @@
 | `runtime_backend` | 对象与资源 | 任务范围 | 模型等待时 | 中途快照 |
 |---|---|---|---|---|
 | `firecracker` | 每次一台 KVM microVM；2 vCPU、2 GiB，独立 COW 盘与网络命名空间 | Android fixtures，95 道操作题 + 7 道 no-op | 暂停，回复后恢复 | 支持 `snapshot_stop` / `restore` |
-| `docker_emulator` | 官方 Emulator 容器，静态或弹性槽位，一槽一题 | 14 道依赖虚拟相机、SMS、无线电或指定 App 的题 | 暂停当前设备，不释放槽位 | 不支持；Golden Reset 只还原干净起点 |
+| `emulator` | 官方 Emulator 容器，静态或弹性槽位，一槽一题 | 14 道依赖虚拟相机、SMS、无线电或指定 App 的题 | 暂停当前设备，不释放槽位 | 不支持；Golden Reset 只还原干净起点 |
 | `osworld` | 每题独立容器和 Ubuntu 虚拟机；默认 4 CPU、4g 内存 | `osworld:<domain>/<example_id>` | Reference 评测不暂停；Fast 队列任务暂停 | 不支持；QEMU 模板仅加速新建 |
 
 上表指队列 Worker 的默认推理路径。`auto` 只用于评测请求；`mixed` 只用于跨后端的评测汇总。旧的 `docker`（Redroid）和 `fake` 不能作为节点后端，`fake_policy` 也不会虚拟出一台设备。Emulator 和 OSWorld 在节点表中同属 `docker` 角色，但不能互借容量。
@@ -23,7 +23,7 @@
 | 手动评测、训练后评测 | `EvaluationRequest.backend_for` 逐题决定；指定不匹配的手动评测后端会被拒绝 | 是 |
 | 独立 `POST /api/v1/tasks` | 调用方选择一个实际后端，默认 Firecracker | 是 |
 | 在线 RL rollout | 训练 run 固定一个后端；训练池需与之匹配 | 是 |
-| Device Lab | 请求到达的服务进程持有的 Runtime | 否，本地会话 |
+| Device Lab | 手机默认 Emulator，可选 Firecracker；电脑 OSWorld | 否，本地会话 |
 | RSI 录制 | `runtime_for_task`；本机 Firecracker 或同机弹性池的教师连接 | 否，不产生普通评测租约 |
 
 AndroidWorld 的 `app_image` 是任务标识，不是要拉取的 Docker 镜像。比如 `android_world:ExpenseDeleteSingle:1000000` 走 Firecracker，而 `android_world:OpenAppTaskEval:1000000` 走 Emulator（这道题需要相机）。不要从名字猜路由，尤其是 `Verify` 和无线开关题。可在干净的项目环境离线查看：
@@ -38,7 +38,7 @@ print('Emulator:', sorted(DOCKER_TASKS))
 PY
 ```
 
-正式评测预期 `firecracker=102`、`docker_emulator=14`。平台为正式评测固定题面 seed `1000000`；`seed=0` 和后续 trial 编号控制采样重跑，两者不能混用。详见 [README 评测口径](../README.md#评测口径)。
+正式评测预期 `firecracker=102`、`emulator=14`。平台为正式评测固定题面 seed `1000000`；`seed=0` 和后续 trial 编号控制采样重跑，两者不能混用。详见 [README 评测口径](../README.md#评测口径)。
 
 ## 节点配置
 
@@ -47,7 +47,7 @@ PY
 | 配置 | 默认 / 约束 | 说明 |
 |---|---|---|
 | `ALVAREZ_SERVER_MODE` | 代码默认 `all` | `all` 兼任 Scheduler 与一个本地 Worker；`control_plane` 不建 Runtime；`worker` 不启动 Scheduler，仍运行 HTTP 服务 |
-| `ALVAREZ_SCHEDULER_BACKENDS` | 空时仅本进程 backend | 控制面可设 `firecracker,docker_emulator,osworld`，按逗号分隔 |
+| `ALVAREZ_SCHEDULER_BACKENDS` | 空时仅本进程 backend | 控制面可设 `firecracker,emulator,osworld`，按逗号分隔 |
 | `ALVAREZ_RUNTIME_BACKEND` | 旧别名 `RUNTIME_BACKEND`，默认 `firecracker` | 一个进程一种，避免两种名字写冲突值 |
 | `NODE_ID`、`NODE_ADDRESS` | `node-local`、空 | 全平台唯一、稳定的 Worker 标识和展示地址；同一台主机上不同 Worker 也必须区分 |
 | `ALVAREZ_DATA_DIR` | `./var` | 节点本地状态与截图暂存。生产运行资产放 `/home`；Firecracker 的 `MICROVM_STATE_DIR` 等路径需要另配 |
@@ -153,7 +153,7 @@ FIRECRACKER_TEMPLATE_ENABLED=true
 ALVAREZ_FIRECRACKER_ACTION_SETTLE_SECONDS=0.5
 ```
 
-Firecracker 的 AndroidWorld 任务在成功发送输入后默认等 500 ms，再返回给调用方，避免下一帧仍显示操作前的界面。`wait` 只等指定时长，`terminate` 直接判分。该配置单位为秒，范围 0–5，设为 0 可关闭；不影响内置冒烟任务或 Docker Emulator。修改后重启对应 Worker，并保持评测节点配置一致。
+Firecracker 的 AndroidWorld 任务在成功发送输入后默认等 500 ms，再返回给调用方，避免下一帧仍显示操作前的界面。`wait` 只等指定时长，`terminate` 直接判分。该配置单位为秒，范围 0–5，设为 0 可关闭；不影响内置冒烟任务或 Emulator。修改后重启对应 Worker，并保持评测节点配置一致。
 
 默认地址池 `192.168.100.0/24` 每台使用一个 `/30`，末段保留给构建器，不能和内部 `192.168.250.0/30` 或主机其他路由冲突。更改 `FIXTURE_PORT` 时同步修改 `SHOPPING_FIXTURE_URL` 的端口。Device Lab APK 还要求本节点的 `CONSOLE_PORT` 可由 veth 侧访问；仅回环监听的控制台不满足。仅在受限网络开放所需服务。
 
@@ -168,43 +168,43 @@ Firecracker 的 AndroidWorld 任务在成功发送输入后默认等 500 ms，�
 
 预检直接终止，验证初始化、截图与判分可达，预期 `stage=passed` 通常意味着**初始得 0 分**，不是模型成功。模板不存在或 ID 不匹配就冷启动；加载阶段失败则清理、冷启一次并在本进程跳过坏模板。镜像和模板不要原地覆盖。变更前先排空节点，回滚时恢复原配置和对应的不可变镜像。
 
-## Docker Emulator
+## Emulator
 
 需要 Docker、KVM、官方 AndroidWorld 任务服务镜像、配套 Python `android_world` 注册表以及 Pillow。用隔离的虚拟 Android 设备，不能套用物理手机。以下三种配置选一种：已有普通静态槽位、绑定 Golden 的静态槽位、基于 COW Golden 的弹性池。**设备题 RSI 借用只支持第三种**。
 
 ### 静态槽位
 
-14 道 Camera/SMS/无线电题使用独立的 Docker Emulator Worker。下面以单个 Worker 管理两个实例为例：
+14 道 Camera/SMS/无线电题使用独立的 Emulator Worker。下面以单个 Worker 管理两个实例为例：
 
 ```dotenv
 ALVAREZ_SERVER_MODE=worker
-ALVAREZ_RUNTIME_BACKEND=docker_emulator
+ALVAREZ_RUNTIME_BACKEND=emulator
 NODE_ID=node-emulator-example
 MODEL_BACKEND=http
 CONSOLE_PORT=8601
 FIXTURE_PORT=18091
-ALVAREZ_DOCKER_EMULATOR_SLOTS=androidworld-official=http://127.0.0.1:5000,androidworld-official-2=http://127.0.0.1:5001
+ALVAREZ_EMULATOR_SLOTS=androidworld-official=http://127.0.0.1:5000,androidworld-official-2=http://127.0.0.1:5001
 SANDBOX_CAPACITY=2
 ```
 
-主控制面 8600 配置 `ALVAREZ_SCHEDULER_BACKENDS=firecracker,docker_emulator,osworld` 并作为唯一控制台，8601 为 Worker 的 HTTP 入口。每台主机只运行一个 pool worker，由它管理多个 Emulator slot；单实例可省略 `ALVAREZ_DOCKER_EMULATOR_SLOTS`，继续使用 `ALVAREZ_DOCKER_EMULATOR_CONTAINER/URL`。控制台 capacity 可在 1 到实际 slot 数之间调整。`create()` 分配空闲 slot、`destroy()` teardown 后释放，模型推理只 pause/resume 当前 sandbox 的容器。该 backend 复用已配置的官方容器，不负责构建镜像；IPv6 网络、UIAUTOMATOR 和 SMS role 的配置记录见 `WORKLOG.md` 12-10。
+主控制面 8600 配置 `ALVAREZ_SCHEDULER_BACKENDS=firecracker,emulator,osworld` 并作为唯一控制台，8601 为 Worker 的 HTTP 入口。每台主机只运行一个 pool worker，由它管理多个 Emulator slot；单实例可省略 `ALVAREZ_EMULATOR_SLOTS`，继续使用 `ALVAREZ_EMULATOR_CONTAINER/URL`。控制台 capacity 可在 1 到实际 slot 数之间调整。`create()` 分配空闲 slot、`destroy()` teardown 后释放，模型推理只 pause/resume 当前 sandbox 的容器。该 backend 复用已配置的官方容器，不负责构建镜像；IPv6 网络、UIAUTOMATOR 和 SMS role 的配置记录见 `WORKLOG.md` 12-10。
 
 Emulator 总并发为各可用 Worker 的有效容量之和。Scheduler 按节点实际 backend 过滤容量，OSWorld 槽位不会计入 Emulator。扩容先增加容器/AVD/slot，再把该主机 capacity 调到不超过 slot 数。多机部署要求每台主机有 KVM、独立代码/数据目录和唯一 `NODE_ID`，共享 PostgreSQL/Redis/MinIO。
 
 ### 截图、反馈与判分
 
-`ALVAREZ_DOCKER_EMULATOR_GRPC_SCREENSHOT=true` 可选用 Emulator 原生 PNG 截图（默认关闭）。宿主机 Worker 必须能访问容器唯一的 Docker bridge IPv4，需安装 AndroidEnv 的 gRPC 客户端。无需发布未鉴权的 8554 端口；仅在可信隔离网络中使用。初始画面以及 Home / Back 后会先丢弃一张 ADB 过渡帧，再取 gRPC 截图，因此首步和切屏可能更慢。启动失败、超时或帧格式错误时本次 episode 改回 ADB；动作和官方判分通道不变。槽位分配检查 HTTP 和 ADB 开机状态，任务初始化检查实际截图尺寸。清理失败的槽位冷却后必须先重试清理，再接收新题；记录仅在当前 Worker 进程内有效。
+`ALVAREZ_EMULATOR_GRPC_SCREENSHOT=true` 可选用 Emulator 原生 PNG 截图（默认关闭）。宿主机 Worker 必须能访问容器唯一的 Docker bridge IPv4，需安装 AndroidEnv 的 gRPC 客户端。无需发布未鉴权的 8554 端口；仅在可信隔离网络中使用。初始画面以及 Home / Back 后会先丢弃一张 ADB 过渡帧，再取 gRPC 截图，因此首步和切屏可能更慢。启动失败、超时或帧格式错误时本次 episode 改回 ADB；动作和官方判分通道不变。槽位分配检查 HTTP 和 ADB 开机状态，任务初始化检查实际截图尺寸。清理失败的槽位冷却后必须先重试清理，再接收新题；记录仅在当前 Worker 进程内有效。
 
-**隔离压测**：用 `scripts/bench_docker_emulator.py` 指定独立的已配置实验容器，不能和 Worker 共用。容器创建时加 `--label alvarez.experiment=docker-emulator-pilot` 并将 5000 仅映射到宿主机回环地址。脚本会变更测试设备状态，结束后暂停容器。以下两次分别对同一组实例跑 ADB 和 gRPC，后者一旦降级即报错：
+**隔离压测**：用 `scripts/bench_emulator.py` 指定独立的已配置实验容器，不能和 Worker 共用。容器创建时加 `--label alvarez.experiment=docker-emulator-pilot` 并将 5000 仅映射到宿主机回环地址。脚本会变更测试设备状态，结束后暂停容器。以下两次分别对同一组实例跑 ADB 和 gRPC，后者一旦降级即报错：
 
 ```bash
-.venv/bin/python scripts/bench_docker_emulator.py --transport adb --steps 10 bench-1 bench-2
-.venv/bin/python scripts/bench_docker_emulator.py --transport grpc --steps 10 bench-1 bench-2
+.venv/bin/python scripts/bench_emulator.py --transport adb --steps 10 bench-1 bench-2
+.venv/bin/python scripts/bench_emulator.py --transport grpc --steps 10 bench-1 bench-2
 ```
 
 默认用 `SimpleSmsSend` 的空列表点击，不发短信。`step` 包含截图、前台包名、暂停、恢复和点击，不含模型、数据库、截图上传或启动/判分。`capture` 还包括首帧和结束截图，以及未被其他工作抵消的动作后等待。`episode_batch_cpu_s` 是整批容器 CPU 秒（包含初始化、判分、清理）；`paused_pss_mib` 是各容器暂停后的进程 PSS。此基准只测环境，不能当作模型成绩。
 
-**动作反馈与判分**：Docker Emulator 的 AndroidWorld 任务在动作返回后按剩余时间等待，再取下一张 ADB 或 gRPC 截图。普通输入 300 ms，滑动 450 ms，Home/Back 1250 ms；上次观测前台为设置、System UI 或无前台包时，点击/长按等待 2 秒（通知栏可能没有前台包）。相机前台点击/长按后，若很快 `terminate`，会等到相机累计有 9 秒运行时间再调用一次官方判分。已用的截图、显式 `wait`、数据持久化时间计入等待，设备暂停时间不计入。该策略不检查任务答案，不轮询得分，也不保证所有设备在时限内完成保存。
+**动作反馈与判分**：Emulator 的 AndroidWorld 任务在动作返回后按剩余时间等待，再取下一张 ADB 或 gRPC 截图。普通输入 300 ms，滑动 450 ms，Home/Back 1250 ms；上次观测前台为设置、System UI 或无前台包时，点击/长按等待 2 秒（通知栏可能没有前台包）。相机前台点击/长按后，若很快 `terminate`，会等到相机累计有 9 秒运行时间再调用一次官方判分。已用的截图、显式 `wait`、数据持久化时间计入等待，设备暂停时间不计入。该策略不检查任务答案，不轮询得分，也不保证所有设备在时限内完成保存。
 
 Camera2 初始启动还需确认快门控件已启用且可点击（最多 3 次 UI 层级检查，单次不超过 15 秒，总预算为 30 秒和 Runtime API 超时中较小者）。日志按 sandbox 记录控件读取失败类型、重试次数和首帧绘制耗时，不记录 XML 内容。首帧按控件边界检查 API 33 快门图标是否实际绘制（需 Pillow），未出现时只重取截图，最多 3 帧；不重放动作，不检查相册，仍未就绪则报环境错误。官方任务服务器每次请求使用独立连接，避免复用设备冻结前的空闲连接；即使是 GET，断连后也不自动重放有副作用的任务请求。
 
@@ -230,7 +230,7 @@ Camera2 初始启动还需确认快门控件已启用且可点击（最多 3 次
 
 转换通过镜像内的 `qemu-img convert -l alvarez_clean_v1` 导出与内存快照同时刻的用户盘，不能直接用退出时的磁盘顶层。模板以只读方式挂载，容器创建私有 QCOW2 写层和同名内部快照，独立复制含虚拟机状态的 cache 盘、加密盘和配置。共用 `ram.bin` **文件**，不代表 Guest RAM 共享。不要加 Emulator `-read-only`：37.3.10 实测该模式禁止运行中的 `snapshot load`。
 
-`ALVAREZ_DOCKER_EMULATOR_TEMPLATE_DIR` 可指定与专用槽位挂载一致的本机模板绝对路径，配合 `ALVAREZ_DOCKER_EMULATOR_GOLDEN_RESET=true` 在 Worker 启动时后台预读一次。未配置或预读失败不阻塞 Worker，预读不改变槽位实际挂载。
+`ALVAREZ_EMULATOR_TEMPLATE_DIR` 可指定与专用槽位挂载一致的本机模板绝对路径，配合 `ALVAREZ_EMULATOR_GOLDEN_RESET=true` 在 Worker 启动时后台预读一次。未配置或预读失败不阻塞 Worker，预读不改变槽位实际挂载。
 
 隔离混合压测只创建和回收自己的容器，不使用线上槽位。报告路径必须不存在，记录每轮分阶段耗时、暂停后进程 PSS、私有 AVD 用量、容器 CPU 和写入隔离检查。每步为截图、暂停恢复、滑动，不含模型和上传。`ready` 是整批容器到 HTTP 就绪时间，`prepare_s` 包括另一次每题快照恢复和初始化；终止只验证判分链路，不代表模型成绩。
 
@@ -241,7 +241,7 @@ Camera2 初始启动还需确认快门控件已启用且可点击（最多 3 次
 
 构建时先让官方服务安装配置应用，设置短信角色，保存 `alvarez_clean_v1`，正常关闭模拟器后导出完整 AVD。全新容器使用固定镜像 ID，启动时加载快照、核对内核启动 ID，跳过重复安装。验证两次恢复、临时文件回滚和首帧尺寸后才发布。创建槽位时也会执行验证，成功后暂停待用，不修改 Worker 配置或注册节点。
 
-将**专用 Worker** 的 `ALVAREZ_DOCKER_EMULATOR_SLOTS` 设为脚本输出的 `aw-golden-1=http://127.0.0.1:5100`，`SANDBOX_CAPACITY=1`，`ALVAREZ_DOCKER_EMULATOR_GOLDEN_RESET=true`。每次 `create()` 都先恢复并核对快照名、启动 ID、磁盘标记、开机状态和默认 SMS 应用。恢复失败或上次清理状态不明时，只对标签和回环端口匹配的专用容器尝试一次重启，从模板重建私有盘和官方服务；再次失败隔离，不带脏状态接题。每步推理仍用 pause/resume，不支持任意步骤快照。回滚时先排空任务，恢复旧槽位列表、容量并关闭开关，再重启该 Worker。
+将**专用 Worker** 的 `ALVAREZ_EMULATOR_SLOTS` 设为脚本输出的 `aw-golden-1=http://127.0.0.1:5100`，`SANDBOX_CAPACITY=1`，`ALVAREZ_EMULATOR_GOLDEN_RESET=true`。每次 `create()` 都先恢复并核对快照名、启动 ID、磁盘标记、开机状态和默认 SMS 应用。恢复失败或上次清理状态不明时，只对标签和回环端口匹配的专用容器尝试一次重启，从模板重建私有盘和官方服务；再次失败隔离，不带脏状态接题。每步推理仍用 pause/resume，不支持任意步骤快照。回滚时先排空任务，恢复旧槽位列表、容量并关闭开关，再重启该 Worker。
 
 ### 弹性 Emulator 设备池（可选，默认关闭）
 
@@ -249,19 +249,19 @@ Camera2 初始启动还需确认快门控件已启用且可点击（最多 3 次
 
 ```dotenv
 ALVAREZ_SERVER_MODE=worker
-ALVAREZ_RUNTIME_BACKEND=docker_emulator
+ALVAREZ_RUNTIME_BACKEND=emulator
 NODE_ID=emulator-elastic-example
 CONSOLE_PORT=8601
 FIXTURE_PORT=18091
 MODEL_BACKEND=http
-ALVAREZ_DOCKER_EMULATOR_SLOTS=
-ALVAREZ_DOCKER_EMULATOR_ELASTIC=true
-ALVAREZ_DOCKER_EMULATOR_GOLDEN_RESET=true
-ALVAREZ_DOCKER_EMULATOR_TEMPLATE_DIR=/home/github/AlvarezGUI/var/golden-avd-cow-v1
-ALVAREZ_DOCKER_EMULATOR_MIN_WARM=2
-ALVAREZ_DOCKER_EMULATOR_MAX_INSTANCES=16
-ALVAREZ_DOCKER_EMULATOR_IDLE_SECONDS=300
-ALVAREZ_DOCKER_EMULATOR_START_LIMIT=4
+ALVAREZ_EMULATOR_SLOTS=
+ALVAREZ_EMULATOR_ELASTIC=true
+ALVAREZ_EMULATOR_GOLDEN_RESET=true
+ALVAREZ_EMULATOR_TEMPLATE_DIR=/home/github/AlvarezGUI/var/golden-avd-cow-v1
+ALVAREZ_EMULATOR_MIN_WARM=2
+ALVAREZ_EMULATOR_MAX_INSTANCES=16
+ALVAREZ_EMULATOR_IDLE_SECONDS=300
+ALVAREZ_EMULATOR_START_LIMIT=4
 SANDBOX_CAPACITY=8
 ```
 
@@ -271,7 +271,7 @@ SANDBOX_CAPACITY=8
 
 弹性模式下，推理暂停先执行 `adb emu avd stop` 再冻结容器；恢复时先解冻，再执行 `adb emu avd start`。这是暂停与继续同一个 Guest，不是重新加载快照。取消时也先恢复再清理；暂停或恢复失败的实例直接淘汰，不重放动作。空闲热备只冻结容器。故障重启后重新查询该容器的回环端口并校验 Golden 身份，避免访问旧端口。
 
-资源总览 → 节点 → 展开 `docker_emulator` 可查看各弹性池上次心跳的容量条。在用包含初始化和等待推理的设备，不等同于右侧有数据库租约的 Sandbox 数量；等待分配的请求不占容量。控制台新限额与上报值不同会提示待确认，缩容期间在用数量可以暂时超过限额。失联节点显示灰色历史数据，不代表实时可用容量。
+资源总览 → 节点 → 展开 `emulator` 可查看各弹性池上次心跳的容量条。在用包含初始化和等待推理的设备，不等同于右侧有数据库租约的 Sandbox 数量；等待分配的请求不占容量。控制台新限额与上报值不同会提示待确认，缩容期间在用数量可以暂时超过限额。失联节点显示灰色历史数据，不代表实时可用容量。
 
 可用以下命令单独验证弹性管理器的持续复用，不启动平台服务、不注册 Worker。测试先按启动限流填满容量，再固定同一批容器反复执行任务，遇到实例替换、跨题标记污染或清理错误即停止。此处 `ready` 包括冻结，`prepare_s` 包含分配、快照恢复和任务初始化。报告文件必须不存在。
 
@@ -328,7 +328,13 @@ ALVAREZ_OSWORLD_EVAL_TIMING=reference
 
 ## 手动交互与教师录制
 
-- **Device Lab** 调用 `/api/v1/devices` 创建进程内会话，在 `/api/v1/devices/{sandbox_id}` 后加 `/screen` 取画面、`/action` 操作、`/agent` 启动模型、`/destroy` 销毁。自由模式不提供任务判分。当前进程没有 Runtime 时创建返回 409。会话上限 4 不代表额外预留了 4 个槽位。手动示范可以通过 `POST /api/v1/devices/{sandbox_id}/recording` 保存，`GET /api/v1/device-recordings` 列出已落盘的示范。
+- **Device Lab** 调用 `/api/v1/devices` 创建进程内会话，在 `/api/v1/devices/{sandbox_id}` 后加 `/screen` 取画面、`/action` 操作、`/agent` 启动模型、`/destroy` 销毁。自由模式不提供任务判分。当前进程没有 Runtime 时创建返回 409。会话上限 4 不代表额外预留了 4 个槽位。
+- **全双工指令**：手机和电脑的 Console 模型运行时，可在指令框继续输入，点击「发送指令」或按 Ctrl / ⌘ + Enter。「追加要求」保留当前目标和上下文；「更换目标」从当前画面重新规划，不再使用上一目标的动作和工作记忆。两者都保留执行记录和剩余步数。未下发的过期推理结果会被丢弃，已下发的设备动作不可撤回。手机 APK Agent 运行中不支持追加。接口 `POST /api/v1/devices/{sandbox_id}/agent/instruction` 接收 `instruction`、`mode`（`append` / `replace`）与 `version`（当前 `instruction_version`），版本过期返回 409。`GET /api/v1/devices/{sandbox_id}/agent/events` 通过 SSE 推送状态和画面版本，断线回退到轮询。
+- **语音输入**：通过 HTTPS 或 localhost 访问，使用支持 Web Speech API 的浏览器并允许麦克风。点击「语音输入」开始中文听写，点击「停止听写」后可编辑，再手动发送。平台只接收提交的文字，不接收音频；浏览器可能使用在线语音识别服务，请勿口述敏感信息。离开设备页即停止听写。
+- **教师轨迹**：手机和电脑都可录制。在「模型操作」填写示范指令，不启动模型，手动操作后依次点击「完成任务」「保存教师轨迹」。选择「读取并重放轨迹」会在当前设备依次执行操作，不会恢复初始画面。只有纯手动记录可保存，动作前截图和指令随轨迹保存。手机仍用 `teacher-console`，电脑用 `teacher-console-desktop`（`desktop-action-v1`），两者互不混用。通过 `POST /api/v1/devices/{sandbox_id}/recording` 保存，`GET /api/v1/devices/{sandbox_id}/recordings` 列出当前设备类型的示范，追加 `/{episode}` 获取动作。旧 `GET /api/v1/device-recordings` 仅列出手机记录。
+- **启动一台手机** 默认使用 `emulator`，也可选 `firecracker`（手机 APK Agent 需要）。手机和电脑启动表单均固定为自由模式，不预填指令；启动成功后在「模型操作」中输入指令，点击「让模型操作」。主控制台从本进程配置或 `${ALVAREZ_DATA_DIR}/emulator.env` 读取弹性池与 Golden AVD 模板设置；仅共享只读模板，按需创建实测专属实例，不占用评测或教师槽位，不保留热备。模板缺失时明确报错，不自动改用其他后端。
+- **启动一台电脑** 在「真机实测」展开，直接进入 Ubuntu 自由桌面。创建时传 `runtime_backend: "osworld"`。鼠标点击、拖动、右键和 Shift + 点击（双击）操作桌面，快捷键输入如 `ctrl+s` 后按回车。关闭网页不会释放资源，用完请销毁。
+- OSWorld 节点直接用本地 Runtime；手机节点按需创建独立桌面 Runtime，使用平台的 `ALVAREZ_OSWORLD_*` 配置，镜像未配齐时读取 `${ALVAREZ_DATA_DIR}/osworld.env`。需有本机 Docker、KVM 和镜像。桌面容器使用独立归属标记，回环端口从 `ALVAREZ_OSWORLD_PORT_BASE + 3 × 64` 起（默认 15192–15203），不要与其他服务重叠。手机和电脑共用 4 个会话名额。
 - **RSI 普通题** 在控制机本地创建 Firecracker，需有镜像、网络、上游依赖和创建权限。控制机只有 `control_plane` 服务不等于机器具备录制条件。
 - **RSI 设备题** 通过 `${ALVAREZ_DATA_DIR}/rsi-emulator.sock`（0600）向同机弹性 Worker 借设备。一个连接独占一个 sandbox，最多 2 个教师连接；仅允许指定设备题和合规训练 seed。普通消费者排队时优先，教师准入等待上限 45 秒，连接空闲 900 秒或断开时销毁。不能通过另一个节点的普通任务 API 代替。教师观察时暂停，执行前恢复核对画面；[截图绑定与重试](rsi.md#3-并发录制与重试) 不改变官方判分。
 

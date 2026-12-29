@@ -1,6 +1,129 @@
 # RSI 迭代操作手册
 
-RSI 用已完成的 AndroidWorld 评测找出底座模型反复做错的题，再换训练 seed 录制示范，按原始示范做一轮增量 [SFT](sft.md)。新模型和底座在同一请求中重跑正式题集，只有通过验收才替换下一轮底座。它不直接训练评测轨迹，也不是在线 RL。
+AndroidWorld RSI 用已完成的评测找出底座模型反复做错的题，再换训练 seed 录制示范，按原始示范做一轮增量 [SFT](sft.md)。新模型和底座在同一请求中重跑正式题集，只有通过验收才替换下一轮底座。它不直接训练评测轨迹，也不是在线 RL。OSWorld 使用独立的固定题面流程，不能套用 Android 的 trial 或换 seed 规则。
+
+## OSWorld V5 补录与独立 50 条接管
+
+主批次 `gap03` 仅补同技能缺额，不翻审旧失败。`reopen-copy` 要求保存后完全退出编辑器再从文件管理器打开；`type-pair` 使用独立 DejaVu 素材，仍按落盘字体与字号精确验收。`scripts/osworld_v5_gap.py` 绑定 `-01` / `-rules02` 原记录与源码。RSI 组装在复验父批次后才加载补录证据，主批次仍为 100 条。不要再往绑定的旧目录追加。
+
+`adaptive/0050` 是独立的 50 条接管目标，不能用 `adaptive --batch 50`，不计入主集，旧 0001–0003 也不抵扣。Writer、Files、跨应用各 8 个组合，每组合 6 个候选、1 个留出，最多接受 4 条。每个组合选择一个独立桌面做文件级初态、漏做单项和完整结果校验；这是对判分器的检查，不代表 GUI 完成。只在训练候选上允许学生提议，接管前已执行的动作仅作历史，未执行提议不进训练。无接管不代表已通过任务判分。以下命令在项目根目录执行，禁止重复发现已冻结的题面。
+
+```sh
+.venv/bin/python scripts/osworld_rsi.py correction50 discover
+.venv/bin/python scripts/osworld_rsi.py correction50 check --jobs 4
+.venv/bin/python scripts/osworld_rsi.py correction50 record --jobs 4 --student auto --attempts 120
+.venv/bin/python scripts/osworld_rsi.py correction50 preview
+.venv/bin/python scripts/osworld_ablation.py
+```
+
+`record` 独占临时 H800 端点，`--attempts` 限制本次尝试数，不保证合格数；达标或退出时撤销租约。`progress.json` 记录总接管、非首步接管和实际学生步数。`scripts/osworld_ablation.py` 只生成四臂草案，要求同一个 347 题请求；`--with-corrections` 只有独立接管满 50 条、复验和去重通过后才允许生成本地预览，不发布或送训。V4→V4-M 衡量协议整体变化（含预算和历史投影），V4-M→V5-M 含新增覆盖及恢复，V5-M→纠错臂还包含新增监督量影响，不是等更新数实验。
+
+## OSWorld 独立技能发现与学生接管（试点）
+
+在项目根目录使用 `scripts/osworld_rsi.py adaptive`。从已诊断的 V5 轮次取来源和 V4 学生版本，独立保存在该轮 `adaptive/0001/`。不占 V5 原 100 条配额，不覆盖原任务，不自动发布。`adaptive/lock` 与 V5 录制锁分离，桌面使用独立端口 9750；轮次 STOP 或批次内 STOP 阻止继续申请或调用学生。
+
+```sh
+.venv/bin/python scripts/osworld_rsi.py adaptive discover --batch 1
+.venv/bin/python scripts/osworld_rsi.py adaptive check --batch 1
+# 仅在授权申请临时 H800 后执行。已冻结批次从 record 续录，不重复 discover。
+.venv/bin/python scripts/osworld_rsi.py adaptive record --batch 1 --student auto --attempts 2
+.venv/bin/python scripts/osworld_rsi.py adaptive preview --batch 1
+```
+
+发现阶段只在本地按固定词表统计有证据的普通失败题及训练覆盖，教师只看到聚合计数与候选操作 ID。词表命中是相关性线索，不是失败根因或精确覆盖。首版限 Calc、Impress 各五种基础操作，同应用两两组合，排除既有组合和重复题面；教师不能下发代码、任意题面、判分脚本或路径。每类 6 个训练变体和 1 个留出。先逐变体校验初态、完整结果和缺一操作的反例，`check` 再对每类一个训练变体使用独立桌面验证真实文件读写和相同判分器。这是文件级控制实验，不代表 GUI 已成功完成该任务。
+
+`record` 仅使用本轮新申请的独占学生部署，拒绝已有服务，核对合并权重、部署归属、健康和推理源码快照。V4 学生使用原桌面 v1 和 16 步历史，不注入教师记忆。每步教师在同一截图上审查**未执行**的提议；仅允许通过安全校验且明确接受的学生动作执行。明确纠正时由教师独立给出替代操作并完成余下任务。拒绝不确定、相同动作替换、无接管、未通过终态或视觉审核的记录。学生前缀只作历史，未执行提议和裁决只作为审计证据，首个接管动作和教师后续动作重建为桌面 Patch 预览。`preview` 离线重算帧、裁决、记忆与监督，不申请 GPU。代码或计划变更应新建批次，保留旧证据。
+
+首批 `0001` 已冻结，仅用于复验。新建独立批次请通过 `scripts/osworld_rsi.py adaptive` 指定未使用的 `--batch` 编号，四阶段保持同一编号；从 `0002` 起裁决提示明确将 0–999 归一化坐标换算成截图像素。主批次与独立试点分开计数，`student_steps` 仅统计合格轨迹中接管前真正执行过的学生动作。没有错误或只有操作偏好差异的提议不作为纠错数据。
+
+## OSWorld V5 Memory 轮次（本地接入，未部署）
+
+`--release v5` 选择独立轮次 `var/rsi-osworld/osworld-teacher-v5-memory-100/round.json`。不带版本仍是 V4 试点，**不要使用旧入口续录 V5**。V4 同场评测仅用于诊断与确定原始 V3 训练起点；按聚合失败数排序，跳过已满专项，不复制评测题面。题库和 100 条配额固定，不等同于自动生成新题。教师、备用、复审和重试上限核对 RSI 默认策略；新增任务使用规则 02，原有合格轨迹按原冻结规则逐条复验。
+
+```sh
+# 仅在尚无 V5 轮次时绑定。已有轮次不重复执行。
+.venv/bin/python scripts/osworld_rsi.py diagnose --release v5 --eval-id <已完成的347题评测> --base <V4合并版>
+# 每次调用处理一个专项；不指定 --wave 则按诊断排序选择。
+.venv/bin/python scripts/osworld_rsi.py record --release v5 --wave multi_apps --jobs 4 --attempts 12
+.venv/bin/python scripts/osworld_rsi.py pause --release v5
+.venv/bin/python scripts/osworld_rsi.py resume --release v5 --jobs 3 --attempts 12
+.venv/bin/python scripts/osworld_rsi.py preview --release v5
+```
+
+新面板使用 `GET /api/v1/rsi/osworld/v5` 与 `POST /api/v1/rsi/osworld/v5/{diagnose,record,pause,resume,preview}`，不暴露发布、GPU 或晋级按钮。暂停只阻止下一批领取，保留在途动作；恢复不清除已有人工或清理失败 STOP。`last-step.json` 是最近控制器执行结果，`progress.json` 是分批落盘进度，预览单列上一次复验数字。三组新专项在 `multi_apps`、`file_menu`、`verification` 的 `-rules02` 目录；Impress 补录与冻结的 `-01` 去重。未覆盖项或待审不计入完成。
+
+`preview` 从真实逐步记录重建执行前记忆和最近 16 动作，错误前缀不监督。`build` 仅在齐套后生成 V4-M（完整 V4 回放）和 V5-M（相同回放加 100 条）两个候选，独立审核双方清单摘要并在 `osworld_v5_rsi.APPROVED` 固定前禁止发布。`publish` 注册两份，`train` 分两次各提交一臂，需迁移 032 及按请求独立提供现场预检；等两份合并权重可用后 `evaluate` 才提交同场 347 题。两臂共用 V3 起点、相同训练配方及桌面 Patch 协议，不把 V4 旧协议作为晋级对照。`verdict` 重算逐步记忆和原有严格配对门槛；`promote --confirm <完整候选名>` 必须再次核实原比较。`advance` 一次只推进一步，不自动晋级。所有命令须附 `--release v5`。
+
+## OSWorld 同场诊断与 V5 补录设计（只读）
+
+桌面面板选中的版本是比较方向的终点。只有同一个请求恰好有两个模型、双方每道题均有完整证据且无环境异常时，才显示总计、分领域、普通题与官方 `infeasible` 题的新过、回退和净变化。分组读取原始评测器，不依据学生回答猜测。协议错误仍计失败。只读比较不代替 `verdict`，不向已有轮次绑定外部评测。
+
+普通题满步失败另列两个可重叠指标：连续 ≥10 次相同操作（允许画面变化），同截图哈希与同操作累计 ≥5 次（允许中间切换）。补录建议只使用证据完整的失败，每题计一次：格式错误优先，官方不可行题失分和误报不可行归入可行性，普通题主动结束未过归入终态核验；普通超时命中连续同屏同操作 ≥3 次或累计 ≥5 次归入恢复，其余归长程。重复是复核线索，不改历史 `stuck`、判分或晋级门槛。
+
+```sh
+.venv/bin/python scripts/osworld_v5_plan.py --eval-id <同场V3与V4评测ID> --version <V4合并版>
+```
+
+该命令只读数据库和 CFS，校验模型训练集及 V4 步骤和采样文件摘要。`evidence` 是本场聚合统计与 V4 增量动作覆盖；`brief` 是独立拟定的 46 技能、100 条配额，不随评测自动改写，不是可执行录制题库。342 行 `recovery` 是 V4 新数据的逐步审核标签，不能作为已覆盖学生错误前缀的证明。V5 需先独立设计题面、素材、留出变体和终态校验；恢复组必须能在训练中屏蔽错误前缀，可行性组必须有可验证的正反例。不能用现有 V4 录制器强行采集，不能放宽 V4 终态或发布规则。
+
+### V5 第一批：恢复与可行性试录（仅本地预览）
+
+`scripts/collect_osworld_v5.py` 使用独立的 `var/ow-teacher-v5-*` 工作区。首批目标是 2 条 Calc 错表恢复和 4 对本地网页任务（组件、编辑权限、导出格式、附件），不代表已实现全部 46 类。每组 seed 0–3 可录制，4 仅留出。启动时核对 V4 父集、368 道官方指令、源码和提示摘要。可行与不可行使用同一题面、同一 seed，进详情后才显示不同固定条件；只有双方都通过才进入预览。模拟网页只验证本地控件结果，不等于真实应用导出了文件。
+
+```sh
+# 不带 --attempts 时仅建计划或复验，绝不启动教师请求
+.venv/bin/python scripts/collect_osworld_v5.py var/ow-teacher-v5-pilot-1229
+# 每次启动最多四次尝试：本机独立模板，空闲才接单，串行；不可并发启动其他 V5 工作区
+.venv/bin/python scripts/collect_osworld_v5.py var/ow-teacher-v5-pilot-1229 --attempts 4
+```
+
+在工作区建立 `STOP` 可在当前尝试结束后暂停；`progress.json` 显示成对验收后的数量。`preview.json` 是本地复核材料，不得注册或送训。前缀由受控快捷键实际执行，先核对工作表可见变化与原文件不变，再由视觉审核确认纠正。前缀参与帧摘要和历史，不生成任何训练目标或采样行；这不是学生接管。正常终态复读文件内容或应用状态；不可行必须打开详情且禁用条件和最终状态均吻合。缺失界面、运行时错误、超时、教师放弃、审核不通过均不能转为不可行样本。V1–V4 终态协议不变。
+
+### V5 专项扩录与多批次复验
+
+`collect_osworld_v5_wave.py` 按专项使用独立冻结目录和端口，默认 `--attempts 0` 只建计划或重验，不调用教师。`recovery` 补九类共 23 条：误选范围、走错菜单、失焦、无效滚动、弹窗、误改样式、误入编辑、切错窗口、误选另存目录。每类使用 0–5 的独立候选，6 只留出。只监督错误前缀之后的步骤；第一个监督动作必须经审核确认为 `recovery`。受控前缀不等同于在线学生接管。首批错表两条仍只从 pilot 读取。
+
+```sh
+.venv/bin/python scripts/collect_osworld_v5_wave.py recovery --attempts 36 --jobs 5
+.venv/bin/python scripts/audit_osworld_v5.py recovery
+```
+
+同专项必须排空后复验，`STOP` 放在 `var/ow-teacher-v5-<专项>-01/`。续录按 `event.json` 恢复，同 seed 两次失败换 seed，审核不可用保留原证据补审；环境故障暂停排查，未完尝试阻止复验。不复制工作区或修改已冻结来源。审计器以共享锁重算首批及指定专项的目标、帧摘要、审核证据和监督步号，与各自预览逐行比较；未满配额仍显示缺额，不产生正式训练集。
+
+### V5 专项补录规则 02（不改教师档位）
+
+新版补录入口 `scripts/refill_osworld_v5.py`，适用于已有 `-01` 父批次的 `calc`、`impress` 和 `recovery`。不修改 `-01` 的判分、题库、提示或历史结论。先排空父批次，核对父计划、原录制事件、教师配置、已通过材料和所有候选题，再冻结到 `var/ow-teacher-v5-<专项>-rules02/`。绑定后不要再往父批次新录。`progress.json` 的 `accepted` 和 `rows` 只计新录；`parent_accepted` 单列，`missing` 根据两批合计计算。补录工作区独立使用 `STOP`，不发布数据。
+
+```sh
+# 默认只复验并生成本地缺额报告，重复执行复核绑定，不调教师
+.venv/bin/python scripts/refill_osworld_v5.py impress
+# 需要实际补录时才加 --attempts N，--jobs 1–6
+```
+
+- 输入为单行可打印 ASCII，不用控制字符批量填表。只记可见事实和已确认进展，没变化用 `{}`，已解除的阻碍用 `null` 删除。可执行专项不能用 `infeasible` 代替失败；不可行示范只来自单独的正反例协议。
+- 模型返回后检查文件状态与截图。仅重采真实画面，最多追加 6 次；不修改原稳定性阈值，不重放动作。仍漂移时丢弃未执行提议和记忆，重新观察，最多 3 轮。新批次同一候选两次 `unstable input` 暂停该候选并记录 `paused`，不占教师失败配额，不中断其他技能。
+- 同屏、同动作参数、同任务状态的 1–3 步序列连续重复 4 轮拒绝。审核还要核对记忆依据、实际选区、保存和终态；新规则不将历史错题翻审为合格。原批与新批合并计算教师失败次数和去重，只有审核不可用才复用原记录补审，耗尽候选明确显示 `exhausted`。
+
+## OSWorld V4 首批与共用诊断
+
+`screen-action-v1` 依据连续、同截图哈希、相同操作参数的记录识别重复。忽略 thought 和记忆，不忽略坐标、文字和按键；缺帧、缺哈希、终止步不连接重复段。重复是诊断线索，不是自动判错。Android 原有完整 action 的连续超时验收条件不变。新轮诊断如有失败轨迹、教师给出的可逆恢复技能和证据，且出现连续 ≥3 步同画面重复或错误终止，按相关试次数推荐 1–2 条恢复示范，保留至少一条直接示范。操作员可修改。`include_flaky` 默认关闭，开启才额外选完整计分 1/4 或 2/4 的操作题，不将其归为持续全错。新组装 QC 的 `history_coverage` 按各自历史窗口统计，排除记忆重建视图。
+
+桌面首批只覆盖 [V4 前两组](osworld.md)，**不是全部 850 条**。控制台读取 `GET /api/v1/rsi/osworld`，`GET /api/v1/rsi/osworld/diagnosis?eval_id=…&version=…` 只读诊断。两组后台进度与已复验快照分开计数。桌面诊断只输出领域及失败类型，不自动把官方指令、截图、答案或坐标转成示范。仅对独立题库给出补录优先级，已冻结的题面和每类 5 条配额不变。当前为单轮试点，状态在 `var/rsi-osworld/osworld-teacher-v4-office-100/round.json`，不写 Android 的 `rsi_rounds`。
+
+```sh
+# 初次绑定 V3 训练血缘，已建轮不要重复执行
+.venv/bin/python scripts/osworld_rsi.py diagnose --eval-id <已结束的评测ID> --base <V3合并版>
+# 复用两个冻结采集工作区；旧扩录进程持锁时不要再启动 record
+.venv/bin/python scripts/osworld_rsi.py record --jobs 6 --attempts 12
+# 只用各自 latest-preview.json 指向的不可变快照，不要求停录
+.venv/bin/python scripts/osworld_rsi.py preview
+```
+
+`advance` 每次最多推进一个阶段，并非持续后台调度器。持有采集锁、STOP、耗尽重试时不重复开跑。`publish` 只在 20 类各 5 条全部合格、没有未结束或待审、预览与进度一致时执行。存在第三组独立补录时按冻结 50+25 条和新增 25 条计算，原始工作区保留未满额的历史记录。若另有选框重采批，新增 25 条按 15+10 计，保留前次补录 STOP，仅最后一批可继续。逐步重算训练目标、记忆、历史、V3 回放来源、抽样和截图；预览即使满额也不可注册或分发。正式文件发布到 `/home/alvarez-datasets/` 及 CFS，回读平台质检结果后才转入 BUILT。
+
+`train` 从 V3 原 LoRA 继续训练 1 轮，保留 V3 全量回放；不使用默认自动评测。`evaluate` 只接受本轮成功合并权重，提交同一请求的 347 题 × 两模型、Reference、50 步、温度 0、seed 0、每题一次。两阶段先写 `train-request.json` / `evaluate-request.json`，必须由操作员核验实际接单进程和 GPU 后提供 5 分钟内、绑定请求摘要的 `*-preflight.json`（字段见 `scripts/osworld_rsi.py:76`，评测还需四台桌面 Worker 的时序、代码和路由验收）。该文件不等同于脚本自行探测节点；无实时验收时不得填写或提交。
+
+`verdict` 按题对比，要求试次及证据完整、净提升且双侧配对符号检验 p<0.05；超时、同屏循环超时、无效输出、错误结束及误判不可行各项不得超过底座 1.1 倍。只生成建议；`promote --confirm <完整候选版本>` 再次复核原请求后仅更新桌面试点状态，不改变 Android 最佳模型。下文控制台自动训练流程仅适用于 AndroidWorld。
 
 入口：控制台 **06 · RSI 迭代**（`/console/#/rsi`）。如果已有合格数据集，只需要一次微调，直接用「训练实验」。
 
@@ -41,7 +164,7 @@ flowchart TD
 | 项目 | 要求 |
 |---|---|
 | 平台 | 依照 [README 快速开始](../README.md#快速开始) 应用迁移，尤其是 `023_rsi_rounds.sql`、`024_evaluation_step_budget.sql`、`025_dataset_output_format.sql`、`028_android_memory_protocol.sql`、`029_rsi_strategies.sql` 和 `030_rsi_student_deployment.sql`。控制机能连接 PostgreSQL、控制面 API，并读取评测截图。 |
-| 录制环境 | 控制机有项目 `.venv` 和 AndroidWorld 依赖。普通操作题直接在本机起 Firecracker；设备题向同机弹性 Docker Emulator Worker 独占借用一个沙箱，二者共享 `ALVAREZ_DATA_DIR`。 |
+| 录制环境 | 控制机有项目 `.venv` 和 AndroidWorld 依赖。普通操作题直接在本机起 Firecracker；设备题向同机弹性 Emulator Worker 独占借用一个沙箱，二者共享 `ALVAREZ_DATA_DIR`。 |
 | 教师 | 在未提交的 `var/platform.env` 中配置 `TEACHER_GATEWAY`、`TEACHER_API_KEY`。网关需支持图文请求。使用前确认允许将任务截图和轨迹内容交给该网关。 |
 | 底座 | 选择已注册、未退役的完整权重。普通录制不要求底座常驻上线；同状态纠错才需要已上线的底座。要能从训练记录追溯到底座数据集和历史回放池；合并版续训还需要原 adapter 及其基座。只注册一份外部权重不代表可以完成 RSI。 |
 | 数据和训练 | 控制机可以读写 `/home/alvarez-datasets/` 及 `${ALVAREZ_CFS_ROOT}/alvarez-data/`，安装 `rsync`，H800 launcher 和合并服务可用。历史数据集的图片也必须可读。 |
@@ -58,12 +181,12 @@ flowchart TD
 
 ## 2. 新建轮次与核对靶题
 
-1. 在「模型评测」准备包含该底座且已结束的评测。推荐使用完整 `android_world-eval`（116 题，按题自动分配 runtime），`step_budget=official`、`temperature=0`、每题 4 次、trial 编号 `0,1,2,3`。全题参与对比；95 道 Firecracker 操作题和 14 道 Docker Emulator 设备题均按相同条件选题，7 道 no-op 仅评测。只有两次的日常回归或固定 50 步的旧评测不能用来建轮。
+1. 在「模型评测」准备包含该底座且已结束的评测。推荐使用完整 `android_world-eval`（116 题，按题自动分配 runtime），`step_budget=official`、`temperature=0`、每题 4 次、trial 编号 `0,1,2,3`。全题参与对比；95 道 Firecracker 操作题和 14 道 Emulator 设备题均按相同条件选题，7 道 no-op 仅评测。只有两次的日常回归或固定 50 步的旧评测不能用来建轮。
 2. 在「RSI 迭代」确认自动选中的当前基线、诊断用评测及计划示范数。无需先建策略或训练配方。点「新建一轮并诊断」后，本轮策略即固定，教师会根据失败截图诊断技能缺口，但不会开始录制。
 3. 等到 `DIAGNOSED`，直接在题目卡片里核对技能和数量。缺失的技能可以点「补全缺失的诊断」，也可勾选「只看待填写」后手填。填写可迁移的技能，不要填写评测文件名或答案。每题可选 2–6 条示范或「移除」。需要恢复示范时展开「诊断依据与恢复示范」，指定 1–2 条并写明误操作、可见症状和纠正方法，至少保留 1 条直接示范。
 4. 改过内容时先点「保存修改」，没改则直接点「开始录制并自动训练」。请先确认资源使用，录制结束会自动构建、训练、合并和评测。取消和删除在「更多操作」中。
 
-**哪些题会被选中？** 只看底座在正式题面上完整判分的四次结果。0/4 的题进入靶题清单，其中至少两次跑满预算归为 `timeout`，其余为 `never`。1–3 次成功为 `flaky`，4 次成功为 `solid`，都不自动补录。明确的模型输出错误计失败；缺少判分不是失败，不能把 0/3 当成 0/4。若一题都没有完整判分，应先修复评测。
+**哪些题会被选中？** 只看底座在正式题面上完整判分的四次结果。0/4 的题进入靶题清单，其中至少两次跑满预算归为 `timeout`，其余为 `never`。1–3 次成功为 `flaky`，4 次成功为 `solid`，默认都不补录。仅在版本化策略显式勾选低稳定题时，把完整计分 1/4、2/4 的操作题按 P2 加入候选。明确的模型输出错误计失败；缺少判分不是失败，不能把 0/3 当成 0/4。若一题都没有完整判分，应先修复评测。
 
 ### 策略版本与分级
 
@@ -106,7 +229,7 @@ Memory v3 系列从完整权重的 `policy_config.json` 冻结 `diagnosis.memory
 
 记忆版每个新沙箱从 `{}` 开始，只有经过截图绑定并成功执行的动作才能更新；失配、未执行提议或格式重问都不提交。教师的 `thought` 超过 64 词则重问，不截断。原始行保存执行前 `memory` 和本步 `memory_update`，导出时按时间顺序重算。CLI 独立录制和构建时，`teacher_bench.py` 和 `build_teacher_dataset.py` 均须显式传 `--memory`。教师侧使用 `ALVAREZ_MEMORY_TOKENIZER` 指向的本地 `tokenizer.json`（RSI 自动取底座），未配置时按更保守的字节上限检查。需安装 `tokenizers`。
 
-内置策略默认 Firecracker 8 题、Emulator 2 题并发。版本化策略按本轮冻结的并发执行；未指定策略版本时，可在 `var/platform.env` 中用 `RSI_RECORD_WORKERS=8`（Firecracker，1–8）与 `RSI_EMULATOR_WORKERS=2`（Docker Emulator，1–2）分别限制两个队列，默认合计最多 10 题，同题串行。它们不扩容正式池。设备题由同机 Worker 持有的弹性池处理；每次尝试经 `ALVAREZ_DATA_DIR/rsi-emulator.sock`（0600）独占一个新沙箱，整个 Worker 最多两个教师连接。已有评测请求等待槽位时优先分配给普通消费者，不抢占已借出的沙箱。客户端断连、空闲 900 秒、异常或正常退出时回收；Worker 离线或繁忙不回退 Firecracker，不计为教师答错。不同主机或不同数据目录不能通过该接口借用设备。
+内置策略默认 Firecracker 8 题、Emulator 2 题并发。版本化策略按本轮冻结的并发执行；未指定策略版本时，可在 `var/platform.env` 中用 `RSI_RECORD_WORKERS=8`（Firecracker，1–8）与 `RSI_EMULATOR_WORKERS=2`（Emulator，1–2）分别限制两个队列，默认合计最多 10 题，同题串行。它们不扩容正式池。设备题由同机 Worker 持有的弹性池处理；每次尝试经 `ALVAREZ_DATA_DIR/rsi-emulator.sock`（0600）独占一个新沙箱，整个 Worker 最多两个教师连接。已有评测请求等待槽位时优先分配给普通消费者，不抢占已借出的沙箱。客户端断连、空闲 900 秒、异常或正常退出时回收；Worker 离线或繁忙不回退 Firecracker，不计为教师答错。不同主机或不同数据目录不能通过该接口借用设备。
 
 策略 v18 复用评测的 `runtime_for_task`。诊断和录制均标明合格回放数：0 为 `coverage_gap`，有示范仍失败为 `skill_gap`，不因缺示范而扩大 0/4 选题范围。状态、尝试、QC 和 V2 记录实际运行环境；设备题缺少运行环境、输入帧绑定或对应任务的成功判分不入集。旧 Firecracker 示范允许实际运行环境未知，不回填。评测结果按两种 runtime 和 no-op 分列。
 
@@ -116,7 +239,7 @@ Memory v3 系列从完整权重的 `policy_config.json` 冻结 `diagnosis.memory
 
 ### 设备题排队与连接检查
 
-1. 在「资源总览」确认目标机器的 `docker_emulator` Worker 已启用弹性池。静态池能评测，不提供教师 socket。检查与录制进程相同的目录和文件属主，不通过开放 TCP 来替代本机 socket。
+1. 在「资源总览」确认目标机器的 `emulator` Worker 已启用弹性池。静态池能评测，不提供教师 socket。检查与录制进程相同的目录和文件属主，不通过开放 TCP 来替代本机 socket。
 2. 比对 `resources.emulator_pool` 的 `active`、`warm`、`waiting`、`teacher_waiting`。普通消费者优先；`teacher slot admission timeout` 对应等待分配超过 45 秒。`TeacherLease` 单次 socket 超时为 110 秒，与服务端 900 秒空闲清理不同。先排查容量、Golden 恢复和任务初始化，不要增加教师失败数。
 3. 连接断开后不重发不确定是否已经执行的动作。新尝试必须从干净沙箱开始。取证保留原始目录和 `capture` 摘要；不能用评测帧、事后截图或另一个 VM 的步骤拼接。
 
@@ -270,7 +393,7 @@ RSI 选择的是完整模型。如果它来自 LoRA 合并，后台根据 `metri
 | 其他条件都通过，但旧题成功率下降超过 2 个百分点，或任一旧题 4/4 → 0/4 | 停在 `EVALUATING`，可取消或手动「复验旧题回归」一次。不自动花费评测资源。复验整对重跑，独立重新验收，若仍触发保护或漏判上次掉分的旧题则不采纳。复验记录与环境无效历史分开。 |
 | 净涨在 −4 到 +4，或净掉 ≥ 5，或超时超限 | 分别为无显著变化、退化或超时保护，均不替换底座。实验轮即使净涨达标也不替换。 |
 
-`decision.by_runtime` 将可比题划为 `firecracker`、`docker_emulator`、`noop`，各含 `tasks`、`n`、`base_ok` 和 `new_ok`。`noop` 是分析组而非第四种后端。先看 `tasks.compared`、`tasks.dropped`、`tasks.moves` 与 `reasons`，不要只读标题 `verdict`；看到“有些许提升”也可能因旧题或超时保护未晋级。
+`decision.by_runtime` 将可比题划为 `firecracker`、`emulator`、`noop`，各含 `tasks`、`n`、`base_ok` 和 `new_ok`。`noop` 是分析组而非第四种后端。先看 `tasks.compared`、`tasks.dropped`、`tasks.moves` 与 `reasons`，不要只读标题 `verdict`；看到“有些许提升”也可能因旧题或超时保护未晋级。
 
 评测无效时仍停在 `EVALUATING`，保留原因并显示「重跑成对评测」。`ROLLED_BACK` 表示不采纳本轮模型，不代表删除模型或回滚其他服务。
 

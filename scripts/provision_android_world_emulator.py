@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shlex
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.request
@@ -39,7 +37,7 @@ def slot_specs(count: int, http_port: int, prefix: str) -> list[tuple[str, str, 
 
 def render_unit(repo_dir: Path) -> str:
     return f"""[Unit]
-Description=AlvarezGUI official Docker Emulator pool worker
+Description=AlvarezGUI official Emulator pool worker
 Wants=network-online.target
 Requires=docker.service
 After=docker.service network-online.target
@@ -120,16 +118,16 @@ def provision_local(args: argparse.Namespace) -> None:
     slot_value = ",".join(f"{name}={url}" for name, url, _ in slots)
     values = {
         "ALVAREZ_SERVER_MODE": "worker",
-        "RUNTIME_BACKEND": "docker_emulator",
-        "ALVAREZ_RUNTIME_BACKEND": "docker_emulator",
-        "ALVAREZ_SCHEDULER_BACKENDS": "docker_emulator",
+        "RUNTIME_BACKEND": "emulator",
+        "ALVAREZ_RUNTIME_BACKEND": "emulator",
+        "ALVAREZ_SCHEDULER_BACKENDS": "emulator",
         "NODE_ID": args.node_id,
         "NODE_ADDRESS": args.node_address,
         "CONSOLE_PORT": str(args.console_port),
         "FIXTURE_PORT": str(args.fixture_port),
         "SANDBOX_CAPACITY": str(args.slots),
         "ALVAREZ_DATA_DIR": args.data_dir,
-        "ALVAREZ_DOCKER_EMULATOR_SLOTS": slot_value,
+        "ALVAREZ_EMULATOR_SLOTS": slot_value,
         "MODEL_BACKEND": "http",
     }
     for key, value in values.items():

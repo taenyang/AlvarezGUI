@@ -32,7 +32,8 @@ from alvarezgui.model_service import (PolicyModelService, _read_image, _static_r
 from alvarezgui.model import (InferenceRequest, InferenceResponse, InvalidActionOutputError,
                               ModelVersionNotFoundError, RolloutTrace, rollout_input_digest)
 from alvarezgui.model_families import model_family
-from alvarezgui import working_memory as wm
+from alvarezgui import working_memory as wm, native_tools as nt
+from alvarezgui.tool_grammar import grammar
 from alvarezgui.policy_output import (FORMAT_ACTION_SPACES, THOUGHT_FORMATS, format_for, history_steps,
                                       policy_history_outcomes)
 
@@ -82,16 +83,15 @@ class SglangService:
         # A base model learns its format from the prompt, so it serves both action spaces in its family;
         # a trained checkpoint serves only the one it learned.
         self.trained = "output_format" in policy
-        if policy.get("visual_views", "full") != "full":
-            raise ValueError("unsupported checkpoint visual views")
-        self.history_steps = wm.WINDOW if not self.trained and self.output_format == wm.FORMAT else history_steps(policy)
+        nt.validate_checkpoint(policy)
+        self.history_steps = wm.WINDOW if not self.trained and self.output_format in wm.FORMATS else history_steps(policy)
         self.history_outcomes = policy_history_outcomes(policy)
         self.memory_profile = policy.get('memory_profile') if self.trained else base_memory_profile
         wm.validate_profile(self.output_format, self.memory_profile)
         legacy_memory_marker(policy)
         self.evaluation = evaluation
         self.max_tokens = policy.get("max_tokens")
-        if self.output_format == wm.FORMAT:
+        if self.output_format in wm.FORMATS:
             from tokenizers import Tokenizer
             self.memory_tokenizer = Tokenizer.from_file(str(Path(path) / 'tokenizer.json'))
         # Chat template arguments are per architecture (MiniCPM-V: downsample_mode, max_slice_nums; Qwen3-VL: none).
@@ -115,7 +115,7 @@ class SglangService:
     def format_for(self, request: InferenceRequest) -> str:
         if FORMAT_ACTION_SPACES[self.output_format] == request.action_space:
             return self.output_format
-        if self.trained or self.output_format == wm.FORMAT:  # A wiring error, not a model output: serving answers 400, never a retry.
+        if self.trained or self.output_format in wm.FORMATS:  # A wiring error, not a model output: serving answers 400, never a retry.
             raise ValueError(f"{self.version} was trained on {self.output_format}; it cannot act in the "
                              f"{request.action_space} action space")
         return format_for(request.action_space, self.output_format in THOUGHT_FORMATS)
@@ -124,8 +124,10 @@ class SglangService:
         output_format = self.format_for(request)
         if image is None:
             image = _read_image(request.image_uri, request.timeout_ms / 1000)
-        content: list[dict[str, Any]] = [{"type": "image_url", "image_url": {"url": _data_uri(image)}}]
-        if output_format == wm.FORMAT:
+        content: list[dict[str, Any]] = [
+            {"type": "image_url", "image_url": {"url": _data_uri(frame)}}
+            for frame in nt.serving_views(request, image, output_format, _read_image)]
+        if output_format in wm.FORMATS:
             wm.check_tokens(request.memory, self.memory_tokenizer)
         prompt, budget = serving_input(
             request, output_format, evaluation=self.evaluation, history_steps=self.history_steps,
@@ -137,6 +139,14 @@ class SglangService:
                 "max_tokens": budget,
                 "logprobs": True, "top_logprobs": TOP_LOGPROBS,
                 "chat_template_kwargs": self.family.chat_template_kwargs}
+        if output_format in nt.SPACES:
+            nt.check_family(self.family)
+            # required would force a JSON-only response in SGLang without a tool parser.
+            # The whole-turn grammar, not the server's optional parser, requires ONE call.
+            answer_required = nt.needs_answer(output_format, request.instruction)
+            body.update(tools=nt.definitions(output_format, request.allow_open_app, answer_required), tool_choice='auto',
+                        parallel_tool_calls=False, return_token_ids=True, skip_special_tokens=False,
+                        ebnf=grammar(output_format, request.allow_open_app, not request.history, answer_required))
         if request.temperature > 0:  # Sampling knobs mean nothing under greedy decoding.
             if self.top_p is not None:
                 body["top_p"] = self.top_p
@@ -154,7 +164,7 @@ class SglangService:
         image = _read_image(request.image_uri, request.timeout_ms / 1000)
         body = self.body(request, image)
         trace_input = None
-        if (request.trace_rollout or self.trace_dir is not None) and request.temperature == 1.0:
+        if output_format not in nt.VISUAL and (request.trace_rollout or self.trace_dir is not None) and request.temperature == 1.0:
             body['return_token_ids'] = True
             if self.route_dir is not None:
                 body['return_routed_experts'] = True
@@ -168,7 +178,7 @@ class SglangService:
         with urlopen(http, timeout=remaining) as response:
             result = json.loads(response.read())
         choice = result['choices'][0]
-        raw_output = choice["message"]["content"] or ""
+        raw_output = choice["message"].get("content") or ""
         tokens = (choice.get("logprobs") or {}).get("content") or []
         entropy = topk_entropy([token.get("top_logprobs") or [] for token in tokens])
         self.requests += 1
@@ -196,6 +206,8 @@ class SglangService:
             except OSError as exc:
                 raise RuntimeError('failed to save rollout trace') from exc
         try:
+            if output_format in nt.SPACES:
+                raw_output = nt.response_text(choice, self.memory_tokenizer, output_format, request.allow_open_app)
             action, normalized = parse_served_action(raw_output, output_format, request, self.memory_profile,
                                                      getattr(self, 'memory_tokenizer', None), evaluation=self.evaluation)
         except (InvalidActionOutputError, ValueError, TypeError) as exc:
@@ -533,4 +545,5 @@ def run(work: Path) -> None:
         threading.Thread(target=watch_swaps, args=(work, service), daemon=True).start()
     # A pod takes a free port and publishes it in ready.json.
     serve(service, "0.0.0.0", 0,  # type: ignore[arg-type]
-          token=(work / "token").read_text().strip(), ready_file=work / "ready.json")
+          token=(work / "token").read_text().strip(), ready_file=work / "ready.json",
+          public_deployment=spec.get("public_deployment", False))

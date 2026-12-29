@@ -27,7 +27,7 @@ def test_only_planned_device_attempts_are_eligible(tmp_path):
 def test_device_skill_metadata_is_separate_from_loss_weight(tmp_path):
     eid = 'SimpleSmsResend:10'
     episode = dict(episode_uid='ep', legacy_episode_id=eid, task_name='SimpleSmsResend',
-                   runtime_backend='docker_emulator', goal='<example>', outcome=dict(success=True))
+                   runtime_backend='emulator', goal='<example>', outcome=dict(success=True))
     step = dict(episode_uid='ep', step_uid='ep:0', actor='teacher', step_id=0,
                 decision=dict(action={'type':'text','text':'sample'}, thought='Type the message.'),
                 observation={'path': 'sample.png'}, supervision={'kind':'demonstration','eligible':True},

@@ -15,20 +15,20 @@ from alvarezgui.node_agent.emulator_template import COW_FORMAT, container_args, 
 from alvarezgui.node_agent.runtime import RuntimeOperationError
 
 if TYPE_CHECKING:
-    from alvarezgui.node_agent.docker_emulator import DockerEmulatorRuntime
+    from alvarezgui.node_agent.emulator import EmulatorRuntime
 
 log = logging.getLogger(__name__)
 OWNER = "alvarez.emulator.worker"
 
 
 @dataclass(frozen=True, slots=True)
-class DockerEmulatorSlot:
+class EmulatorSlot:
     container_name: str
     base_url: str
 
 
 class EmulatorPool:
-    def __init__(self, runtime: DockerEmulatorRuntime):
+    def __init__(self, runtime: EmulatorRuntime):
         self.runtime = runtime
         cfg = runtime.config
         if not cfg.golden_reset or cfg.template_dir is None or cfg.slots:
@@ -42,8 +42,8 @@ class EmulatorPool:
             raise ValueError("elastic Emulator requires a COW template")
         self.capacity = cfg.capacity
         self.condition = threading.Condition()
-        self.idle: dict[DockerEmulatorSlot, float] = {}
-        self.active: set[DockerEmulatorSlot] = set()
+        self.idle: dict[EmulatorSlot, float] = {}
+        self.active: set[EmulatorSlot] = set()
         self.retiring: dict[str, float] = {}
         self.waiting = self.starting = 0
         self.teacher_waiting = 0
@@ -99,7 +99,7 @@ class EmulatorPool:
                         retiring=len(self.retiring), cold=max(0, self.capacity - used), waiting=self.waiting,
                         teacher_waiting=self.teacher_waiting)
 
-    def acquire(self, *, teacher: bool = False) -> DockerEmulatorSlot:
+    def acquire(self, *, teacher: bool = False, interactive: bool = False) -> EmulatorSlot:
         # Evaluation consumers go first. A recorder must fail within its startup
         # timeout rather than hold an abandoned worker thread waiting for a slot.
         deadline = time.monotonic() + 45
@@ -111,6 +111,8 @@ class EmulatorPool:
                 while True:
                     if self.stopping or self.thread is None or not self.thread.is_alive():
                         raise RuntimeOperationError("elastic Emulator worker is not running")
+                    if interactive and len(self.active) >= self.capacity:
+                        raise RuntimeOperationError("Emulator 实测名额已满，请先销毁空闲手机")
                     if teacher and time.monotonic() >= deadline:
                         raise RuntimeOperationError('teacher slot admission timeout')
                     if len(self.active) < self.capacity and (not teacher or self.waiting == self.teacher_waiting):
@@ -131,7 +133,7 @@ class EmulatorPool:
                 self.condition.notify_all()
                 self.condition.notify_all()
 
-    def release(self, slot: DockerEmulatorSlot, *, bad: bool) -> None:
+    def release(self, slot: EmulatorSlot, *, bad: bool) -> None:
         with self.condition:
             self.active.remove(slot)
             if bad or self.stopping:
@@ -140,13 +142,13 @@ class EmulatorPool:
                 self.idle[slot] = time.monotonic()
             self.condition.notify_all()
 
-    def endpoint(self, cid: str) -> DockerEmulatorSlot:
+    def endpoint(self, cid: str) -> EmulatorSlot:
         host = self.runtime._docker("port", cid, "5000/tcp").stdout.decode().strip()
         if not re.fullmatch(r"127\.0\.0\.1:[0-9]+", host):
             raise RuntimeOperationError("expected a single loopback Emulator endpoint")
-        return DockerEmulatorSlot(cid, f"http://{host}")
+        return EmulatorSlot(cid, f"http://{host}")
 
-    def refresh_endpoint(self, slot: DockerEmulatorSlot) -> DockerEmulatorSlot:
+    def refresh_endpoint(self, slot: EmulatorSlot) -> EmulatorSlot:
         # Docker assigns another ephemeral loopback port on restart. The immutable
         # container ID stays the same; never send a health/task request to the old port.
         replacement = self.endpoint(slot.container_name)
@@ -245,7 +247,7 @@ class EmulatorPool:
                         del self.retiring[cid]
                         self.condition.notify_all()
 
-    def _check_idle(self, candidates: dict[DockerEmulatorSlot, float]) -> None:
+    def _check_idle(self, candidates: dict[EmulatorSlot, float]) -> None:
         # A stopped or externally removed warm container must not occupy the reserve forever.
         try:
             result = self.runtime._docker("ps", "--no-trunc", "--filter", f"label={OWNER}={self.owner}",

@@ -18,14 +18,14 @@ from pathlib import Path
 from threading import Barrier
 
 from alvarezgui.node_agent.android_world_tasks import task_registry
-from alvarezgui.node_agent.docker_emulator import DockerEmulatorConfig, DockerEmulatorRuntime
+from alvarezgui.node_agent.emulator import EmulatorConfig, EmulatorRuntime
 
 if __package__:
     from .audit_emulator_feedback import TASKS, capture, compare, control, millis, prepare, state, tap, think
-    from .bench_docker_emulator import pss_mib
+    from .bench_emulator import pss_mib
 else:
     from audit_emulator_feedback import TASKS, capture, compare, control, millis, prepare, state, tap, think
-    from bench_docker_emulator import pss_mib
+    from bench_emulator import pss_mib
 
 MIX = ('photo', 'wifi', 'bluetooth', 'sms', 'photo', 'wifi', 'bluetooth', 'video')
 
@@ -134,7 +134,7 @@ def main():
     root = args.output.resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     size = len(MIX)
-    runtime = DockerEmulatorRuntime(DockerEmulatorConfig('docker', root, elastic=True, golden_reset=True,
+    runtime = EmulatorRuntime(EmulatorConfig('docker', root, elastic=True, golden_reset=True,
         template_dir=args.template.resolve(), capacity=size, max_instances=size, min_warm=2, start_limit=4))
     pool = runtime.pool
     pool.start('feedback-mixed-' + uuid.uuid4().hex)

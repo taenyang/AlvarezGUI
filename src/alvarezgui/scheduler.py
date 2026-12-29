@@ -38,9 +38,9 @@ class Scheduler:
         self.use_node_capacity = use_node_capacity
         self.runtime_backends = runtime_backends or (self.settings.runtime_backend,)
         if not self.runtime_backends or any(
-            backend not in {"firecracker", "docker_emulator", "osworld"} for backend in self.runtime_backends
+            backend not in {"firecracker", "emulator", "osworld"} for backend in self.runtime_backends
         ):
-            raise ValueError("runtime_backends must contain firecracker, docker_emulator and/or osworld")
+            raise ValueError("runtime_backends must contain firecracker, emulator and/or osworld")
 
         # Pin the partition at startup. Deriving it from live capacity would silently
         # change a trial's network environment when the last offline worker disappears.

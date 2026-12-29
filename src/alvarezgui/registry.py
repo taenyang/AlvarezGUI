@@ -14,8 +14,10 @@ import psycopg
 from psycopg.types.json import Json
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from alvarezgui.config import LEGACY_EMULATOR, RuntimeBackend
 from alvarezgui.node_agent.android_tasks import TASK_SETS, resolve_android_task
 from alvarezgui.sft_plan import SFTPlanConfig
+from alvarezgui.policy_output import OutputFormat
 
 
 class RegistryConflictError(Exception):
@@ -78,7 +80,6 @@ class ModelVersionRequest(BaseModel):
 
 
 ANDROID_SFT_SCHEMA = "android-sft-v1"
-OutputFormat = Literal["action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1", "thought-memory-action-v2"]
 
 
 class DatasetRequest(BaseModel):
@@ -245,13 +246,19 @@ class TrainingRunRequest(BaseModel):
     dataset_version: str | None = Field(default=None, min_length=1)
     environment_version: str = Field(min_length=1)
     reward_version: str = Field(min_length=1)
-    runtime_backend: Literal["firecracker", "docker_emulator", "osworld"] = "firecracker"
+    runtime_backend: RuntimeBackend = "firecracker"
     config: TrainingConfig = Field(default_factory=TrainingConfig)
 
     @model_validator(mode="after")
     def _data_source(self) -> "TrainingRunRequest":
         # Policy algorithms may use language LoRA (FP32 adapter), micro-batches and the preprocessing cache;
         # the rest of the recipe stays SFT-only.
+        if self.config.output_format in ('android-transition-v6', 'android-tool-v7') and (
+                self.algorithm != 'sft' or self.runtime_backend == 'osworld'):
+            raise ValueError('Android visual history requires Android SFT')
+        if self.config.output_format in ('desktop-thought-memory-action-v2', 'desktop-transition-v6', 'desktop-tool-v7') and (
+                self.algorithm != 'sft' or self.runtime_backend != 'osworld'):
+            raise ValueError('desktop memory requires OSWorld SFT')
         explicit_shuffle = "shuffle" in self.config.model_fields_set and self.config.shuffle
         if self.algorithm != "sft" and (self.config.train_merger_mlp or explicit_shuffle):
             raise ValueError("merger and shuffling currently require SFT")
@@ -367,6 +374,18 @@ class RegistryStore:
                 raise RegistryConflictError("model version already exists") from exc
 
     def register_dataset(self, request: DatasetRequest) -> dict[str, Any]:
+        from alvarezgui import osworld_quality as desktop, osworld_v5_rsi as v5, working_memory as wm
+        if desktop.guarded(request.dataset_version):
+            memory = request.dataset_version in (v5.CONTROL, v5.VERSION)
+            uri = urlparse(request.source)
+            path = Path(url2pathname(uri.path))
+            desktop.require(uri.scheme in ('', 'file') and not uri.netloc and path.is_absolute()
+                            and path.name == 'train.jsonl' and (memory or request.dataset_version in desktop.RELEASES)
+                            and request.output_format == (wm.DESKTOP_FORMAT if memory else desktop.FORMAT) and request.schema_version == 'desktop-sft-v1',
+                            'invalid desktop release metadata')
+            verifier = v5.verify_release if memory else desktop.verify_release
+            rows = verifier(request.dataset_version, path.parent)
+            desktop.require(len(rows) == request.sample_count, 'registration count')
         with self.connection.transaction():
             try:
                 return self.connection.execute(
@@ -453,6 +472,8 @@ class RegistryStore:
         fingerprint = _fingerprint(values)
         legacy_values = {key: value for key, value in values.items() if key != "runtime_backend"}
         accepted_fingerprints = {fingerprint}
+        if request.runtime_backend == "emulator":
+            accepted_fingerprints.add(_fingerprint(dict(values, runtime_backend=LEGACY_EMULATOR)))
         if request.runtime_backend == "firecracker":
             accepted_fingerprints.add(_fingerprint(legacy_values))
         run_id = None
@@ -540,7 +561,7 @@ class RegistryStore:
                        (SELECT source FROM datasets d WHERE d.dataset_version = training_runs.dataset_version)
                            AS dataset_source
                 FROM training_runs
-                WHERE status = 'QUEUED' AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')
+                WHERE status = 'QUEUED' AND runtime_backend IN ('firecracker', 'docker', 'emulator', 'osworld')
                   AND config->>'accelerator' = 'h800'
                 ORDER BY created_at, run_id
                 FOR UPDATE SKIP LOCKED
@@ -591,7 +612,7 @@ class RegistryStore:
                 UPDATE training_runs
                 SET status = %s, metrics = %s, checkpoint_uri = %s,
                     updated_at = CURRENT_TIMESTAMP
-                WHERE run_id = %s AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld') AND status = 'RUNNING'
+                WHERE run_id = %s AND runtime_backend IN ('firecracker', 'docker', 'emulator', 'osworld') AND status = 'RUNNING'
                 """,
                 (status, Json(metrics), checkpoint_uri, run_id),
             )
@@ -617,7 +638,7 @@ class RegistryStore:
             row = self.connection.execute(
                 """
                 UPDATE training_runs SET status = 'CANCELED', updated_at = CURRENT_TIMESTAMP
-                WHERE run_id = %s AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')
+                WHERE run_id = %s AND runtime_backend IN ('firecracker', 'docker', 'emulator', 'osworld')
                   AND status IN ('QUEUED', 'RUNNING')
                 RETURNING status
                 """,

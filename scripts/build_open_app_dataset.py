@@ -10,6 +10,7 @@ import re
 import tempfile
 
 from alvarezgui import working_memory as wm
+from alvarezgui.config import canonical_backend
 from alvarezgui.node_agent.android_world_tasks import TRAIN_SEEDS, format_instruction, official_max_steps
 from alvarezgui.policy_output import policy_instruction
 from alvarezgui.policy_training import check_memory_target, load_dataset, validate_rows
@@ -30,14 +31,14 @@ APPS = {
     'org.videolan.vlc': 'VLC', 'com.simplemobiletools.draw.pro': 'Simple Draw Pro',
     'com.android.contacts': 'Contacts',
 }
-HOME = {'firecracker': 'com.android.launcher3', 'docker_emulator': 'com.google.android.apps.nexuslauncher'}
+HOME = {'firecracker': 'com.android.launcher3', 'emulator': 'com.google.android.apps.nexuslauncher'}
 
 
 def entry(ep, steps):
     """Return (app, length of old navigation to replace). None means start on the desktop itself."""
     task = ep['task_name']
     front = [s['observation']['foreground'] for s in steps[:3]]
-    launcher = HOME[ep['runtime_backend']]
+    launcher = HOME[canonical_backend(ep['runtime_backend'])]
     if task == 'SystemCopyToClipboard' and front[:2] == ['ca.zgrs.clipper', launcher]:
         # The teacher immediately left Clipper to use the home search field.
         if steps[0]['decision']['action']['type'] == 'home':
@@ -148,16 +149,18 @@ def build(source: Path, destination: Path, tokenizer, *, keep_extra_step=False):
         steps = grouped[ep['episode_uid']]
         steps.sort(key=lambda s: s['step_id'])
         obs = steps[0]['observation']
-        if obs['foreground'] == HOME[ep['runtime_backend']]:
-            homes[ep['runtime_backend']][obs['image_id']] = steps[0]
+        backend = canonical_backend(ep['runtime_backend'])
+        if obs['foreground'] == HOME[backend]:
+            homes[backend][obs['image_id']] = steps[0]
     rows, audit = [], []
     for ep in ds.episodes:
         eid = ep['legacy_episode_id']
         steps = grouped[ep['episode_uid']]
-        screens = list(homes[ep['runtime_backend']].values())
+        backend = canonical_backend(ep['runtime_backend'])
+        screens = list(homes[backend].values())
         home = screens[ep['task_seed'] % len(screens)]
         items, mode = plan(ep, steps, home, keep_extra_step=keep_extra_step)
-        if items[0][0]['observation']['foreground'] != HOME[ep['runtime_backend']]:
+        if items[0][0]['observation']['foreground'] != HOME[backend]:
             raise ValueError(f'not a desktop: {eid}')
         batch = list(project(ep, items, indexed, source.parent))
         budget = official_max_steps(ep['task_name'])

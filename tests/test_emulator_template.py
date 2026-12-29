@@ -5,8 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from alvarezgui.node_agent.docker_emulator import (
-    GOLDEN_NAME, DockerEmulatorConfig, DockerEmulatorRuntime, DockerEmulatorSlot,
+from alvarezgui.node_agent.emulator import (
+    GOLDEN_NAME, EmulatorConfig, EmulatorRuntime, EmulatorSlot,
 )
 from alvarezgui.node_agent import emulator_template
 from alvarezgui.node_agent.runtime import RuntimeOperationError, SandboxState
@@ -21,8 +21,8 @@ STATE = f"{BOOT}\ngolden-v1\n1\ncom.simplemobiletools.smsmessenger\n".encode()
 
 class GoldenAVDTest(unittest.TestCase):
     def setUp(self):
-        self.slot = DockerEmulatorSlot("gold-test", "http://127.0.0.1:5000")
-        self.runtime = DockerEmulatorRuntime(DockerEmulatorConfig(
+        self.slot = EmulatorSlot("gold-test", "http://127.0.0.1:5000")
+        self.runtime = EmulatorRuntime(EmulatorConfig(
             "docker", Path("."), slots=(self.slot,), golden_reset=True,
         ))
         self.runtime._docker = Mock(return_value=subprocess.CompletedProcess([], 0, IDENTITY))
@@ -34,9 +34,9 @@ class GoldenAVDTest(unittest.TestCase):
         from alvarezgui.node_agent.factory import runtime_from_settings
 
         settings = Settings(_env_file=None, postgres_password="x", minio_root_password="password",
-                            runtime_backend="docker_emulator", docker_emulator_golden_reset=True)
+                            runtime_backend="emulator", emulator_golden_reset=True)
         self.assertTrue(runtime_from_settings(settings).config.golden_reset)
-        self.assertFalse(DockerEmulatorConfig("docker", Path(".")).golden_reset)
+        self.assertFalse(EmulatorConfig("docker", Path(".")).golden_reset)
 
     def test_reset_every_allocation_not_every_step(self):
         r = self.runtime
@@ -134,9 +134,9 @@ class GoldenAVDTest(unittest.TestCase):
 
     def test_background_prefetch_is_optional_and_failure_is_nonfatal(self):
         self.assertIsNone(self.runtime.prefetch_template())
-        r = DockerEmulatorRuntime(DockerEmulatorConfig("docker", Path("."), template_dir=Path("missing")))
+        r = EmulatorRuntime(EmulatorConfig("docker", Path("."), template_dir=Path("missing")))
         self.assertIsNone(r.prefetch_template())
-        r = DockerEmulatorRuntime(DockerEmulatorConfig(
+        r = EmulatorRuntime(EmulatorConfig(
             "docker", Path("."), template_dir=Path("missing"), golden_reset=True))
         with self.assertLogs(level="WARNING"):
             thread = r.prefetch_template()
@@ -160,14 +160,14 @@ class GoldenAVDTest(unittest.TestCase):
 
         report = StringIO()
         with (patch.object(bench_emulator_pool, 'metadata', return_value={}),
-              patch.object(bench_emulator_pool, 'DockerEmulatorRuntime') as constructor,
+              patch.object(bench_emulator_pool, 'EmulatorRuntime') as constructor,
               patch.object(bench_emulator_pool, 'resources', return_value={'pid': 123}),
               patch.object(bench_emulator_pool, 'cpu_seconds', return_value=0),
               patch.object(builder, 'start') as launch):
             runtime = constructor.return_value
             runtime.pool.acquire.return_value = self.slot
             runtime.pool.stats.return_value = {'active': 0}
-            runtime._slot_for = {'b0-0': DockerEmulatorSlot('other', self.slot.base_url)}
+            runtime._slot_for = {'b0-0': EmulatorSlot('other', self.slot.base_url)}
             runtime._adb.return_value = b'clean'
             runtime.observe.return_value = {'screen_width': 1080, 'screen_height': 2400}
             with self.assertRaisesRegex(RuntimeError, 'devices changed'):

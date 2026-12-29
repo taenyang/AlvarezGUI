@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 from alvarezgui.config import Settings
 from alvarezgui.node_agent import emulator_template as template
-from alvarezgui.node_agent.docker_emulator import DockerEmulatorConfig, DockerEmulatorRuntime, DockerEmulatorSlot
+from alvarezgui.node_agent.emulator import EmulatorConfig, EmulatorRuntime, EmulatorSlot
 from alvarezgui.node_agent.runtime import RuntimeOperationError
 from alvarezgui.server import consumer_for_settings, heartbeat
 
@@ -45,7 +45,7 @@ class ElasticEmulatorTest(unittest.TestCase):
 
     def runtime(self, **overrides):
         options = dict(elastic=True, template_dir=self.root, golden_reset=True, capacity=3, min_warm=1)
-        r = DockerEmulatorRuntime(DockerEmulatorConfig('docker', self.root, **(options | overrides)))
+        r = EmulatorRuntime(EmulatorConfig('docker', self.root, **(options | overrides)))
         r._docker = Mock(side_effect=self.docker)
         r._wait_ready = Mock()
         r._adb = Mock(return_value=b"OK\r\n")
@@ -61,7 +61,7 @@ class ElasticEmulatorTest(unittest.TestCase):
 
     def test_requires_worker_and_exclusive_cow_template(self):
         for override in [dict(golden_reset=False), dict(template_dir=None), dict(capacity=17),
-                         dict(slots=(DockerEmulatorSlot('static', 'http://localhost'),)), dict(start_limit=0)]:
+                         dict(slots=(EmulatorSlot('static', 'http://localhost'),)), dict(start_limit=0)]:
             with self.subTest(override=override), self.assertRaises(ValueError):
                 self.runtime(**override)
         r = self.runtime()
@@ -95,6 +95,18 @@ class ElasticEmulatorTest(unittest.TestCase):
         other._docker.assert_not_called()
         p.close()
         other.pool.start('a')
+
+    def test_interactive_pool_refuses_excess_sessions_and_retires_idle_slots(self):
+        runtime = self.runtime(capacity=1, min_warm=0, idle_seconds=0)
+        runtime.pool.start('lab')
+        runtime.create('one', interactive=True)
+        with self.assertRaisesRegex(RuntimeOperationError, '名额已满'):
+            runtime.create('two', interactive=True)
+        self.assertEqual(runtime.pool.stats()['active'], 1)
+        self.assertEqual(runtime.pool.stats()['waiting'], 0)
+        runtime.destroy('one')
+        self.wait(runtime.pool, warm=0, active=0, retiring=0)
+        self.assertEqual(self.created, self.removed)
 
     def test_automatic_refill_eviction_and_task_reset(self):
         r = self.runtime(capacity=2, idle_seconds=0)
@@ -245,10 +257,10 @@ class ElasticEmulatorTest(unittest.TestCase):
         p.start('a')
         self.wait(p, warm=1)
         old = next(iter(p.idle))
-        fresh = DockerEmulatorSlot(old.container_name, 'http://127.0.0.1:5501')
+        fresh = EmulatorSlot(old.container_name, 'http://127.0.0.1:5501')
         r._request = Mock(side_effect=RuntimeOperationError('guest exited'))
         r._verify_golden = Mock()
-        r._reset_golden = DockerEmulatorRuntime._reset_golden.__get__(r)
+        r._reset_golden = EmulatorRuntime._reset_golden.__get__(r)
         r._wait_ready.reset_mock()
         with patch.object(p, 'endpoint', return_value=fresh), self.assertLogs(level='WARNING'):
             r.create('one')
@@ -264,7 +276,7 @@ class ElasticEmulatorTest(unittest.TestCase):
         r = self.runtime(capacity=1, min_warm=0)
         p = r.pool
         p.start('a')
-        r._reset_golden = DockerEmulatorRuntime._reset_golden.__get__(r)
+        r._reset_golden = EmulatorRuntime._reset_golden.__get__(r)
         r._request = Mock(side_effect=RuntimeOperationError('guest exited'))
         r._golden_identity.side_effect = [('cid', 'boot'), ('other', 'boot')]
         with self.assertLogs(level='WARNING'), self.assertRaisesRegex(RuntimeOperationError, 'identity changed'):
@@ -293,7 +305,7 @@ class ElasticEmulatorTest(unittest.TestCase):
         from alvarezgui import server
 
         settings = Settings(_env_file=None, postgres_password='x', minio_root_password='password',
-                            console_password='secret', server_mode='worker', runtime_backend='docker_emulator',
+                            console_password='secret', server_mode='worker', runtime_backend='emulator',
                             data_dir=self.root)
         consumer, app = Mock(), Mock()
         pool = consumer.runtime.pool
@@ -321,9 +333,9 @@ class ElasticEmulatorTest(unittest.TestCase):
     @patch('alvarezgui.server.node_resources', return_value={'cpu_count': 128, 'memory_total_bytes': 128 << 30})
     def test_console_capacity_and_stats(self, resources, store, connect):
         settings = Settings(_env_file=None, postgres_password='x', minio_root_password='password',
-                            runtime_backend='docker_emulator', docker_emulator_elastic=True,
-                            docker_emulator_golden_reset=True, docker_emulator_template_dir=self.root,
-                            sandbox_capacity=8, docker_emulator_slots='')
+                            runtime_backend='emulator', emulator_elastic=True,
+                            emulator_golden_reset=True, emulator_template_dir=self.root,
+                            sandbox_capacity=8, emulator_slots='')
         consumer = consumer_for_settings(settings, Mock(), None)
         self.addCleanup(consumer.close)
         for count in (16, 2):

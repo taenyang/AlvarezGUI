@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import gc
 import hmac
 import json
@@ -20,7 +21,7 @@ from urllib.request import Request, urlopen
 
 from alvarezgui.action import COORDINATE_SPACE
 from alvarezgui.model_families import model_family
-from alvarezgui import working_memory as wm
+from alvarezgui import working_memory as wm, transition as tr, native_tools as nt
 from alvarezgui.policy_output import (FORMAT_ACTION_SPACES, MAX_HISTORY, MAX_TOKENS, OUTPUT_FORMATS, THOUGHT_FORMATS,
                                       format_for, history_steps, parse_policy_output,
                                       policy_history_outcomes, policy_instruction, recent)
@@ -73,11 +74,6 @@ def check_coordinate_space(policy: dict[str, Any], path: Any) -> None:
         )
 
 
-def service_instruction(instruction: str) -> str:
-    """The exact user prompt the policy sees; training rows must reuse it verbatim."""
-    return policy_instruction(instruction)
-
-
 def token_entropies(torch: Any, logits: Any) -> Any:
     """Entropy in nats of each row's next-token distribution; filtered (-inf) tokens contribute 0."""
     return torch.special.entr(torch.softmax(logits.float(), dim=-1)).sum(dim=-1)
@@ -89,7 +85,7 @@ def _request_format(version: str, policy: dict[str, Any], action_space: str) -> 
     output_format = policy["output_format"]
     if FORMAT_ACTION_SPACES[output_format] == action_space:
         return output_format
-    if policy["trained"] or output_format == wm.FORMAT:  # A wiring error, not a model output: serving answers 400, never a retry.
+    if policy["trained"] or output_format in wm.FORMATS:  # A wiring error, not a model output: serving answers 400, never a retry.
         raise ValueError(f"{version} was trained on {output_format}; it cannot act in the "
                          f"{action_space} action space")
     return format_for(action_space, output_format in THOUGHT_FORMATS)
@@ -128,7 +124,7 @@ def _parse_action(raw_output: str, output_format: str = "action-v1", *,
             raise ValueError("non-integer coordinate")
         # One parser for both formats: it enforces the thought a thought checkpoint must emit and
         # rejects one from an action-v1 checkpoint, so neither can silently serve the other's shape.
-        return parse_policy_output(raw_output if output_format == wm.FORMAT else json.dumps(value), output_format,
+        return parse_policy_output(raw_output if output_format in wm.FORMATS else json.dumps(value), output_format,
                                    memory_profile=memory_profile, allow_open_app=allow_open_app)
     except (TypeError, ValueError) as exc:
         raise InvalidActionOutputError(
@@ -156,8 +152,8 @@ def serving_input(request: InferenceRequest, fmt: str, *, evaluation: bool, hist
         budget = MAX_TOKENS[fmt]
     else:
         budget = request.max_tokens or max_tokens or MAX_TOKENS[fmt]
-    if fmt == wm.FORMAT:
-        budget = min(budget, wm.OUTPUT_TOKENS)
+    if fmt in wm.FORMATS:
+        budget = min(budget, MAX_TOKENS[fmt])
     prompt = policy_instruction(
         request.instruction, fmt, recent(request.history, history_steps), None if evaluation else request.hint,
         history_outcomes=history_outcomes, memory=request.memory, memory_profile=memory_profile,
@@ -169,18 +165,22 @@ def serving_input(request: InferenceRequest, fmt: str, *, evaluation: bool, hist
 def parse_served_action(raw: str, fmt: str, request: InferenceRequest, profile: str | None,
                         tokenizer: Any, *, evaluation: bool = False) -> tuple[dict, bool]:
     """Keep the original completion for auditing and the token limit. Never repair actions."""
-    if evaluation:
+    if evaluation or fmt in nt.SPACES:
         # Parse the entire response, including duplicate keys and any leading prose.
         action = parse_policy_output(raw, fmt, memory_profile=profile, allow_open_app=request.allow_open_app)
     else:
         action = _parse_action(raw, fmt, memory_profile=profile, allow_open_app=getattr(request, 'allow_open_app', False))
-    if fmt != wm.FORMAT:
+    if fmt not in wm.FORMATS:
         return action, False
+    if fmt in nt.VISUAL:
+        tr.validate(action['transition'], first=not request.history)
     # Keep the wire text and sampled tokens untouched; consumers only see validated operations.
     update = action['memory_update']
-    delta = wm.decode_update(request.memory, update, profile)
-    after = wm.apply(request.memory, delta, profile=profile)
-    wm.check_tokens(after, tokenizer, raw)
+    delta = wm.decode_update(request.memory, update, profile, fmt=fmt)
+    after = wm.apply(request.memory, delta, profile=profile, fmt=fmt)
+    if fmt in nt.SPACES:
+        nt.check_finish(action, fmt, request.instruction, after)
+    wm.check_tokens(after, tokenizer, raw, output_format=fmt)
     action['memory_update'] = delta
     return action, profile == wm.GATED and delta is not update
 
@@ -318,13 +318,12 @@ class PolicyModelService:
         check_coordinate_space(policy, path)
         if policy.get("inference_mode") is not None:
             raise ValueError("unsupported checkpoint inference mode")
-        if policy.get("visual_views", "full") != "full":
-            raise ValueError("unsupported checkpoint visual views")
+        nt.validate_checkpoint(policy)
         max_tokens = policy.get("max_tokens", MAX_TOKENS[output_format])
         trained = "output_format" in policy
         if type(max_tokens) is not int or not 1 <= max_tokens <= 4096:
             raise ValueError("invalid checkpoint token budget")
-        window = wm.WINDOW if not trained and output_format == wm.FORMAT else history_steps(policy)
+        window = wm.WINDOW if not trained and output_format in wm.FORMATS else history_steps(policy)
         outcomes = policy_history_outcomes(policy)
         legacy_memory_marker(policy)
         profile = policy.get('memory_profile') if trained else self.base_memory_profile
@@ -388,8 +387,9 @@ class PolicyModelService:
             model, processor = self._model(request.model_version)
             policy = self.policy_configs[request.model_version]
             output_format = _request_format(request.model_version, policy, request.action_space)
-            content = [{"type": "image", "image": image}]
-            if output_format == wm.FORMAT:
+            content = [{"type": "image", "image": frame}
+                       for frame in nt.serving_views(request, image, output_format, _read_image)]
+            if output_format in wm.FORMATS:
                 wm.check_tokens(request.memory, processor.tokenizer)
             prompt, budget = serving_input(
                 request, output_format, evaluation=self.evaluation, history_steps=policy["history_steps"],
@@ -427,19 +427,40 @@ class PolicyModelService:
                   request: InferenceRequest) -> tuple[str, float | None]:
         """Returns the decoded output and its mean per-token sampling entropy (nats)."""
         family = model_family(model.config)
+        template = family.chat_template_kwargs
+        fmt = self.policy_configs.get(request.model_version, {}).get('output_format')
+        if fmt in nt.SPACES:
+            nt.check_family(family)
+            template = {**template, 'tools': nt.definitions(fmt, request.allow_open_app, nt.needs_answer(fmt, request.instruction))}
         inputs = processor.apply_chat_template(
             messages,
             tokenize=True,
             add_generation_prompt=True,
             return_dict=True,
             return_tensors="pt",
-            **family.chat_template_kwargs,
+            **template,
         ).to(model.device)
         generation_args: dict[str, Any] = {
             "max_new_tokens": request.max_tokens,
             **family.generate_kwargs,
             "do_sample": request.temperature > 0,
         }
+        if fmt in nt.SPACES:
+            from alvarezgui.tool_grammar import grammar
+            try:
+                import xgrammar as xgr
+                from xgrammar.contrib.hf import LogitsProcessor
+            except ImportError as exc:
+                raise ModelServiceDependencyError('V7 HF decoding requires xgrammar') from exc
+            # Per checkpoint, evicted with the policy. Matchers must never cross requests.
+            policy = self.policy_configs[request.model_version]
+            if '_grammar_compiler' not in policy:
+                info = xgr.TokenizerInfo.from_huggingface(processor.tokenizer,
+                                                          vocab_size=model.config.text_config.vocab_size)
+                policy['_grammar_compiler'] = xgr.GrammarCompiler(info)
+            compiled = policy['_grammar_compiler'].compile_grammar(
+                grammar(fmt, request.allow_open_app, not request.history, nt.needs_answer(fmt, request.instruction)))
+            generation_args['logits_processor'] = [LogitsProcessor(compiled)]
         if request.temperature > 0:
             generation_args["temperature"] = request.temperature
             if request.seed is not None:
@@ -456,9 +477,11 @@ class PolicyModelService:
         ]
         text = processor.batch_decode(
             trimmed,
-            skip_special_tokens=True,
+            skip_special_tokens=fmt not in nt.SPACES,
             clean_up_tokenization_spaces=False,
         )[0]
+        if fmt in nt.SPACES:
+            text = text.removesuffix('<|im_end|>')
         return text, entropy if entropy is not None and math.isfinite(entropy) else None
 
 
@@ -536,10 +559,22 @@ class _ModelServer(ThreadingHTTPServer):
     request_queue_size = 256
 
 
+def _bind_public_server(host: str) -> _ModelServer:
+    # Bind directly: a probe followed by a second bind races other host-network pods.
+    first, last = 8577, 8999
+    for port in range(first, last + 1):
+        try:
+            return _ModelServer((host, port), _Handler)
+        except OSError as exc:
+            if exc.errno != errno.EADDRINUSE:
+                raise
+    raise OSError(errno.EADDRINUSE, f"No free H800 model API port in {first}-{last}")
+
+
 def serve(service: PolicyModelService, host: str, port: int, *, token: str | None = None,
-          ready_file: Path | None = None) -> None:
+          ready_file: Path | None = None, public_deployment: bool = False) -> None:
     """``token`` guards every POST (needed off loopback); ``ready_file`` receives the bound port."""
-    server = _ModelServer((host, port), _Handler)
+    server = _bind_public_server(host) if public_deployment else _ModelServer((host, port), _Handler)
     server.service = service
     server.token = token
     if ready_file is not None:

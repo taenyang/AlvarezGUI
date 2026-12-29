@@ -72,7 +72,7 @@ class AndroidWorldTest(unittest.TestCase):
 
         runtime = AndroidRuntime(SimpleNamespace(api_timeout=1, android_world_emulator=False))
         task = resolve_android_task("android_world", "android_world:SimpleSmsSend:42")
-        with self.assertRaisesRegex(InvalidStateError, "requires Docker/Emulator"):
+        with self.assertRaisesRegex(InvalidStateError, "requires Emulator"):
             runtime._initialize_android_world("s", task)
 
     def test_aosp_package_mapping_covers_launch_and_open_app_oracle(self) -> None:

@@ -11,11 +11,12 @@ from pathlib import Path
 import shutil
 import tempfile
 
+from alvarezgui.config import canonical_backend
 from alvarezgui.node_agent.android_world_tasks import DOCKER_TASKS, official_max_steps
 from alvarezgui.policy_training import load_dataset, validate_rows
 from alvarezgui.rsi_policy import POLICY
 from alvarezgui.sft_plan import make_plan
-from alvarezgui.trajectory import FORMAT, TrajectoryDataset, assemble, jsonl
+from alvarezgui.trajectory import FORMAT, TrajectoryDataset, assemble
 from build_teacher_dataset import load
 from review_replay import inspect_steps, route_key
 from rsi_quality import _validate, raw_examples
@@ -46,7 +47,7 @@ def read_ledgers(directories, historical):
                 result = work / 'results.jsonl'
                 if result.is_file():
                     stats = json.loads(result.read_bytes().splitlines()[-1])
-                    if (stats['task'], stats['seed'], stats['model'], stats['runtime_backend']) != (task, seed, TEACHER, 'docker_emulator'):
+                    if (stats['task'], stats['seed'], stats['model'], canonical_backend(stats['runtime_backend'])) != (task, seed, TEACHER, 'emulator'):
                         raise ValueError('unexpected recorder metadata')
                     for entry in stats['usage']:
                         usage.update({k: v for k, v in entry.items() if type(v) is int})
@@ -70,7 +71,7 @@ def read_ledgers(directories, historical):
                 records[eid] = dict(task=task, seed=seed, episode_id=eid, attempt=item['work'],
                                     steps=len(rows), targets=len(targets), budget=official_max_steps(task),
                                     mistakes=[x['step_id'] for x in rows if x.get('mistake')],
-                                    teacher=TEACHER, lane='clean', runtime_backend='docker_emulator', student_prefix_steps=0)
+                                    teacher=TEACHER, lane='clean', runtime_backend='emulator', student_prefix_steps=0)
     if not raw:
         raise ValueError('no admitted trajectories')
     chosen, dropped = raw_examples(raw, historical, set(DOCKER_TASKS))
@@ -90,7 +91,7 @@ def label_device(ds, records, root):
         record = records[ep['legacy_episode_id']]
         record.update(route=route_key(task, steps), goal_sha256=hashlib.sha256(ep['goal'].encode()).hexdigest(),
                       flags=[], actions=[s['decision']['action']['type'] for s in steps])
-        if ep['runtime_backend'] != 'docker_emulator' or not ep['outcome']['success']:
+        if canonical_backend(ep['runtime_backend']) != 'emulator' or not ep['outcome']['success']:
             raise ValueError('missing official device grade')
         for step, hint in zip(steps, inspect_steps(steps, task, root), strict=True):
             if not hint['target']:

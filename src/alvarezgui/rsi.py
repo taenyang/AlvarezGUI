@@ -19,10 +19,11 @@ from math import comb
 
 from psycopg.types.json import Json
 
+from alvarezgui.config import LEGACY_EMULATOR, canonical_backend
 from alvarezgui.node_agent.android_world_tasks import (
     DOCKER_TASKS, NOOP_EVAL_TASKS, TASK_SETS, official_max_steps, parse_app_image, runtime_for_task,
 )
-from alvarezgui import working_memory as wm
+from alvarezgui import rsi_signals, working_memory as wm
 from alvarezgui.policy_output import history_steps, invalid_policy_output
 from alvarezgui.registry import RecipeRef, RegistryStore
 from alvarezgui.rsi_policy import ASSEMBLE, POLICY, STAGES
@@ -115,6 +116,10 @@ def diagnose(rows: list[dict], base_version: str) -> tuple[dict[str, list[dict]]
                  "invalid_output": sum(t["state"] == "invalid_output" for t in usable)}
         if any(t['state'] == 'timeout' and (t.get('max_repeat') or 0) >= 5 for t in usable):
             entry['repeat_timeout'] = True
+        entry['stuck_trials'] = sum(t['state'] != 'ok' and t.get('max_stuck', 0) >= 3 for t in usable)
+        entry['failed_stops'] = sum(t['state']=='fail' and t.get('final_action')=='terminate' for t in usable)
+        if any(t['state']=='timeout' and t.get('max_stuck',0)>=5 for t in usable):
+            entry['repeat_timeout'] = True
         if ok == 0:
             buckets["timeout" if timed_out * 2 >= len(usable) else "never"].append(entry)
         elif ok < len(usable):
@@ -134,6 +139,7 @@ def targets(buckets: dict[str, list[dict]]) -> list[dict]:
     """
     return [{"task": e["task"], "bucket": b, "seeds": SEEDS_BY_BUCKET[b],
              "repeat_timeout": e.get("repeat_timeout", False),
+             "stuck_trials": e.get("stuck_trials",0), "failed_stops": e.get("failed_stops",0),
              "base_ok": e["ok"], "base_n": e["n"], "base_timeout": e["timeout"],
              "base_invalid_output": e.get("invalid_output", 0), "runtime_backend": runtime_for_task(e['task'])}
             for b in TARGET_ORDER for e in buckets.get(b, []) if e['task'] not in NOOP_EVAL_TASKS]
@@ -326,13 +332,15 @@ def fetch_trials(connection, eval_id: str, *, official: bool = False, repeats: b
     ).fetchall()
     latest: dict[tuple, dict] = {}
     timeout_ids = {}
+    failed_ids = {}
     for row in rows:
         parsed = parse_app_image(row["app_image"])
         if not parsed or row["app_image"] not in EVAL_IMAGES:
             continue
         state = classify(row["result"], row["status"])
         expected = runtime_for_task(parsed[0])
-        if (row.get('runtime_backend', expected) != expected or row.get('actual_runtime_backend') not in (None, expected)):
+        if (canonical_backend(row.get('runtime_backend', expected)) != expected
+                or canonical_backend(row.get('actual_runtime_backend')) not in (None, expected)):
             state = 'infra'
         if row["cancel_reason"] or (official and (row["max_steps"] != official_max_steps(parsed[0])
                                                   or row["temperature"] != 0)):
@@ -343,8 +351,15 @@ def fetch_trials(connection, eval_id: str, *, official: bool = False, repeats: b
             continue
         latest[slot] = {"version": row["version"], "task": row["app_image"].split(":")[1],
                         "trial": row["seed"], "state": state}
+        if repeats and state in ('timeout', 'fail'):
+            failed_ids[slot] = row['episode_id']
         if repeats and state == 'timeout':
             timeout_ids[slot] = (row['episode_id'], row['max_steps'])
+    if failed_ids:
+        evidence = rsi_signals.inspect_steps(connection, failed_ids.values())
+        for slot, eid in failed_ids.items():
+            if latest[slot]['state'] in ('timeout','fail') and eid in evidence:
+                latest[slot].update(evidence[eid])
     # Only inspect the selected attempt. A failed infra retry must not overwrite a scored slot.
     if timeout_ids:
         selected = {eid: (latest[slot], budget) for slot, (eid, budget) in timeout_ids.items()
@@ -368,14 +383,21 @@ def fetch_trials(connection, eval_id: str, *, official: bool = False, repeats: b
     return sorted(latest.values(), key=lambda r: (r["version"], r["task"], r["trial"]))
 
 
-def complete_diagnosis(trials: list[dict], base_version: str) -> tuple[dict, list[dict]]:
+def complete_diagnosis(trials: list[dict], base_version: str, *, include_flaky=False) -> tuple[dict, list[dict]]:
     groups = defaultdict(list)
     for row in trials:
         if row["version"] == base_version:
             groups[row["task"]].append(row)
     complete = [r for group in groups.values() if len(scored(group)) == GATE3["eval_trials"] == len(group)
                 and {r["trial"] for r in group} == set(range(GATE3["eval_trials"])) for r in group]
-    return diagnose(complete, base_version)
+    buckets, picks = diagnose(complete, base_version)
+    if include_flaky:
+        for item in buckets['flaky']:
+            if item['ok'] <= 2 and item['task'] not in NOOP_EVAL_TASKS:
+                # Preserve the original counts and never classify these as persistent zeroes.
+                pick = targets({'never':[item]})[0]
+                picks.append(dict(pick, bucket='flaky'))
+    return buckets, picks
 
 
 def outdated_champion(row: dict, current: str) -> bool:
@@ -439,17 +461,32 @@ def validate_recording(connection, row: dict, *, auto_student: bool = False) -> 
         from alvarezgui.rsi_correction import deployment
         deployment(connection, row["base_version"])
     for target in row["targets"]:
-        if target.get('runtime_backend', runtime_for_task(target['task'])) != runtime_for_task(target['task']):
+        expected = runtime_for_task(target['task'])
+        if canonical_backend(target.get('runtime_backend', expected)) != expected:
             raise ValueError(f"{target['task']}：录制环境与正式路由不匹配")
         count = target.get("recovery_count", int(bool(target.get("recovery"))))
         if (type(count) is not int or not 0 <= count <= 2 or count >= target.get("seeds", RECORD["min_variants"])
                 or bool(count) != bool(target.get("recovery")) or (count and not target.get("recovery_skill"))):
             raise ValueError(f"{target['task']}：请指定具体恢复技能和合法的示范配额，至少保留一条 clean")
     trials = fetch_trials(connection, row["prev_eval_id"], official=True)
-    _, targets = complete_diagnosis(trials, row["base_version"])
+    flaky = diagnosis.get('strategy', {}).get('config', {}).get('include_flaky', False)
+    _, targets = complete_diagnosis(trials, row["base_version"], include_flaky=flaky)
     invalid = {t["task"] for t in row["targets"]} - {t["task"] for t in targets}
     if invalid:
-        raise ValueError("这些题不是完整判分的 0/4，请移除或补评后重新诊断：" + "、".join(sorted(invalid)))
+        raise ValueError("这些题不符合本轮完整判分和选题策略，请移除或补评后重新诊断：" + "、".join(sorted(invalid)))
+
+
+def _round_backends(row: dict) -> dict:
+    # Normalize only runtime metadata from historical JSON, never teacher text or frozen inputs.
+    for entries in (row.get("targets", []), row.get("recording", {}).values(),
+                    *row.get("diagnosis", {}).get("buckets", {}).values()):
+        for entry in entries:
+            if isinstance(entry, dict) and "runtime_backend" in entry:
+                entry["runtime_backend"] = canonical_backend(entry["runtime_backend"])
+    groups = (row.get("decision") or {}).get("by_runtime", {})
+    if LEGACY_EMULATOR in groups:
+        groups.setdefault("emulator", groups.pop(LEGACY_EMULATOR))
+    return row
 
 
 class RsiStore:
@@ -506,11 +543,13 @@ class RsiStore:
         # Any base may be chosen; a non-champion base is an experiment round and the verdict never promotes it.
         parent = self.champion(lock=True)
         trials = fetch_trials(self.connection, prev_eval_id, official=True, repeats=True)
-        buckets, picks = complete_diagnosis(trials, base_version)
+        buckets, picks = complete_diagnosis(trials, base_version,
+                                              include_flaky=bool(strategy and strategy['config'].get('include_flaky')))
         if not any(buckets.values()):
             raise ValueError("没有完整判分的正式题，请使用已结束的四次验收评测")
         history = self.protection_history(base_version)
-        diagnosis = {"policy_version": POLICY["version"], "stage_versions": STAGE_VERSIONS, "champion": parent, "buckets": buckets, "trials": len(trials),
+        diagnosis = {"policy_version": POLICY["version"], "stage_versions": STAGE_VERSIONS, "champion": parent, "buckets": buckets,
+                     "signals_version": rsi_signals.VERSION, "trials": len(trials),
                      "same_state": same_state, "protection_history": history,
                      "infra": sum(t["state"] == "infra" for t in trials)}
         diagnosis['output_format'] = snapshot['config']['output_format'] if snapshot else wm.FORMAT
@@ -559,13 +598,22 @@ class RsiStore:
 
     def get(self, round_id: str, *, lock: bool = False) -> dict | None:
         sql = "SELECT * FROM rsi_rounds WHERE round_id = %s" + (" FOR UPDATE" if lock else "")
-        return self.connection.execute(sql, (round_id,)).fetchone()
+        row = self.connection.execute(sql, (round_id,)).fetchone()
+        return _round_backends(row) if row else None
 
     def list(self, limit: int = 50) -> list[dict]:
-        return self.connection.execute(
+        rows = self.connection.execute(
             "SELECT * FROM rsi_rounds ORDER BY created_at DESC LIMIT %s", (limit,)).fetchall()
+        return [_round_backends(row) for row in rows]
 
     def update(self, round_id: str, **fields) -> dict:
+        # Only at the end of automatic diagnosis, never overwrite an operator's saved quotas.
+        if fields.get('status') == 'DIAGNOSED' and fields.get('targets'):
+            current = self.get(round_id, lock=True)
+            if (current and current['status']=='DIAGNOSING' and
+                    current['diagnosis'].get('signals_version') == rsi_signals.VERSION):
+                fields['targets'] = [rsi_signals.recovery_plan(t) if not t.get('quota_manual') else t
+                                     for t in fields['targets']]
         unknown = set(fields) - ROUND_FIELDS
         if unknown:
             raise ValueError(f"unknown round fields: {sorted(unknown)}")
@@ -578,7 +626,7 @@ class RsiStore:
         ).fetchone()
         if row is None:
             raise LookupError(round_id)
-        return row
+        return _round_backends(row)
 
     def delete(self, round_id: str) -> bool:
         return self.connection.execute(

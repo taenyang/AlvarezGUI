@@ -14,7 +14,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from alvarezgui import working_memory as wm
+from alvarezgui import working_memory as wm, transition as tr, native_tools as nt, tool_review
 from alvarezgui.action import COORDINATE_SPACE
 from alvarezgui.sft_plan import BUCKETS, classify, make_plan
 from alvarezgui.model import RolloutTrace, rollout_input_digest
@@ -60,14 +60,16 @@ def _validate_protocol(row: dict[str, Any], output_format: str, history_outcomes
     if not isinstance(prompt, str) or not prompt.strip():
         raise DatasetValidationError("final user prompt must be non-empty text")
     profile = row.get('memory_profile')
-    if profile is not None and (profile not in wm.PROFILES or output_format != wm.FORMAT):
-        raise DatasetValidationError('unsupported memory profile or output format')
+    try:
+        wm.validate_profile(output_format, profile)
+    except ValueError as exc:
+        raise DatasetValidationError(str(exc)) from exc
     instruction = row.get("instruction")
     allow_open_app = row.get('allow_open_app', False)
     if type(allow_open_app) is not bool or (allow_open_app and (
             profile != wm.PATCH or parse_app_image(str(row.get('app_image', ''))) is None)):
         raise DatasetValidationError('open_app requires AndroidWorld V4 Patch')
-    if output_format == wm.FORMAT:
+    if output_format in wm.FORMATS:
         if (not instruction or len(turns) != 2 or not isinstance(row.get('memory'), dict) or history_outcomes
                 or row.get('history_steps') != wm.WINDOW or not isinstance(row.get('history'), list)
                 or not isinstance(row.get('episode_id'), str) or not row['episode_id']
@@ -99,17 +101,28 @@ def _validate_protocol(row: dict[str, Any], output_format: str, history_outcomes
     if row.get("invalid_output") is True and isinstance(turns[-1].get("content"), str):
         return  # A rejected rollout output, trained only with its (negative) policy advantage.
     try:
-        parsed = parse_policy_output(turns[-1].get("content"), output_format, memory_profile=profile,
+        if output_format not in nt.SPACES and 'tool_calls' in turns[-1]:
+            raise ValueError('tool calls require a tool protocol')
+        if output_format in nt.SPACES:
+            if set(turns[0]) != {'role', 'content'} or 'tools' in row:
+                raise ValueError('V7 tools are selected only by the serving policy')
+            target = nt.target(row)
+            if nt.assistant(target) != turns[-1]:
+                raise ValueError('noncanonical V7 assistant message or argument types')
+        parsed = parse_policy_output(nt.completion(row), output_format, memory_profile=profile,
                                      allow_open_app=allow_open_app)
-        if output_format == wm.FORMAT:
-            wm.decode_update(row['memory'], parsed['memory_update'], profile)
+        if output_format in wm.FORMATS:
+            delta = wm.decode_update(row['memory'], parsed['memory_update'], profile, fmt=output_format)
+            if output_format in nt.SPACES:
+                after = wm.apply(row['memory'], delta, profile=profile, fmt=output_format)
+                nt.check_finish(parsed, output_format, instruction, after)
             if 'memory_update' in row and row['memory_update'] != parsed['memory_update']:
                 raise ValueError('inconsistent memory_update')
         if supervision == 'action_only':
-            if output_format == wm.FORMAT and list(json.loads(turns[-1]['content']))[:3] != ['thought', wm.output_key(profile), 'type']:
+            if output_format in wm.FORMATS and list(json.loads(turns[-1]['content']))[:3] != ['thought', wm.output_key(profile), 'type']:
                 raise ValueError('action_only requires thought and memory_update before type')
             _action_boundary(turns[-1]['content'])
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, KeyError) as exc:
         raise DatasetValidationError(f"assistant completion is not valid {output_format}: {exc}") from exc
 
 
@@ -200,7 +213,7 @@ def memory_rebuild(row: dict, variant: str) -> dict | None:
     delta = wm.structured_update(target['thought'], state)
     if not delta.get('set'):
         return None
-    prompt = policy_instruction(row['instruction'], wm.FORMAT, row['history'], memory=state, memory_profile=profile,
+    prompt = policy_instruction(row['instruction'], row['output_format'], row['history'], memory=state, memory_profile=profile,
                                 allow_open_app=row.get('allow_open_app', False))
     if profile in wm.V4:
         target = wm.v4_target(state, {'thought': target['thought'], 'memory_update': delta,
@@ -223,6 +236,8 @@ def validate_rows(rows: list[dict[str, Any]], output_format: str,
 
     ``algorithm=None`` is an upload, whose trainer is not chosen yet: per-algorithm rules are skipped.
     """
+    if output_format in (wm.DESKTOP_FORMAT, *nt.VISUAL) and algorithm not in (None, 'sft'):
+        raise DatasetValidationError('desktop memory currently requires SFT')
     if rows and any(r.get('memory_profile') != rows[0].get('memory_profile') for r in rows):
         raise DatasetValidationError('rows disagree on memory profile')
     declared = {bool(row.get("history_outcomes", False)) for row in rows}
@@ -236,13 +251,20 @@ def validate_rows(rows: list[dict[str, Any]], output_format: str,
                                              "the dataset does not declare history_outcomes")
     for row in rows:
         _validate_protocol(row, output_format, history_outcomes)
+        if output_format in nt.VISUAL:
+            try:
+                tool_review.check_row(row)
+            except (TypeError, ValueError, KeyError) as exc:
+                raise DatasetValidationError(str(exc)) from exc
+        elif 'history_images' in row or 'history_image_sha256' in row:
+            raise DatasetValidationError('historical images require V6')
         if row.get('allow_open_app') and algorithm not in (None, 'sft'):
             raise DatasetValidationError('open_app training rows are SFT only')
         if algorithm not in (None, 'sft') and 'sft_supervision' in row:
             raise DatasetValidationError('sft_supervision is only valid for SFT')
         if 'memory_variant' in row and (row.get('memory_profile') not in wm.SLOTTED or algorithm not in (None, 'sft')):
             raise DatasetValidationError('memory variants require slotted memory SFT')
-        if algorithm == 'sft' and row.get('memory_profile') in wm.PROFILES:
+        if algorithm == 'sft' and row.get('memory_profile') in wm.PROFILES and output_format not in nt.SPACES:
             _action_boundary(row['conversations'][-1]['content'])
         if algorithm == "sft" and "sft_weight" in row:
             weight = row["sft_weight"]
@@ -262,10 +284,10 @@ def validate_rows(rows: list[dict[str, Any]], output_format: str,
         # their logprob must be trained as sampled, so a long thought is the reward's business, not a reject.
         if algorithm is not None and output_format in THOUGHT_FORMATS and algorithm not in POLICY_ALGORITHMS:
             thought = str(json.loads(row["conversations"][-1]["content"]).get("thought", ""))
-            limit = wm.WORDS if output_format == wm.FORMAT else THOUGHT_MAX_WORDS
+            limit = wm.WORDS if output_format in wm.FORMATS else THOUGHT_MAX_WORDS
             if len(thought.split()) > limit:
                 raise DatasetValidationError(f"row {row.get('id')!r} thought exceeds {limit} words")
-    if output_format == wm.FORMAT and algorithm not in POLICY_ALGORITHMS:
+    if output_format in wm.FORMATS and algorithm not in POLICY_ALGORITHMS:
         # Sampling order is independent of execution order. History-only steps
         # may separate targets; their updates are checked by canonical export.
         observed = {}
@@ -286,11 +308,24 @@ def validate_rows(rows: list[dict[str, Any]], output_format: str,
                 raise DatasetValidationError('memory variant does not reproduce its canonical step')
         for (eid, sid), row in observed.items():
             previous = observed.get((eid, sid - 1))
+            if output_format in nt.VISUAL:
+                for back, digest in enumerate(reversed(row['history_image_sha256']), 1):
+                    past = observed.get((eid, sid - back))
+                    if past and past['image_sha256'] != digest:
+                        raise DatasetValidationError('V6 historical frame mismatch')
+                if previous and (previous['done'] or row['history_image_sha256'] !=
+                                 (previous['history_image_sha256'] + [previous['image_sha256']])[-tr.FRAMES:]):
+                    raise DatasetValidationError('inconsistent V6 frame transition')
             if previous:
-                target = json.loads(previous['conversations'][-1]['content'])
+                target = nt.target(previous)
                 profile = previous.get('memory_profile')
-                delta = wm.decode_update(previous['memory'], target.pop(wm.output_key(profile)), profile)
-                if wm.apply(previous['memory'], delta, profile=profile) != row['memory']:
+                if output_format in nt.SPACES:
+                    for key in nt.EXTRA:
+                        target.pop(key, None)  # stored for auditing, not part of executed history
+                    if (previous.get('source') == 'derived-open-app') != row.get('synthetic_previous', False):
+                        raise DatasetValidationError('inconsistent synthetic launch provenance')
+                delta = wm.decode_update(previous['memory'], target.pop(wm.output_key(profile)), profile, fmt=output_format)
+                if wm.apply(previous['memory'], delta, profile=profile, fmt=output_format) != row['memory']:
                     raise DatasetValidationError('inconsistent episode memory transition')
                 if row['history'] != (previous['history'] + [target])[-wm.WINDOW:]:
                     raise DatasetValidationError('inconsistent episode history transition')
@@ -450,7 +485,12 @@ def _messages(row: dict[str, Any], image: Any) -> list[dict[str, Any]]:
         if turn["role"] == "user":
             content = [{"type": "image", "image": value} for value in images]
             content.append({"type": "text", "text": turn["content"]})
-        messages.append({"role": turn["role"], "content": content})
+        elif row.get('output_format') in nt.VISUAL:
+            content = [{'type': 'text', 'text': content}]
+        message = {'role': turn['role'], 'content': content}
+        if row.get('output_format') in nt.SPACES and turn['role'] == 'assistant':
+            message['tool_calls'] = turn['tool_calls']
+        messages.append(message)
     return messages
 
 
@@ -479,12 +519,19 @@ def _prepare(
     image_device: str | None = None,
 ) -> tuple[Any, int]:
     image = _read_image(Path(row["image"]).as_uri(), 30)
+    if row.get('output_format') in nt.VISUAL:
+        image = tr.views(image, row['history'], row['history_images'],
+                         lambda path: _read_image(Path(path).as_uri(), 30))
     messages = _messages(row, image)
     if not prompt_only and _verify_trace(row):
         row['_input_digest'] = rollout_input_digest(row['conversations'][0]['content'], image)
     if prompt_only:
         messages = messages[:-1]
     template_kwargs = family.chat_template_kwargs
+    if row.get('output_format') in nt.SPACES:
+        nt.check_family(family)
+        template_kwargs = {**template_kwargs, 'tools': nt.definitions(
+            row['output_format'], row.get('allow_open_app', False), nt.needs_answer(row['output_format'],row['instruction']))}
     if image_device is not None:
         template_kwargs = {**template_kwargs, 'processor_kwargs': {'images_kwargs': {'device': image_device}}}
     batch = processor.apply_chat_template(
@@ -525,8 +572,35 @@ def _action_start(tokenizer: Any, content: str, completion_ids: list[int]) -> in
     return _completion_offsets(tokenizer, content, completion_ids)[0]
 
 
+def _tool_loss_weights(tokenizer, content, completion_ids):
+    # The metadata precedes the call, so the V6 type/transition boundary no longer applies.
+    encoded = tokenizer(content, add_special_tokens=False, return_offsets_mapping=True)
+    ids, spans = encoded['input_ids'], encoded['offset_mapping']
+    if not ids or len(ids) != len(spans) or completion_ids[:len(ids)] != list(ids):
+        raise DatasetValidationError('native tool labels differ from the checkpoint chat template')
+    # Preserve 20% for visual feedback, split between the observation and the
+    # decision (intent with optional recovery, or terminal verification).
+    bounds = [0]
+    thought = ',"thought":'
+    start = content.index(thought)
+    _, decision = json.JSONDecoder().raw_decode(content, start + len(thought))
+    for boundary in (content.index(',"memory":'), start, decision, content.index('<tool_call>\n')):
+        bounds.append(next((i for i, (left, _) in enumerate(spans) if left >= boundary), len(ids)))
+    if bounds[-1] >= len(ids) or spans[bounds[-1]][0] != content.index('<tool_call>\n'):
+        raise DatasetValidationError('cannot isolate the native tool call')
+    bounds.append(len(completion_ids))  # include EOS in action loss
+    weights = []
+    for start, end, mass in zip(bounds, bounds[1:], (0.10, 0.20, 0.15, 0.10, 0.45)):
+        if start >= end:
+            raise DatasetValidationError('invalid native tool supervision boundary')
+        weights.extend([mass / (end - start)] * (end - start))
+    return weights
+
+
 def _structured_loss_weights(tokenizer: Any, content: str, completion_ids: list[int]) -> list[float]:
     """Allocate per-row loss mass, so long source strings cannot drown out the action."""
+    if '\n\n<tool_call>\n' in content:
+        return _tool_loss_weights(tokenizer, content, completion_ids)
     action, spans = _completion_offsets(tokenizer, content, completion_ids)
     _, end = json.JSONDecoder().raw_decode(content, len('{"thought":'))
     if not content.startswith((',"memory_update":', ',"memory":'), end):
@@ -537,6 +611,15 @@ def _structured_loss_weights(tokenizer: Any, content: str, completion_ids: list[
     # Keep the action (including EOS) at 55%. Avoid rewarding empty JSON as much as a real update.
     target = json.loads(content)
     # Both v4 arms get identical field mass, including copying unchanged state vs {}.
+    if 'transition' in target:
+        # Keep a distinct action budget; the longer feedback text must not dominate coordinates.
+        boundary = content.rfind(',"transition":')
+        split = next((i for i, (left, _) in enumerate(spans) if left >= boundary), len(spans))
+        if not action < split < len(spans) or not content.endswith('}}'):
+            raise DatasetValidationError('V6 transition must follow the action')
+        return ([0.15 / memory] * memory + [0.20 / (action-memory)] * (action-memory)
+                + [0.45 / (split-action)] * (split-action)
+                + [0.20 / (len(completion_ids)-split)] * (len(completion_ids)-split))
     memory_mass = 0.25 if 'memory' in target or target['memory_update'] else 0.05
     return ([(0.45 - memory_mass) / memory] * memory +
             [memory_mass / (action - memory)] * (action - memory) +
@@ -633,14 +716,16 @@ def _restore_sampled_ids(batch: Any, p: int, tokenizer: Any, trace: RolloutTrace
 
 
 def check_memory_target(row: dict, tokenizer: Any) -> None:
-    # Teacher and serving budget the JSON body. Template EOS/newline stay in labels,
+    # Teacher and serving budget the full native call or JSON body. Template EOS/newline stay in labels,
     # but are not part of the reply returned by the model service.
     try:
         content = row['conversations'][-1]['content']
         profile = row.get('memory_profile')
-        delta = wm.decode_update(row['memory'], json.loads(content)[wm.output_key(profile)], profile)
+        fmt = row.get('output_format')
+        delta = wm.decode_update(row['memory'], json.loads(content)[wm.output_key(profile)], profile, fmt=fmt)
         wm.check_tokens(row['memory'], tokenizer)
-        wm.check_tokens(wm.apply(row['memory'], delta, profile=profile), tokenizer, content)
+        wm.check_tokens(wm.apply(row['memory'], delta, profile=profile, fmt=fmt), tokenizer, nt.completion(row),
+                        output_format=row.get('output_format'))
     except (ValueError, KeyError, TypeError, IndexError) as exc:
         raise DatasetValidationError(f"row {row.get('id')!r}: {exc}") from exc
 
@@ -665,7 +750,7 @@ def _masked_batch(
             and _restore_sampled_ids(batch, prompt_length, processor.tokenizer, trace,
                                      row['conversations'][-1]['content'], torch)):
         row['_restored_sampled_ids'] = True
-    if row.get('output_format') == wm.FORMAT and not row.get('invalid_output'):
+    if row.get('output_format') in wm.FORMATS and not row.get('invalid_output'):
         check_memory_target(row, processor.tokenizer)
     labels = batch.input_ids.clone()
     if row.get('sft_supervision') == 'action_only':
@@ -991,8 +1076,7 @@ def train(
     base_policy = json.loads(base_policy_path.read_text(encoding="utf-8")) if base_policy_path.is_file() else {}
     if algorithm == "sft" and finetuning_method == "lora" and base_policy.get("merged_from"):
         raise ValueError("LoRA SFT on merged weights requires the original adapter from the registry")
-    if base_policy.get("visual_views", "full") != "full":
-        raise ValueError("unsupported checkpoint visual views")
+    nt.validate_checkpoint(base_policy)
     if not rows or epochs < 1 or gradient_accumulation < 1:
         raise ValueError("training requires rows, positive epochs and gradient_accumulation")
     if not isinstance(seed, int) or isinstance(seed, bool) or not 0 <= seed < 2**32:
@@ -1017,6 +1101,12 @@ def train(
     # for an unchanged policy even when rollouts truncate sampling.
     # Whether history lines carry "-> app". Serving renders the same lines the checkpoint trained on.
     history_outcomes, window = validate_rows(rows, output_format, algorithm)
+    if output_format in nt.VISUAL:
+        try:
+            tool_review.require_reviewed(rows)
+            tr.verify_hashes(rows)
+        except ValueError as exc:
+            raise DatasetValidationError(str(exc)) from exc
     profile = rows[0].get('memory_profile')
     if algorithm == 'sft' and profile == wm.GATED:
         rows = [flat_sft_row(row) for row in rows]
@@ -1040,12 +1130,13 @@ def train(
         "coordinate_space": COORDINATE_SPACE,
         **_memory_settings(base_model, profile),
         "max_tokens": POLICY_MAX_TOKENS[output_format],
-        **({'memory_tokens': wm.MEMORY_TOKENS, 'thought_max_words': wm.WORDS} if output_format == wm.FORMAT else {}),
+        **({"tool_revision": nt.REVISION} if output_format in nt.SPACES else {}),
+        **({'memory_tokens': wm.MEMORY_TOKENS, 'thought_max_words': wm.WORDS} if output_format in wm.FORMATS else {}),
         **({'memory_profile': profile} if profile else {}),
         "finetuning_method": finetuning_method,
         "train_merger_mlp": train_merger_mlp,
         **top_layer_options,
-        "visual_views": "full",
+        "visual_views": tr.VIEWS if output_format in nt.VISUAL else "full",
         "seed": seed,
         **({"history_steps": window} if window else {}),
         "history_outcomes": history_outcomes,
@@ -1289,7 +1380,7 @@ def train(
                         token_weights[offset, valid] = 1.0
                     else:
                         if index not in field_weights:
-                            args = (processor.tokenizer, row['conversations'][-1]['content'], labels[offset, valid].tolist())
+                            args = (processor.tokenizer, nt.completion(row), labels[offset, valid].tolist())
                             field_weights[index] = (_gated_loss_weights(*args, gate_scales[index]) if gate_scales is not None
                                                     else _structured_loss_weights(*args))
                         token_weights[offset, valid] = torch.tensor(field_weights[index])
@@ -1461,8 +1552,8 @@ def train(
         "train_merger_mlp": train_merger_mlp,
         **top_layer_options,
         "output_format": output_format,
-        **{k: policy_config[k] for k in ('memory_profile', 'eval_memory_compat') if k in policy_config},
-        "visual_views": "full",
+        **{k: policy_config[k] for k in ('memory_profile', 'eval_memory_compat', 'tool_revision') if k in policy_config},
+        "visual_views": tr.VIEWS if output_format in nt.VISUAL else "full",
         "seed": seed,
         "group_size": group_size if algorithm in POLICY_ALGORITHMS else 0,
         **({"entropy_mean": sum(entropies) / len(entropies)} if entropies else {}),

@@ -216,7 +216,12 @@ def sglang_mergeable(path: str | Path) -> bool:
 def _plain_policy(checkpoint: Path) -> bool:
     policy_path = checkpoint / "policy_config.json"
     policy = json.loads(policy_path.read_text()) if policy_path.is_file() else {}
-    return policy.get("inference_mode") is None and policy.get("visual_views", "full") == "full"
+    from alvarezgui import native_tools as nt
+    try:
+        nt.validate_checkpoint(policy)
+    except ValueError:
+        return False
+    return policy.get('inference_mode') is None
 
 
 # One H800 card holds 80 GB. A serving pod reserves SGLANG_MEMORY of each card; the weights it loads
@@ -411,12 +416,14 @@ class H800Launcher:
         if type(wanted) is not int or not 1 <= wanted <= len(names) or names[wanted - 1] == self.cluster:
             self.cluster_pending = None
             return
-        if self.active_dirs() or self.serving_dirs() or any((w / 'pool-owner').exists() for w in self.deployment_dirs().values()):
+        deployments = self.deployment_dirs()
+        if self.active_dirs() or self.serving_dirs() or any(self.deployment_rsi_owner(w) for w in deployments.values()):
             self.cluster_pending = names[wanted - 1]
             return
-        self.pool.reconcile(deployment_manifest, drain=True)
-        for version, work in self.deployment_dirs().items():
+        # Public services move with the cluster. Return their leases before draining the pool.
+        for version, work in deployments.items():
             self.stop_deployment(version, work)
+        self.pool.reconcile(deployment_manifest, drain=True)
         self.cluster, self.kubectl, self.template_name = self.clusters[wanted - 1]
         self.cluster_pending, self._template = None, None
         self.cluster_file.write_text(self.cluster)
@@ -492,7 +499,7 @@ class H800Launcher:
         if index is not None and not trainer:
             (work / 'ready.json').unlink(missing_ok=True)
         if pool_owner:
-            work = self.student_pool_work(pool_owner)
+            work = self.deployment_pool_work(pool_owner)
         slot = self.pool.claim(pool_owner or owner, index, cards, work)
         log.info('pending %s: reassigned to %s', name, slot or 'next scheduling tick')
         return slot
@@ -600,11 +607,38 @@ class H800Launcher:
     def stage(self, run: dict[str, Any], run_dir: Path) -> None:
         base = self.training_base(run)
         source = _uri_path(run.get("dataset_source"), "dataset")
-        rows = [json.loads(line) for line in serving_file(source, self.root).decode().splitlines() if line.strip()]
-        missing = [row["image"] for row in rows if not to_cfs(row["image"], self.root).is_file()]
+        from alvarezgui import osworld_quality as desktop, osworld_v5_rsi as v5, working_memory as wm
+        if desktop.guarded(run.get('dataset_version')):
+            memory = run['dataset_version'] in (v5.CONTROL, v5.VERSION)
+            path = Path(source)
+            desktop.require((memory or run['dataset_version'] in desktop.RELEASES) and path.name == 'train.jsonl'
+                            and run['algorithm'] == 'sft' and run['config']['output_format'] == (
+                                wm.DESKTOP_FORMAT if memory else desktop.FORMAT),
+                            'unexpected training configuration')
+            directory = to_cfs(source, self.root).parent
+            if (path.parent/'manifest.json').is_file():
+                desktop.require((path.parent/'manifest.json').read_bytes() == (directory/'manifest.json').read_bytes(),
+                                'serving and CFS manifests differ')
+            verifier = v5.verify_release if memory else desktop.verify_release
+            rows = verifier(run['dataset_version'], directory, image_root=path.parent)
+        else:
+            rows = [json.loads(line) for line in serving_file(source, self.root).decode().splitlines() if line.strip()]
+        from alvarezgui import transition as tr, native_tools as nt, tool_review
+        visual_history = run['config'].get('output_format') in nt.VISUAL
+        if visual_history:
+            from alvarezgui.policy_training import validate_rows
+            validate_rows(rows, run['config']['output_format'], 'sft')
+            tool_review.require_reviewed(rows)
+        files = dict.fromkeys(path for row in rows for path in
+                              ([row['image'], *row['history_images']] if visual_history else [row['image']]))
+        missing = [path for path in files if not to_cfs(path, self.root).is_file()]
         self.sync_files(missing)
         for row in rows:
             row["image"] = str(to_cfs(row["image"], self.root))
+            if visual_history:
+                row['history_images'] = [str(to_cfs(path, self.root)) for path in row['history_images']]
+        if visual_history:
+            tr.verify_hashes(rows)
         (run_dir / "train.jsonl").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
         spec = {
             "run": run, "base_model": str(base), "dataset": str(run_dir / "train.jsonl"),
@@ -623,7 +657,7 @@ class H800Launcher:
                     spec["cards"] = tensor_parallel_size(adapter)
                     self.agent.log(run["run_id"], f"continuing LoRA {run['continuation_adapter']['version']} "
                                                   f"from {run['base_model']}")
-            if run['config'].get('output_format') == 'thought-memory-action-v2':
+            if run['config'].get('output_format') in wm.FORMATS:
                 # Match AutoProcessor.from_pretrained(training_path), including continued LoRA.
                 from tokenizers import Tokenizer
                 from alvarezgui.policy_training import check_memory_target
@@ -1187,18 +1221,46 @@ class H800Launcher:
     def deployment_work(self, version: str) -> Path:
         return self.deployment_root / quote(version, safe="")
 
-    def student_pool_work(self, owner: str) -> Path:
+    def deployment_pool_work(self, owner: str) -> Path:
         # Use the running workers' inference layout. No root spec.json: this is NOT an evaluation.
-        if not re.fullmatch(r'eval_rsi_[0-9a-f]{16}_[0-9a-f]{16}', owner):
-            raise ValueError('invalid temporary student lease')
+        if not re.fullmatch(r'eval_(?:manual|rsi_[0-9a-f]{16})_[0-9a-f]{16}', owner):
+            raise ValueError('invalid deployment lease')
         return self.serving_root / owner / 'models' / '0'
 
-    def release_student(self, work: Path) -> None:
+    def deployment_rsi_owner(self, work: Path) -> str | None:
+        owner_file = work / 'rsi-owner'
+        if owner_file.is_file():
+            return owner_file.read_text()
+        # Only legacy students encode service ownership in the lease itself.
+        marker = work / 'pool-owner'
+        if marker.is_file():
+            lease = marker.read_text()
+            self.deployment_pool_work(lease)  # validate before recovering ownership
+            if lease.startswith('eval_rsi_'):
+                owner = lease.removeprefix('eval_').rsplit('_', 1)[0]
+                owner_file.write_text(owner)
+                return owner
+        return None
+
+    def deployment_pool_owner(self, work: Path, rsi_owner: str | None) -> str:
+        marker = work / 'pool-owner'
+        if marker.is_file():
+            return marker.read_text()
+        # A unique directory per request fences stale leases on withdrawal/resume.
+        prefix = 'manual' if rsi_owner is None else rsi_owner
+        owner = f'eval_{prefix}_{secrets.token_hex(8)}'
+        link = self.deployment_pool_work(owner)
+        link.parent.mkdir(parents=True)
+        link.symlink_to(work.resolve(), target_is_directory=True)
+        marker.write_text(owner)
+        return owner
+
+    def release_deployment_pool(self, work: Path) -> None:
         marker = work / 'pool-owner'
         if not marker.is_file():
             return
         owner = marker.read_text()
-        link = self.student_pool_work(owner)
+        link = self.deployment_pool_work(owner)
         self.pool.release(owner, 0)
         if link.is_symlink() and link.resolve() == work.resolve():
             link.unlink()
@@ -1222,6 +1284,8 @@ class H800Launcher:
             script = SGLANG_POD_SCRIPT if entry["backend"] == "sglang" else SERVE_POD_SCRIPT
             (work / "pod.sh").write_text(script.format(work=work, root=self.root, src=work / "src"))
             spec = {"models": {version: entry}, "sglang_memory": SGLANG_MEMORY}
+            if rsi_owner is None:
+                spec["public_deployment"] = True
             # Sized like an evaluation pod: the cards this model's weights need leave room for KV cache.
             cards = tensor_parallel_size(entry["path"])
             if cards != 1:
@@ -1229,15 +1293,9 @@ class H800Launcher:
                 if entry["backend"] == "sglang":
                     spec["sglang_args"] = ["--tp-size", str(cards)]
             (work / "spec.json").write_text(json.dumps(spec, indent=2))
-            if rsi_owner:
-                # A unique directory per request fences stale leases on withdrawal/resume.
-                owner = f'eval_{rsi_owner}_{secrets.token_hex(8)}'
-                link = self.student_pool_work(owner)
-                (work / 'pool-owner').write_text(owner)
-                link.parent.mkdir(parents=True)
-                link.symlink_to(work.resolve(), target_is_directory=True)
-                if self.pool.claim(owner, 0, cards, link):
-                    return
+            owner = self.deployment_pool_owner(work, rsi_owner)
+            if self.pool.claim(owner, 0, cards, self.deployment_pool_work(owner)):
+                return
             self.apply_deployment_pod(version, work, cards)
         except Exception as exc:
             log.exception("deployment %s: staging failed", version)
@@ -1263,7 +1321,7 @@ class H800Launcher:
     def advance_deployment(self, row: dict[str, Any], work: Path) -> None:
         version, name = row["model_version"], self.deployment_pod_name(row["model_version"])
         if (work / "FAILED").exists():
-            self.release_student(work)
+            self.release_deployment_pool(work)
             # Report once and keep the pod gone; asking again from the console starts a fresh one.
             if not row["error"]:
                 self.report_deployment(row, None, (work / "FAILED").read_text()[-1500:])
@@ -1271,10 +1329,10 @@ class H800Launcher:
             return
         if not (work / "spec.json").exists():
             return  # Staging was interrupted: the next tick starts it again.
-        marker = work / 'pool-owner'
-        owner = marker.read_text() if marker.is_file() else None
-        slot = self.pool.find(owner, 0) if owner else None
-        if owner and not slot and not row['endpoint']:
+        # Manual deployments staged by older launchers may still be waiting for a node.
+        owner = self.deployment_pool_owner(work, row.get('rsi_owner'))
+        slot = self.pool.find(owner, 0)
+        if not slot and not row['endpoint']:
             slot = self.take_pending(name, name, work, 0, pool_owner=owner)
         if slot:
             try:
@@ -1283,10 +1341,10 @@ class H800Launcher:
                 (work / 'FAILED').write_text(str(exc))
                 return
         elif not self.kube("get", "deployment", name, "--ignore-not-found", "-o", "name").strip():
-            if owner and self.dedicated_pods(name, name):
+            if self.dedicated_pods(name, name):
                 return  # Wait until a terminating replica can no longer write to this directory.
             cards = self._spec_cards(work)
-            if not owner or not self.pool.claim(owner, 0, cards, self.student_pool_work(owner)):
+            if not self.pool.claim(owner, 0, cards, self.deployment_pool_work(owner)):
                 self.apply_deployment_pod(version, work, cards)
             endpoint = None
         else:
@@ -1302,7 +1360,7 @@ class H800Launcher:
             self.report_deployment(row, target)
 
     def stop_deployment(self, version: str, work: Path) -> None:
-        self.release_student(work)
+        self.release_deployment_pool(work)
         self.kube("delete", "deployment", self.deployment_pod_name(version), "--ignore-not-found", "--wait=false")
         shutil.rmtree(work, ignore_errors=True)  # Including a merged adapter copy it made.
         log.info("deployment %s: withdrawn; pod deleted", version)
@@ -1315,16 +1373,7 @@ class H800Launcher:
                     self.stop_deployment(version, work)
                     continue
                 requested = work / 'requested.json'
-                # pool-owner is a lease marker, removed on failure. Keep service
-                # ownership independent of that lease, including while reporting errors.
-                owner_file = work / 'rsi-owner'
-                owner = owner_file.read_text() if owner_file.is_file() else None
-                if not owner_file.exists() and (work / 'pool-owner').is_file():
-                    # Upgrade an in-flight student staged before explicit ownership.
-                    lease = (work / 'pool-owner').read_text()
-                    self.student_pool_work(lease)  # validate the legacy lease format
-                    owner = lease.removeprefix('eval_').rsplit('_', 1)[0]
-                    owner_file.write_text(owner)
+                owner = self.deployment_rsi_owner(work)
                 if (owner != rows[version].get('rsi_owner') or not requested.exists()
                         or rows[version]['requested_epoch'] != json.loads(requested.read_text())):
                     self.stop_deployment(version, work)  # Never adopt a previous owner's endpoint.
@@ -1511,6 +1560,9 @@ class H800Launcher:
         fmt, profile = next(iter(protocols), (forced, None))
         if forced and forced != fmt:
             raise ValueError('requested evaluation format differs from trained model')
+        from alvarezgui import native_tools as nt
+        if fmt in ('desktop-thought-memory-action-v2', *nt.VISUAL) and not protocols:
+            profile = 'structured-v4-patch'
         result = {'output_format': fmt} if fmt else {}
         if profile:
             result['base_memory_profile'] = profile
@@ -1909,7 +1961,8 @@ def serve_pod(work: Path) -> None:
         (work / "FAILED").write_text(traceback.format_exc())
         raise
     print(f"serving {sorted(spec['models'])}", flush=True)
-    serve(service, "0.0.0.0", 0, token=(work / "token").read_text().strip(), ready_file=work / "ready.json")
+    serve(service, "0.0.0.0", 0, token=(work / "token").read_text().strip(), ready_file=work / "ready.json",
+          public_deployment=spec.get("public_deployment", False))
 
 
 def main() -> None:

@@ -15,7 +15,7 @@ def step(sid, package, kind='tap', eligible=True):
 
 
 def test_replaces_only_the_actual_launcher_navigation():
-    ep = dict(task_name='OpenAppTaskEval', goal='Open the dialer app.', runtime_backend='docker_emulator')
+    ep = dict(task_name='OpenAppTaskEval', goal='Open the dialer app.', runtime_backend='emulator')
     home = HOME[ep['runtime_backend']]
     steps = [step(0, home, 'swipe'), step(1, home), step(2, 'com.google.android.dialer')]
     assert entry(ep, steps) == ('Dialer', 2)

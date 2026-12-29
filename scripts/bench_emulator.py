@@ -15,19 +15,19 @@ from pathlib import Path
 from threading import Barrier, Lock
 
 from alvarezgui.node_agent.android_world_tasks import DOCKER_TASKS, task_registry
-from alvarezgui.node_agent.docker_emulator import DockerEmulatorConfig, DockerEmulatorRuntime, DockerEmulatorSlot
+from alvarezgui.node_agent.emulator import EmulatorConfig, EmulatorRuntime, EmulatorSlot
 
 LABEL = "docker-emulator-pilot"
 
 
-def slot_from_inspect(info: dict) -> DockerEmulatorSlot:
+def slot_from_inspect(info: dict) -> EmulatorSlot:
     # Don't inherit worker.env: the benchmark changes app state and freezes every slot on exit.
     if (info["Config"].get("Labels") or {}).get("alvarez.experiment") != LABEL:
         raise ValueError(f"{info['Name']} is not a disposable benchmark container")
     ports = info["NetworkSettings"]["Ports"]["5000/tcp"]
     if len(ports) != 1 or ports[0]["HostIp"] != "127.0.0.1":
         raise ValueError("publish the HTTP API on loopback only")
-    return DockerEmulatorSlot(info["Name"].lstrip("/"), f"http://127.0.0.1:{int(ports[0]['HostPort'])}")
+    return EmulatorSlot(info["Name"].lstrip("/"), f"http://127.0.0.1:{int(ports[0]['HostPort'])}")
 
 
 def cpu_seconds(pid: int) -> float | None:
@@ -72,7 +72,7 @@ def summary(samples: list[float]) -> dict:
                                 for q in (50, 95)}}
 
 
-class TimedRuntime(DockerEmulatorRuntime):
+class TimedRuntime(EmulatorRuntime):
     def __init__(self, config):
         super().__init__(config)
         self.samples = defaultdict(list)
@@ -165,7 +165,7 @@ def benchmark(infos, task, steps, rounds, transport):
     before = [cpu_seconds(info["State"]["Pid"]) for info in infos]
     elapsed = 0.0
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(n) as pool:
-        runtime = TimedRuntime(DockerEmulatorConfig("docker", Path(tmp), slots=slots, grpc_screenshot=transport == "grpc"))
+        runtime = TimedRuntime(EmulatorConfig("docker", Path(tmp), slots=slots, grpc_screenshot=transport == "grpc"))
         for r in range(rounds):
             barrier = Barrier(n)
             futures = [pool.submit(episode, runtime, f"bench-{r}-{i}", task, steps, barrier) for i in range(n)]

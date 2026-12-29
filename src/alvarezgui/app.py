@@ -1,3 +1,4 @@
+import base64
 import functools
 import hashlib
 import hmac
@@ -31,9 +32,10 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 from typing import Any, Literal
 from starlette.background import BackgroundTask
 
+from alvarezgui.action import validate_action
 from alvarezgui.artifacts import get as get_artifact, put_png
 from alvarezgui.auth import SESSION_COOKIE, SESSION_SECONDS, ConsoleAuth
-from alvarezgui import rsi_strategy, working_memory as wm
+from alvarezgui import rsi_strategy, working_memory as wm, native_tools as nt, tool_review
 from alvarezgui.rsi_review import episode_evidence
 from alvarezgui.config import Settings
 from alvarezgui.console_store import (
@@ -62,6 +64,7 @@ from alvarezgui.queue import (
 from alvarezgui.model import (
     FakeModelService,
     InferenceRequest,
+    InferenceResponse,
     InvalidActionOutputError,
     InferenceTimeoutError,
     ModelService,
@@ -131,8 +134,8 @@ class LogsRequest(BaseModel):
     lines: list[str] = Field(min_length=1, max_length=500)
 
 
-class PhoneInferenceRequest(BaseModel):
-    """Bounded, data-image-only subset of InferenceRequest exposed to phones."""
+class ClientInferenceRequest(BaseModel):
+    """Public device clients may submit inline screenshots, never server-side paths."""
     model_config = ConfigDict(extra="forbid")
 
     request_id: str = Field(min_length=1, max_length=128)
@@ -140,13 +143,6 @@ class PhoneInferenceRequest(BaseModel):
     instruction: str = Field(min_length=1, max_length=4000)
     image_uri: str = Field(min_length=1, max_length=12 * 1024 * 1024)
     history: list[dict[str, Any]] = Field(default_factory=list, max_length=16)
-    memory: dict[str, str] = Field(default_factory=dict)
-
-    @field_validator('memory')
-    @classmethod
-    def bounded_memory(cls, value: dict[str, str]) -> dict[str, str]:
-        return wm.validate(value)
-
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     seed: int | None = None
     timeout_ms: int = Field(default=120_000, ge=1, le=300_000)
@@ -155,7 +151,7 @@ class PhoneInferenceRequest(BaseModel):
     @classmethod
     def data_image_only(cls, value: str) -> str:
         if not value.startswith(("data:image/png;base64,", "data:image/jpeg;base64,")):
-            raise ValueError("phone screenshots must be inline PNG or JPEG data URIs")
+            raise ValueError("screenshots must be inline PNG or JPEG data URIs")
         return value
 
     @field_validator("history")
@@ -164,6 +160,24 @@ class PhoneInferenceRequest(BaseModel):
         if len(json.dumps(value, ensure_ascii=False)) > 65_536:
             raise ValueError("history exceeds 64 KiB")
         return value
+
+
+class PhoneInferenceRequest(ClientInferenceRequest):
+    memory: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator('memory')
+    @classmethod
+    def bounded_memory(cls, value: dict[str, str]) -> dict[str, str]:
+        return wm.validate(value)
+
+
+class MacInferenceRequest(ClientInferenceRequest):
+    @field_validator("history")
+    @classmethod
+    def desktop_history(cls, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if any(not isinstance(action.get("type"), str) for action in value):
+            raise ValueError("expected desktop actions")
+        return [validate_action(action, "desktop") for action in value]
 
 
 class FinishRequest(BaseModel):
@@ -197,12 +211,14 @@ REPO_DIR = Path(__file__).resolve().parents[2]
 DOC_IMAGES_DIR = REPO_DIR / "docs" / "images"
 # Only publish the guide's articles, never arbitrary files from the checkout.
 GUIDE_ARTICLES = {
-    "docs/sandbox.md",
+    "docs/sandbox.md", "docs/worker-runtime.md", "mac-agent/README.md",
     "docs/osworld.md", "docs/sft.md", "docs/rl.md", "docs/rsi.md", "android-agent/README.md",
 }
 PHONE_INFER_PATH = "/api/v1/phone/infer"
+MAC_INFER_PATH = "/api/v1/mac/infer"
+MAC_MODELS_PATH = "/api/v1/mac/models"
 # The login page loads these before a session exists; the rest of /console/static stays behind login.
-PUBLIC_PATHS = {"/console/login", "/console/static/style.css", "/console/static/theme.js", PHONE_INFER_PATH}
+PUBLIC_PATHS = {"/console/login", "/console/static/style.css", "/console/static/theme.js", PHONE_INFER_PATH, MAC_INFER_PATH, MAC_MODELS_PATH}
 MAX_SCREENSHOT_BYTES = 10 * 1024 * 1024
 # Uploaded datasets land here; PATH_MAP mirrors it to CFS alvarez-data, so H800 staging syncs the images.
 DATASET_ROOT = Path("/home/alvarez-datasets")
@@ -251,6 +267,7 @@ def create_app(
         TASK_SETS.setdefault(path.stem, {**json.loads(path.read_text(encoding="utf-8")), "custom": True})
     app = FastAPI(title="AlvarezGUI Control Plane")
     current_runtime = runtime
+    device_lab = DeviceLab(current_settings, current_runtime, model_service)
     current_model_service = model_service or FakeModelService()
 
     def require_runtime() -> Runtime:
@@ -415,6 +432,47 @@ def create_app(
         except TaskStateConflictError:
             raise HTTPException(status_code=409, detail="task cannot be canceled") from None
 
+    # The list and the inference lookup must agree, including when a model goes offline
+    # between selection and upload. Unknown formats are allowed for untrained base models.
+    mac_deployments = """
+        FROM model_deployments d JOIN model_versions m ON m.version = d.model_version
+        WHERE d.rsi_owner IS NULL AND d.endpoint IS NOT NULL AND d.endpoint <> ''
+          AND d.error IS NULL AND m.status <> 'RETIRED'
+          AND (m.metrics->>'output_format' IN ('desktop-action-v1', 'desktop-thought-action-v1')
+               OR (m.metrics->>'output_format' IS NULL AND m.run_id IS NULL AND m.kind = 'model'))
+    """
+
+    def infer_device(request: InferenceRequest) -> InferenceResponse:
+        service = model_service
+        if service is None:
+            with connect(current_settings) as connection:
+                if request.action_space == "desktop":
+                    row = connection.execute(
+                        "SELECT d.endpoint, d.token " + mac_deployments + " AND d.model_version = %s",
+                        (request.model_version,),
+                    ).fetchone()
+                else:
+                    row = connection.execute(
+                        "SELECT endpoint, token FROM model_deployments "
+                        "WHERE model_version = %s AND rsi_owner IS NULL AND endpoint IS NOT NULL",
+                        (request.model_version,),
+                    ).fetchone()
+            if row is None:
+                raise HTTPException(status_code=503, detail="model is not online on H800")
+            service = HttpModelService(
+                row["endpoint"], current_settings.model_request_timeout_seconds, row["token"]
+            )
+        try:
+            return service.infer(request)
+        except ModelVersionNotFoundError:
+            raise HTTPException(status_code=404, detail="model version not found") from None
+        except ModelUnavailableError:
+            raise HTTPException(status_code=503, detail="model unavailable") from None
+        except InferenceTimeoutError:
+            raise HTTPException(status_code=504, detail="inference timeout") from None
+        except InvalidActionOutputError:
+            raise HTTPException(status_code=422, detail="invalid action output") from None
+
     @app.post(PHONE_INFER_PATH)
     def phone_infer(
         request: PhoneInferenceRequest,
@@ -427,35 +485,51 @@ def create_app(
         expected = f"Bearer {token.get_secret_value()}"
         if authorization is None or not hmac.compare_digest(authorization, expected):
             raise HTTPException(status_code=401, detail="invalid phone API token")
-        service = model_service
-        if service is None:
-            with connect(current_settings) as connection:
-                row = connection.execute(
-                    "SELECT endpoint, token FROM model_deployments "
-                    "WHERE model_version = %s AND rsi_owner IS NULL AND endpoint IS NOT NULL",
-                    (request.model_version,),
-                ).fetchone()
-            if row is None:
-                raise HTTPException(status_code=503, detail="model is not online on H800")
-            service = HttpModelService(
-                row["endpoint"], current_settings.model_request_timeout_seconds, row["token"]
-            )
-        try:
-            result = service.infer(InferenceRequest(**request.model_dump(mode="json")))
-        except ModelVersionNotFoundError:
-            raise HTTPException(status_code=404, detail="model version not found") from None
-        except ModelUnavailableError:
-            raise HTTPException(status_code=503, detail="model unavailable") from None
-        except InferenceTimeoutError:
-            raise HTTPException(status_code=504, detail="inference timeout") from None
-        except InvalidActionOutputError:
-            raise HTTPException(status_code=422, detail="invalid action output") from None
+        result = infer_device(InferenceRequest(**request.model_dump(mode="json")))
         http_response.headers["Cache-Control"] = "no-store"
         payload = result.model_dump(mode="json")
         if result.output_format == wm.FORMAT:
             delta = payload['action'].pop('memory_update')
             payload['memory_after'] = wm.apply(request.memory, delta)
         return payload
+
+    def require_mac_token(authorization: str | None = Header(default=None)) -> None:
+        token = current_settings.mac_api_token
+        if token is None:
+            raise HTTPException(status_code=503, detail="Mac API is not configured")
+        expected = f"Bearer {token.get_secret_value()}".encode()
+        if not authorization or not hmac.compare_digest(authorization.encode(), expected):
+            raise HTTPException(status_code=401, detail="invalid Mac API token")
+
+    @app.get(MAC_MODELS_PATH, dependencies=[Depends(require_mac_token)])
+    def mac_models(http_response: Response) -> dict[str, list[str]]:
+        http_response.headers["Cache-Control"] = "no-store"
+        with connect(current_settings) as connection:
+            rows = connection.execute(
+                "SELECT m.version " + mac_deployments + " ORDER BY m.created_at DESC, m.version"
+            ).fetchall()
+        return {"models": [row["version"] for row in rows]}
+
+    @app.post(MAC_INFER_PATH, dependencies=[Depends(require_mac_token)])
+    def mac_infer(request: MacInferenceRequest, http_response: Response) -> dict:
+        if not request.image_uri.startswith("data:image/png;base64,"):
+            raise HTTPException(status_code=422, detail="expected an inline PNG")
+        try:
+            image = base64.b64decode(request.image_uri.removeprefix("data:image/png;base64,"), validate=True)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="invalid PNG") from None
+        if not _valid_png(image) or max(int.from_bytes(image[i:i+4], "big") for i in (16, 20)) > 4096:
+            raise HTTPException(status_code=422, detail="expected a PNG up to 4096 pixels per side")
+        result = infer_device(InferenceRequest(action_space="desktop", **request.model_dump(mode="json")))
+        if (result.request_id != request.request_id or result.model_version != request.model_version
+                or result.output_format not in {"desktop-action-v1", "desktop-thought-action-v1"}):
+            raise HTTPException(status_code=502, detail="unexpected desktop model response")
+        try:
+            action = validate_action({k: v for k, v in result.action.items() if k != "thought"}, "desktop")
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=502, detail="invalid desktop action") from None
+        http_response.headers["Cache-Control"] = "no-store"
+        return {"request_id": request.request_id, "action": action, "latency_ms": result.latency_ms}
 
     @app.post("/internal/v1/model/infer")
     def infer_model(request: InferenceRequest) -> dict:
@@ -489,6 +563,8 @@ def create_app(
     ) -> dict:
         try:
             return RegistryStore(connection).register_dataset(request)
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+            raise HTTPException(status_code=422, detail=f"dataset verification failed: {exc}") from None
         except RegistryConflictError:
             raise HTTPException(status_code=409, detail="dataset version already exists") from None
 
@@ -507,6 +583,8 @@ def create_app(
         try:
             rows = dataset_by_version(request.dataset_version, connection)
             validate_rows(rows, config.output_format, 'sft')
+            if config.output_format in nt.SPACES:
+                tool_review.require_reviewed(rows)
             return make_plan(rows, config.sft_plan or {}, epochs=config.epochs, batch_size=config.batch_size,
                              gradient_accumulation=config.gradient_accumulation, learning_rate=config.learning_rate,
                              seed=config.seed, shuffle=config.shuffle).summary
@@ -532,7 +610,7 @@ def create_app(
     ) -> dict:
         if not idempotency_key.strip():
             raise HTTPException(status_code=422, detail="Idempotency-Key must not be blank")
-        if request.config.sft_plan is not None or (request.algorithm == 'sft' and request.config.output_format == wm.FORMAT):
+        if request.config.sft_plan is not None or (request.algorithm == 'sft' and request.config.output_format in wm.FORMATS):
             preview_sft(request, connection)
         try:
             result, created = RegistryStore(connection).create_training_run(
@@ -766,7 +844,7 @@ def create_app(
         # Destroy goes through task cancellation so the lease owner (the consumer) tears the VM down.
         with connection.transaction():
             row = connection.execute(
-                "SELECT task_id FROM tasks WHERE sandbox_id = %s AND runtime_backend IN ('firecracker', 'docker', 'docker_emulator', 'osworld')",
+                "SELECT task_id FROM tasks WHERE sandbox_id = %s AND runtime_backend IN ('firecracker', 'docker', 'emulator', 'osworld')",
                 (sandbox_id,),
             ).fetchone()
         if row is None:
@@ -806,6 +884,7 @@ def create_app(
             "runtime_backend": current_settings.runtime_backend,
             "runtime_backends": list(current_settings.scheduler_backend_list),
             "runtime_capabilities": current_runtime.capabilities() if current_runtime else None,
+            "device_backends": device_lab.backends,
         }
 
     # Dataset versions are immutable (re-registering conflicts), so rows cache by version.
@@ -889,13 +968,17 @@ def create_app(
         try:
             with zipfile.ZipFile(handle.name, "w") as archive:  # PNGs are already compressed: store them.
                 out = []
+                def pack_image(image):
+                    if image not in names:
+                        names[image] = f"images/{len(names)}{Path(image).suffix or '.png'}"
+                        archive.writestr(names[image], serving_file(image))
+                    return names[image]
+
                 for row in rows:
-                    image = row.get("image")
-                    if isinstance(image, str):
-                        if image not in names:
-                            names[image] = f"images/{len(names)}{Path(image).suffix or '.png'}"
-                            archive.writestr(names[image], serving_file(image))
-                        row = {**row, "image": names[image]}
+                    if isinstance(row.get('image'), str):
+                        row = {**row, 'image': pack_image(row['image'])}
+                    if 'history_images' in row:
+                        row['history_images'] = [pack_image(p) for p in row['history_images']]
                     out.append(json.dumps(row, ensure_ascii=False) + "\n")
                 archive.writestr("rows.jsonl", "".join(out), compress_type=zipfile.ZIP_DEFLATED)
         except OSError as exc:
@@ -925,17 +1008,25 @@ def create_app(
                     if not all(isinstance(row, dict) for row in rows):
                         raise ValueError("every line must be a JSON object")
                     (target_dir / "images").mkdir()
+                    def unpack_image(image):
+                        if not isinstance(image, str) or PurePosixPath(image).name in ('', '..', '.'):
+                            raise ValueError('invalid image name')
+                        local = target_dir / 'images' / PurePosixPath(image).name
+                        if not local.exists():
+                            data = archive.read(f'images/{local.name}')
+                            if not _valid_png(data):
+                                raise ValueError(f'images/{local.name} is not a valid PNG')
+                            local.write_bytes(data)
+                        return str(local)
+
                     for row in rows:
-                        image = row.get("image")
-                        if isinstance(image, str):
-                            # Only images/<basename>: never a path the archive chose (zip slip).
-                            local = target_dir / "images" / PurePosixPath(image).name
-                            if not local.exists():
-                                data = archive.read(f"images/{local.name}")
-                                if not _valid_png(data):
-                                    raise ValueError(f"images/{local.name} is not a valid PNG")
-                                local.write_bytes(data)
-                            row["image"] = str(local)
+                        if isinstance(row.get('image'), str):
+                            row['image'] = unpack_image(row['image'])
+                        if 'history_images' in row:
+                            paths = row['history_images']
+                            if not isinstance(paths, list) or len(paths) > 2:
+                                raise ValueError('invalid history_images')
+                            row['history_images'] = [unpack_image(p) for p in paths]
             else:
                 file.file.seek(0)
                 rows = [json.loads(line) for line in file.file.read().decode("utf-8").splitlines() if line.strip()]
@@ -966,6 +1057,9 @@ def create_app(
             return RegistryStore(connection).register_dataset(DatasetRequest(
                 dataset_version=dataset_version, source=str(target),
                 schema_version=schema_version, output_format=output_format, sample_count=len(rows)))
+        except ValueError as exc:
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise HTTPException(status_code=422, detail=str(exc)) from None
         except RegistryConflictError:
             shutil.rmtree(target_dir, ignore_errors=True)
             raise HTTPException(status_code=409, detail="dataset version already exists") from None
@@ -1155,7 +1249,7 @@ def create_app(
             raise HTTPException(status_code=409, detail={
                 "code": "MERGE_PENDING", "message": f"a merge into {target} is already queued",
             }) from None
-        fields = ("output_format", "visual_views", "memory_profile", "eval_memory_compat")
+        fields = ("output_format", "visual_views", "memory_profile", "eval_memory_compat", "tool_revision")
         metrics = {key: model["metrics"][key] for key in fields if key in model["metrics"]}
         pending = work / "request.json.tmp"
         pending.write_text(json.dumps({"version": version, "target": target,
@@ -1522,6 +1616,71 @@ def create_app(
         pid_file.write_text(str(process.pid))
         return {"round_id": round_id, "step": step, "pid": process.pid, "log": str(log.name)}
 
+    @app.get('/api/v1/rsi/osworld')
+    def desktop_rsi_status() -> dict:
+        from alvarezgui.osworld_rsi import status
+        return status(current_settings.data_dir)
+
+    @app.get('/api/v1/rsi/osworld/v5')
+    def desktop_v5_status() -> dict:
+        from alvarezgui.osworld_v5_rsi import status
+        return status(current_settings.data_dir)
+
+    @app.post('/api/v1/rsi/osworld/v5/{stage}')
+    def desktop_v5_stage(stage: str, wave: str | None = None, jobs: int = Query(3, ge=1, le=6),
+                         attempts: int = Query(12, ge=1, le=40), eval_id: str | None = None,
+                         base: str | None = None) -> dict:
+        import fcntl
+        from alvarezgui import osworld_v5_rsi as v5
+        data = current_settings.data_dir.resolve()
+        if stage not in {'diagnose', 'record', 'resume', 'pause', 'preview'}:
+            raise HTTPException(422, '该阶段不允许从录制面板启动')
+        if wave is not None and (stage not in ('record', 'resume') or wave not in v5.QUOTAS or wave == 'pilot'):
+            raise HTTPException(422, '请选择有效的 V5 专项')
+        if stage == 'pause':
+            v5.pause(data)
+            return {'paused': True}
+        if stage == 'diagnose' and not (eval_id and base):
+            raise HTTPException(422, '请选择同场评测和 V4 模型')
+        work = v5.work(data)
+        work.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (work/'lock').open('a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise HTTPException(409, 'V5 阶段正在运行') from None
+            state = v5.status(data)
+            if (stage == 'diagnose') == bool(state['round']):
+                raise HTTPException(409, '请先建轮，已有轮次不能重复绑定')
+            if stage in ('record', 'resume'):
+                if state['round']['status'] != 'DIAGNOSED' or (stage == 'record' and state['paused']):
+                    raise HTTPException(409, '当前阶段不能录制，请检查暂停或组装状态')
+                if not any(w['key'] != 'pilot' and (not wave or w['key'] == wave)
+                           and (w['accepted'] < w['target'] or w['pending']) for w in state['waves']):
+                    raise HTTPException(409, '无待补录或待审名额')
+            cmd = [sys.executable, str(REPO_DIR/'scripts/osworld_rsi.py'), stage, '--release=v5',
+                   f'--jobs={jobs}', f'--attempts={attempts}']
+            if wave:
+                cmd.append('--wave=' + wave)
+            if stage == 'diagnose':
+                cmd.extend(['--eval-id=' + eval_id, '--base=' + base])
+            # Pass the same locked file description across exec; no check-then-spawn race.
+            with (work/'controller.log').open('a') as log:
+                process = subprocess.Popen(cmd, cwd=REPO_DIR, stdout=log, stderr=subprocess.STDOUT,
+                    start_new_session=True, pass_fds=(lock.fileno(),), env={**os.environ,
+                        'ALVAREZ_DATA_DIR': str(data), 'ALVAREZ_V5_LOCK_FD': str(lock.fileno())})
+            threading.Thread(target=process.wait, daemon=True).start()
+            return {'stage': stage, 'pid': process.pid}
+
+    @app.get('/api/v1/rsi/osworld/diagnosis')
+    def desktop_rsi_diagnosis(eval_id: str, version: str, connection: psycopg.Connection = Depends(database)) -> dict:
+        from alvarezgui.osworld_rsi import diagnose, trials
+        try:
+            rows = trials(connection, eval_id, current_settings.osworld_tasks_dir)
+            return diagnose(rows, version)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
     @app.get("/api/v1/rsi/champion")
     def rsi_champion(connection: psycopg.Connection = Depends(database)) -> dict:
         return RsiStore(connection).champion()
@@ -1658,7 +1817,8 @@ def create_app(
                     for key in ("evidence", "gap_from", "rules", "rules_for", "rules_by"):
                         original.pop(key, None)
                     original["gap_by"] = "人工" if target["gap"] else None
-                original.update(target)
+                original.update(target, quota_manual=True)
+                original.pop('quota_source', None)
             return RsiStore(connection).update(round_id, targets=[existing[t["task"]] for t in clean])
 
     @app.post("/api/v1/rsi/rounds/{round_id}/start")
@@ -1885,6 +2045,6 @@ def create_app(
             evaluation["daily_regression"] = RsiStore(connection).verdict(eval_id, *evaluation["model_versions"], daily=True)
         return evaluation
 
-    add_device_routes(app, DeviceLab(current_settings, current_runtime, model_service))
+    add_device_routes(app, device_lab)
 
     return app

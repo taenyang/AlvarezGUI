@@ -116,8 +116,10 @@ def matches_review(task, original: bytes, current: bytes, *, ordinary=False) -> 
 
 # AOSP Clock, running stopwatch only. Fingerprint includes the selected tab,
 # pause/lap controls and all static pixels outside the clock and elapsed digits.
-_RUNNING_STOPWATCH = 'a07275370cbc3c93130ae4172fc49a7e6b275dcfdaa5fe93c80b9f5b8fcba7ad'
-_STOPWATCH_DIGITS = (388, 1070, 705, 1222)
+# Include the additional elapsed digits after slow teacher calls. Four previously
+# accepted and four live frames share this exact masked RGB fingerprint.
+_RUNNING_STOPWATCH = '7358795e8258eeac839b211f9cd91191d63d86bf7476d6330471626af05c4bdd'
+_STOPWATCH_DIGITS = (310, 1070, 778, 1222)
 
 
 def _running_stopwatch(data: bytes) -> bool:

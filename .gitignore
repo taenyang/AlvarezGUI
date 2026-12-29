@@ -18,9 +18,12 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
+# Locally built macOS bundles
+mac-agent/AlvarezMac-build.*/
+
 # Android phone client
 android-agent/.gradle/
-android-agent/local.properties/
+android-agent/local.properties
 
 # Internal project planning
 WORKLOG.md

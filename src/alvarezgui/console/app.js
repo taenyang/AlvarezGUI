@@ -334,7 +334,7 @@ function lineChart(title, points, { format = (v) => fmt.num(v, 4), xLabel = "ste
 }
 
 function actionOverlay(action) {
-  if (!action || !["tap", "swipe", "long_press"].includes(action.type)) return null;
+  if (!action || !["tap", "swipe", "long_press", "double_click", "right_click", "scroll"].includes(action.type)) return null;
   // Model coordinates are normalized 0..999 on both axes, so the overlay stretches with the screenshot.
   const svg = h("svg", { viewBox: "0 0 1000 1000", preserveAspectRatio: "none" });
   if (action.type !== "swipe") {
@@ -351,7 +351,9 @@ function actionOverlay(action) {
 function describeAction(action) {
   if (!action) return "–";
   switch (action.type) {
-    case "tap": return `tap (${action.x}, ${action.y})`;
+    case "tap": case "double_click": case "right_click": return `${action.type} (${action.x}, ${action.y})`;
+    case "hotkey": return action.keys.join(" + ");
+    case "scroll": return `scroll (${action.x}, ${action.y}) ${action.dy}`;
     case "long_press": return `long_press (${action.x}, ${action.y}) ${action.duration_ms} ms`;
     case "swipe": return `swipe (${action.x1}, ${action.y1}) → (${action.x2}, ${action.y2})`;
     case "text": return `text "${action.text}"`;
@@ -562,6 +564,7 @@ const nodeUi = { expanded: new Set(), groups: new Set(), errors: new Map() };
 function nodeRoleLabel(role, backend) {
   // OSWorld shares the docker role with the Android Emulator but runs an Ubuntu desktop.
   if (role === "docker" && backend === "osworld") return "OS Docker";
+  if (role === "docker" && backend === "emulator") return "Android Emulator";
   return { gpu: "GPU 训练/推理", microvm: "Android microVM", docker: "Android Docker" }[role] || role;
 }
 
@@ -587,7 +590,7 @@ const POOL_STATES = [
 
 function emulatorPoolCard(node) {
   const p = node.resources.emulator_pool;
-  if (node.resources.runtime_backend !== "docker_emulator" || !p) return null;
+  if (node.resources.runtime_backend !== "emulator" || !p) return null;
   const keys = ["capacity", "waiting", ...POOL_STATES.map(([key]) => key)];
   const valid = keys.every(k => Number.isSafeInteger(p[k]) && p[k] >= 0) && p.capacity > 0;
   const online = node.status === "READY";
@@ -1014,8 +1017,8 @@ function field(label, input, hint) {
 function runtimeLabel(backend) {
   return {
     firecracker: "Firecracker · Android microVM",
-    docker_emulator: "Docker Emulator · 设备题",
-    mixed: "Firecracker + Docker Emulator",
+    emulator: "Emulator · 设备题",
+    mixed: "Firecracker + Emulator",
     osworld: "Docker · OSWorld desktop",
   }[backend] || backend;
 }
@@ -1202,6 +1205,10 @@ function runForm(catalog, recipes, onRecipeSaved = null, memoryOnly = false) {
       h("option", { value: "thought-action-v1" }, "thought-action-v1（短 thought + 动作）"),
       h("option", { value: "thought-memory-action-v2" }, "thought-memory-action-v2（16 步 + 增量记忆）"),
       h("option", { value: "desktop-action-v1" }, "desktop-action-v1（OSWorld 桌面动作）"),
+      h("option", { value: "android-tool-v7" }, "AndroidWorld V7 · 原生工具调用"),
+      h("option", { value: "desktop-tool-v7" }, "OSWorld V7 · 原生工具调用"),
+      h("option", { value: "android-transition-v6" }, "AndroidWorld V6 · 视觉历史与反馈"),
+      h("option", { value: "desktop-transition-v6" }, "OSWorld V6 · 视觉历史与反馈"),
       h("option", { value: "desktop-thought-action-v1" }, "desktop-thought-action-v1（OSWorld：短 thought + 桌面动作）")),
     shuffle: yesNo(true),
     train_merger_mlp: yesNo(true),
@@ -1499,6 +1506,20 @@ function runForm(catalog, recipes, onRecipeSaved = null, memoryOnly = false) {
   for (const input of [inputs.group_size, inputs.tasks_per_round, inputs.mixed_group_resamples, inputs.adaptive_group_size]) {
     input.addEventListener("input", updateBudget);
   }
+  function selectDatasetProtocol() {
+    if (recipeOnly || inputs.algorithm.value !== "sft") return;
+    const dataset = catalog.datasets.find(d => inputs.data.value === `ds:${d.dataset_version}`);
+    if (dataset?.output_format && [...inputs.output_format.options].some(o => o.value === dataset.output_format)) {
+      inputs.output_format.value = dataset.output_format;
+      if (dataset.output_format === "desktop-tool-v7" && runtimeBackends.includes("osworld")) {
+        inputs.runtime_backend.value = "osworld";
+      } else if (dataset.output_format === "android-tool-v7" && inputs.runtime_backend.value === "osworld") {
+        inputs.runtime_backend.value = runtimeBackends.find(b => b !== "osworld") || defaultBackend;
+      }
+    }
+  }
+  inputs.data.addEventListener("change", selectDatasetProtocol);
+  inputs.algorithm.addEventListener("change", selectDatasetProtocol);
   inputs.algorithm.addEventListener("change", syncAlgorithm);
   inputs.finetuning_method.addEventListener("change", syncAlgorithm);
   inputs.data.addEventListener("change", syncAlgorithm);
@@ -1854,6 +1875,7 @@ async function qcReport(version) {
   return h("div", { class: "card" },
     h("dl", { class: "kv" },
       h("dt", {}, "策略"), h("dd", { class: "mono" }, qc.policy_version),
+      qc.history_coverage ? [h('dt',{},'历史覆盖'), h('dd',{}, `完整历史 ${qc.history_coverage.full_history_rows}/${qc.history_coverage.rows} 行 · ${qc.history_coverage.full_history_episodes} 条轨迹 · 恢复 ${qc.history_coverage.recovery_rows} 行`)] : null,
       qc.trajectory ? [h("dt", {}, "轨迹结构"), h("dd", {}, `${qc.trajectory.schema_version} · ${qc.trajectory.episodes} 条轨迹，${qc.trajectory.steps} 步，含 ${qc.trajectory.history_only} 个仅历史步骤`),
         h("dt", {}, "训练用途"), h("dd", {}, Object.entries(qc.trajectory.roles).map(([role, n]) =>
           `${SFT_ROLES[role] || role} ${n} 行`).join(" · ")),
@@ -2030,7 +2052,7 @@ function evalForm(catalog) {
     models.length ? boxes(formal) : h("p", { class: "muted" }, "暂无可用的完整权重，请先注册模型或在资源页合并 LoRA。"),
     checkpoints.length ? h("details", {}, h("summary", { class: "secondary" }, `Checkpoint（${checkpoints.length} 个）`), boxes(checkpoints)) : null),
   field("评测名称", name, "可选，不填时自动生成"),
-  field("题目集", taskSelect, "Runtime 按题自动分配：AndroidWorld 操作题和 no-op 用 Firecracker，相机、短信和无线电等设备题用 Docker Emulator。OSWorld 用桌面环境，待验收集含 Drive 题，需要专用测试账号，初始化可能删除云端文件。"),
+  field("题目集", taskSelect, "Runtime 按题自动分配：AndroidWorld 操作题和 no-op 用 Firecracker，相机、短信和无线电等设备题用 Emulator。OSWorld 用桌面环境，待验收集含 Drive 题，需要专用测试账号，初始化可能删除云端文件。"),
   field("每题 trial 次数", trials, "temperature 0 时同一题重复结果基本相同，默认 1；要更多样本就换更大的题目集。temperature > 0 时才值得重复，对比成功率建议每模型总 trial ≥ 20"),
   field("步数上限", h("div", { style: "display:flex; gap:8px; align-items:center" }, stepBudget, maxSteps),
     "官方步数：AndroidWorld 每题按上游 10 × complexity（10–120 步，与官方榜单同口径）；固定步数：每题用同一个上限，填 50 与 12-16 之前的评测一致。两种口径的成功率不能直接比"),
@@ -2247,42 +2269,25 @@ function deviceSourceBadge(source) {
   return h("span", { class: "badge" }, source === "user" ? "手动" : "模型");
 }
 
-function deviceCreateForm(catalog) {
-  const message = h("div");
-  const id = h("input", { type: "text", maxlength: 64, pattern: "[A-Za-z][A-Za-z0-9_.-]*", placeholder: "留空自动生成" });
-  const taskSelect = h("select", {},
-    h("option", { value: "free|" }, "自由模式（无判分，可随便点）"),
-    catalog.tasks.map((t) => h("option", { value: `${t.task_type}|${t.app_image}` }, t.label)),
-    h("option", { value: "android_world|" }, "Android World 题目（填任务名:seed）"));
-  const awTask = h("input", { type: "text", maxlength: 90, placeholder: "例如 MarkorCreateNote:0（seed 省略则为 0）" });
-  const instruction = h("textarea", { placeholder: "可选；仅启动手机可留空，运行模型前必填" });
-  const awRow = h("label", {}, "AW 任务:seed", awTask, h("span", { class: "hint" }, "任务名见模型评测页题目集；seed 决定题目内容，换 seed 重开即换题"));
-  const instructionRow = h("label", { class: "wide" }, "指令", instruction);
-  const syncFields = () => {
-    const [taskType] = taskSelect.value.split("|");
-    awRow.hidden = taskType !== "android_world";
-    // AW goals are decided by the task itself (read back from the device), so the box has no effect there.
-    instructionRow.hidden = taskType === "android_world";
-    const preset = catalog.tasks.find((t) => `${t.task_type}|${t.app_image}` === taskSelect.value);
-    if (preset) instruction.value = preset.instruction;
-    else if (taskType === "free") instruction.value = "";
-  };
-  taskSelect.addEventListener("change", syncFields);
-  syncFields();
-  const submit = h("button", { class: "primary", type: "submit" }, "启动手机");
+function deviceCreateForm(catalog, desktop = false) {
+  const device = desktop ? "电脑" : "手机";
+  // Older servers ignore runtime_backend on creation and would boot a phone for a desktop request.
+  if (desktop && !catalog.device_backends?.includes("osworld")) {
+    return h("details", { class: "card" }, h("summary", {}, "启动一台电脑"),
+      h("p", { class: "hint" }, catalog.device_backends ? "本节点没有本地运行时，请使用运行节点的控制台。" : "请更新并重启平台服务以启用电脑会话。"));
+  }
+  const backends = catalog.device_backends || [catalog.runtime_backend];
+  const phoneBackend = !desktop && h("select", {},
+    backends.includes("emulator") && h("option", { value: "emulator" }, "Emulator"),
+    backends.includes("firecracker") && h("option", { value: "firecracker" }, "Firecracker"));
+  const message = h("div", { class: "wide" });
+  const id = h("input", { type: "text", maxlength: 64, pattern: "[A-Za-z][A-Za-z0-9_.\\-]*", placeholder: "留空自动生成" });
+  const submit = h("button", { class: "primary", type: "submit" }, `启动${device}`);
   const form = h("form", { class: "form", onsubmit: async (event) => {
     event.preventDefault();
-    const [taskType, appImage] = taskSelect.value.split("|");
-    let image = appImage;
-    if (taskType === "android_world") {
-      const raw = awTask.value.trim();
-      if (!raw) { message.replaceChildren(h("p", { class: "error-text" }, "填 Android World 任务名，如 MarkorCreateNote:0")); return; }
-      image = `android_world:${raw.includes(":") ? raw : `${raw}:0`}`;
-    }
-    const body = { sandbox_id: id.value.trim(),
-                   task_type: taskType, app_image: image, instruction: instruction.value.trim() };
+    const body = { sandbox_id: id.value.trim(), task_type: "free", runtime_backend: desktop ? "osworld" : phoneBackend.value };
     submit.disabled = true;
-    submit.textContent = "启动中（首帧最长约 1 分钟）…";
+    submit.textContent = "启动中，等待首帧…";
     message.replaceChildren();
     try {
       const created = await api("/api/v1/devices", { method: "POST", body: JSON.stringify(body) });
@@ -2290,35 +2295,35 @@ function deviceCreateForm(catalog) {
     } catch (error) {
       message.replaceChildren(h("p", { class: "error-text" }, `启动失败：${error.message}`));
       submit.disabled = false;
-      submit.textContent = "启动手机";
+      submit.textContent = `启动${device}`;
     }
   } },
     field("Sandbox ID", id, "本节点唯一；字母开头，可含数字、. - _"),
-    field("任务", taskSelect, "固定任务带判分（完成后 reward=1）；自由模式不判分，适合手工试任何界面"),
-    awRow, instructionRow,
+    !desktop && field("运行时", phoneBackend, "手机 Agent 仅支持 Firecracker。"),
     h("div", { class: "wide row" }, submit,
-      h("span", { class: "hint" }, "microVM 冷启动 + 首帧约 10–60 秒；Android World 还要初始化 app 数据。")));
-  message.classList.add("wide");
-  form.append(message);
-  return h("details", { class: "card", open: true }, h("summary", {}, "启动一台手机"), h("div", { style: "margin-top:12px" }, form));
+      h("span", { class: "hint" }, "启动后可手动操作，或在「模型操作」中输入指令。")),
+    message);
+  return h("details", { class: "card" }, h("summary", {}, desktop ? "启动一台电脑" : "启动一台手机"), h("div", { style: "margin-top:12px" }, form));
 }
 
 async function devicesPage() {
   const root = h("div");
   view.replaceChildren(pageHeading("DEVICE LAB / 05", "真机实测"), root);
   const catalog = await api("/api/v1/catalog");
+  // Poll only the list: don't reset open panels, typed values or pending submissions.
+  const sessions = h("div");
+  if (catalog.runtime_backend !== "osworld" && catalog.device_backends?.length !== 0) root.append(deviceCreateForm(catalog));
+  root.append(deviceCreateForm(catalog, true), sessions);
   const render = async () => {
-    // Never rebuild the form under a field the operator is filling in (same guard as resourcesPage).
-    if (root.contains(document.activeElement) && ["SELECT", "INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
     let devices, failure = null;
     try { devices = await api("/api/v1/devices"); } catch (error) { devices = []; failure = error; }
-    root.replaceChildren(
-      deviceCreateForm(catalog),
+    sessions.replaceChildren(
       failure ? h("p", { class: "error-text" }, `读取设备列表失败：${failure.message}（服务过旧时重启 alvarez-platform）`) : "",
       h("h3", {}, "进行中的会话"),
       devices.length ? table([
         { label: "画面", render: (d) => h("img", { class: "thumb", loading: "lazy", alt: "当前画面", src: deviceScreenUrl(d.sandbox_id, d.screen_hash), onerror: (e) => { e.target.style.visibility = "hidden"; } }) },
         { label: "Sandbox", render: d => h("a", { href: `#/devices/${encodeURIComponent(d.sandbox_id)}`, class: "mono", title: d.sandbox_id }, d.sandbox_id) },
+        { label: "设备", render: (d) => d.runtime_backend === "osworld" ? "电脑" : "手机" },
         { label: "任务", render: (d) => d.task_kind === "free" ? "自由模式" : d.task_kind },
         { label: "状态", render: (d) => h("div", { class: "row" }, deviceBadge(d.status), d.error ? cellPreview("错误", d.error) : null) },
         { label: "步数", num: true, render: (d) => `${d.step_count} / ${d.max_steps}` },
@@ -2327,7 +2332,7 @@ async function devicesPage() {
         { label: "", render: (d) => h("div", { class: "row" },
           h("a", { class: "action-link", href: `#/devices/${encodeURIComponent(d.sandbox_id)}` }, "操作"),
           actionButton("销毁", `销毁 ${d.sandbox_id}？`, () => api(`/api/v1/devices/${encodeURIComponent(d.sandbox_id)}/destroy`, { method: "POST" }), null)) },
-      ], devices) : h("div", { class: "card muted" }, "暂无会话，先启动一台手机"));
+      ], devices) : h("div", { class: "card muted" }, "暂无会话，请先启动设备"));
   };
   await poll(render, 4000);
 }
@@ -2337,11 +2342,13 @@ function deviceScreenUrl(sandboxId, hash) {
 }
 
 // Map a click/drag/long press inside the screen image to a normalized 0..999 model action.
-function screenToAction(img, x1, y1, x2, y2, durationMs = 0) {
+function screenToAction(img, x1, y1, x2, y2, durationMs = 0, desktop = false) {
   const box = img.getBoundingClientRect();
   const nx = (v) => Math.max(0, Math.min(999, Math.round((v - box.left) / box.width * 1000)));
   const ny = (v) => Math.max(0, Math.min(999, Math.round((v - box.top) / box.height * 1000)));
-  if (Math.hypot(nx(x2) - nx(x1), ny(y2) - ny(y1)) < 20) {  // jitter = tap / long press
+  const click = desktop ? Math.hypot(x2 - x1, y2 - y1) < 4 : Math.hypot(nx(x2) - nx(x1), ny(y2) - ny(y1)) < 20;
+  if (click) {
+    if (desktop) return { type: "tap", x: nx(x1), y: ny(y1) };
     const x = nx(x1), y = ny(y1);
     return durationMs >= 500
       ? { type: "long_press", x, y, duration_ms: Math.min(10000, Math.round(durationMs)) }
@@ -2350,7 +2357,82 @@ function screenToAction(img, x1, y1, x2, y2, durationMs = 0) {
   return { type: "swipe", x1: nx(x1), y1: ny(y1), x2: nx(x2), y2: ny(y2), duration_ms: 300 };
 }
 
+// The catalog exposes only public H800 endpoints, not temporary RSI students.
+function onlineDeviceModels(models) {
+  return models.filter(m => m.status !== "RETIRED" && m.h800_endpoint && !m.h800_error);
+}
+
+// Dictate into the editable draft only. Never treat an interim transcript as a command.
+function deviceDictation(input) {
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const unavailable = !window.isSecureContext ? "语音输入需要 HTTPS 或 localhost。"
+    : !Recognition ? "浏览器不支持语音识别，请使用支持此功能的浏览器或键盘输入。" : "";
+  const hint = h("span", { class: "hint", role: "status" }, unavailable || "中文听写，确认后发送。浏览器可能使用在线语音服务。");
+  const button = h("button", { type: "button", disabled: !!unavailable, "aria-pressed": "false" }, "语音输入");
+  const errors = { "not-allowed": "请允许浏览器使用麦克风。", "service-not-allowed": "浏览器禁止了语音识别服务。",
+    "no-speech": "没有听到语音，请重试。", "audio-capture": "未找到可用麦克风。", network: "语音识别服务连接失败，请重试或键盘输入。" };
+  let active = null;
+  const reset = (text) => {
+    active = null;
+    button.textContent = "语音输入";
+    button.setAttribute("aria-pressed", "false");
+    hint.textContent = text;
+  };
+  const abort = () => {
+    if (!active) return;
+    const recognition = active;
+    reset("已停止听写。");
+    recognition.abort();
+  };
+  button.addEventListener("click", () => {
+    if (active) { active.stop(); return; }
+    try {
+      const recognition = new Recognition();
+      active = recognition;
+      recognition.lang = "zh-CN";
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.onresult = (event) => {
+        if (active !== recognition) return;
+        let interim = "";
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const result = event.results[i];
+          if (!result.isFinal) { interim += result[0].transcript; continue; }
+          const text = result[0].transcript.trim();
+          if (!text) continue;
+          if (input.value.length + text.length > input.maxLength) {
+            abort();
+            hint.textContent = "指令过长，请缩短后继续听写。";
+            return;
+          }
+          input.value += text;
+          input.dispatchEvent(new Event("input"));
+        }
+        hint.textContent = interim ? `识别中：${interim}` : "正在听写，点击停止后可编辑。";
+      };
+      recognition.onerror = e => {
+        if (active === recognition) reset(errors[e.error] || "语音识别失败，请重试或键盘输入。");
+      };
+      recognition.onend = () => { if (active === recognition) reset("听写结束，请核对指令后发送。"); };
+      recognition.start();
+      button.textContent = "停止听写";
+      button.setAttribute("aria-pressed", "true");
+      hint.textContent = "正在听写，点击停止后可编辑。";
+    } catch { reset("无法启动语音识别，请检查麦克风权限。"); }
+  });
+  return { button, hint, abort };
+}
+
 async function deviceDetailPage(sandboxId) {
+  const path = `/api/v1/devices/${encodeURIComponent(sandboxId)}`;
+  const token = routeToken;
+  const initial = await api(path);
+  const duplex = initial.instruction_version != null;
+  const desktop = initial.runtime_backend === "osworld";
+  const supportsPhoneAgent = initial.runtime_backend === "firecracker";
+  // An older platform serves the new static assets before its Python process restarts.
+  const recordingPath = initial.recording_space ? `${path}/recordings` : desktop ? null : "/api/v1/device-recordings";
+  const device = desktop ? "电脑" : "手机";
   const statusLine = h("div", { class: "row" });
   const frame = h("div", { class: "device-frame" });  // img + action overlay, swapped only on new frames
   const stepsBox = h("div");
@@ -2372,8 +2454,9 @@ async function deviceDetailPage(sandboxId) {
       message.replaceChildren(h("p", { class: "error-text" }, running ? "Agent正在操作，先停止对应模式再接管" : "正在重放轨迹，请等待完成"));
       return null;
     }
-    frame.querySelector(".device-overlay")?.replaceChildren(actionOverlay(action));  // show where the tap landed
-    const result = await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/action`, { action });
+    const marker = actionOverlay(action);
+    frame.querySelector(".device-overlay")?.replaceChildren(...(marker ? [marker] : []));
+    const result = await post(`${path}/action`, { action });
     if (result) showFrame(result.screen_hash, true);  // the response carries the new frame; don't wait for the poll
     return result;
   };
@@ -2387,38 +2470,54 @@ async function deviceDetailPage(sandboxId) {
       return;
     }
     lastHash = hash;
-    const img = h("img", { src: deviceScreenUrl(sandboxId, hash), alt: "手机屏幕" });
+    const img = h("img", { src: deviceScreenUrl(sandboxId, hash), alt: `${device}屏幕` });
     bindFrame(img);
     frame.replaceChildren(img, h("div", { class: "device-overlay" }));
   };
 
   const bindFrame = (img) => {
     img.addEventListener("pointerdown", (event) => {
-      if (running) return;
+      if (running || (desktop && ![0, 2].includes(event.button))) return;
       dragFrom = [event.clientX, event.clientY, Date.now()];
       img.setPointerCapture(event.pointerId);
       event.preventDefault();
     });
     img.addEventListener("pointerup", (event) => {
       if (!dragFrom) return;
-      const action = screenToAction(img, dragFrom[0], dragFrom[1], event.clientX, event.clientY, Date.now() - dragFrom[2]);
+      const action = screenToAction(img, dragFrom[0], dragFrom[1], event.clientX, event.clientY, Date.now() - dragFrom[2], desktop);
       dragFrom = null;
+      if (desktop && action.type === "tap") {
+        if (event.button === 2) action.type = "right_click";
+        else if (event.shiftKey) action.type = "double_click";
+      }
       sendAction(action);
     });
+    img.addEventListener("pointercancel", () => { dragFrom = null; });
+    if (desktop) img.addEventListener("contextmenu", (event) => event.preventDefault());
     img.addEventListener("dragstart", (event) => event.preventDefault());
   };
 
   const controls = h("div", { class: "row" },
-    h("button", { onclick: () => sendAction({ type: "back" }) }, "返回"),
-    h("button", { onclick: () => sendAction({ type: "home" }) }, "Home"),
+    desktop ? [
+      h("input", { type: "text", placeholder: "快捷键，如 ctrl+s，回车发送", onkeydown: (event) => {
+        if (event.key !== "Enter" || !event.target.value.trim()) return;
+        const keys = event.target.value.toLowerCase().split("+").map((key) => key.trim());
+        sendAction({ type: "hotkey", keys });
+      } }),
+      h("button", { onclick: () => sendAction({ type: "scroll", x: 500, y: 500, dy: -3 }) }, "向上滚动"),
+      h("button", { onclick: () => sendAction({ type: "scroll", x: 500, y: 500, dy: 3 }) }, "向下滚动"),
+    ] : [
+      h("button", { onclick: () => sendAction({ type: "back" }) }, "返回"),
+      h("button", { onclick: () => sendAction({ type: "home" }) }, "Home"),
+    ],
     h("button", { onclick: () => sendAction({ type: "enter" }) }, "回车"),
     h("button", { title: "录制 wait Action", onclick: () => sendAction({ type: "wait", duration_ms: 1000 }) }, "等待 1 秒"),
     h("input", { type: "text", maxlength: 200, placeholder: "输入文本，回车发送", style: "min-width:200px",
       onkeydown: (event) => { if (event.key === "Enter" && event.target.value) { sendAction({ type: "text", text: event.target.value }); event.target.value = ""; } } }),
-    h("button", { title: "结束任务（terminate）；教师轨迹必须以它收尾", onclick: () => sendAction({ type: "terminate", reason: "done" }) }, "完成任务"),
-    h("button", { class: "primary", title: "仅保存轨迹，没有对应模型 Action；输出到 var/teacher-console，供 build_teacher_dataset.py 生成 SFT 数据", onclick: async () => {
+    h("button", { title: "结束任务（terminate）", onclick: () => sendAction({ type: "terminate", reason: "done" }) }, "完成任务"),
+    h("button", { class: "primary", disabled: !recordingPath, title: "完成任务后保存手动操作、动作前截图和指令", onclick: async () => {
       if (replaying) { message.replaceChildren(h("p", { class: "error-text" }, "轨迹重放完成后再保存")); return; }
-      const saved = await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/recording`);
+      const saved = await post(`${path}/recording`, { instruction: prompt.value.trim() });
       if (saved) {
         message.replaceChildren(h("p", {}, `已保存 ${saved.steps} 步：`, h("span", { class: "mono" }, saved.path)));
         const episode = saved.path.split("/").pop();
@@ -2430,10 +2529,10 @@ async function deviceDetailPage(sandboxId) {
       }
     } }, "保存教师轨迹"),
     h("button", { class: "primary", title: "仅刷新截图，没有对应模型 Action，不写入教师轨迹", onclick: async () => { const snap = await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/refresh`); if (snap) showFrame(snap.screen_hash); } }, "刷新画面"),
-    h("span", { class: "hint" }, "点击=Tap · 拖动=Swipe · 长按≥0.5秒=Long press；蓝色为辅助操作，刷新/保存不追加轨迹步骤"));
+    h("span", { class: "hint" }, desktop ? "点击或拖动操作鼠标，右键打开菜单，Shift + 点击执行双击。滚动作用于屏幕中心。" : "点击=Tap · 拖动=Swipe · 长按≥0.5秒=Long press；蓝色为辅助操作，刷新/保存不追加轨迹步骤"));
 
-  const recordings = await api("/api/v1/device-recordings");
-  const traceSelect = h("select", {}, recordings.length
+  const recordings = recordingPath ? await api(recordingPath) : [];
+  const traceSelect = h("select", { style: "min-width:0;max-width:100%" }, recordings.length
     ? recordings.map((recording) => h("option", { value: recording.episode }, `${recording.episode} · ${recording.steps} 步`))
     : h("option", { value: "" }, "暂无服务端已保存轨迹"));
   const replayButton = h("button", { class: "primary", onclick: async () => {
@@ -2443,8 +2542,8 @@ async function deviceDetailPage(sandboxId) {
     try {
       replaying = true;
       traceSelect.disabled = replayButton.disabled = true;
-      const { actions } = await api(`/api/v1/device-recordings/${encodeURIComponent(episode)}`);
-      if (!confirm(`读取到 ${actions.length} 步，将在当前手机依次执行并追加到执行记录。继续？`)) return;
+      const { actions } = await api(`${recordingPath}/${encodeURIComponent(episode)}`);
+      if (!confirm(`读取到 ${actions.length} 步，将在当前${device}依次执行并追加到执行记录，不会重置当前界面。继续？`)) return;
       for (const [index, action] of actions.entries()) {
         if (!await sendAction(action, true)) throw new Error(`重放在第 ${index + 1} 步停止`);
       }
@@ -2456,26 +2555,68 @@ async function deviceDetailPage(sandboxId) {
       traceSelect.disabled = replayButton.disabled = false;
     }
   } }, "读取并重放轨迹");
-  const replayControls = h("div", { class: "row" }, traceSelect, replayButton,
-    h("span", { class: "hint" }, "读取服务端 var/teacher-console 中已保存的轨迹；动作会依次执行并重新截图记录"));
+  const replayControls = recordingPath
+    ? h("div", { class: "row" }, traceSelect, replayButton,
+        h("span", { class: "hint" }, `仅列出${device}轨迹。手动演示后先点「完成任务」，再点「保存教师轨迹」。`))
+    : h("p", { class: "hint" }, "当前平台服务尚未启用桌面录制，需重启服务并新建电脑会话。");
 
   const catalog = await api("/api/v1/catalog");
-  const models = catalog.model_versions.filter((m) => m.status !== "RETIRED");
-  const modelSelect = h("select", {}, modelOptions(models, (m) => h("option", { value: m.version, title: m.adapter ? ADAPTER_HINT : null }, modelLabel(m))));
-  const prompt = h("textarea", { rows: 3 });
+  if (token !== routeToken) return;
+  const models = onlineDeviceModels(catalog.model_versions);
+  const modelSelect = h("select", { disabled: !models.length }, models.length
+    ? modelOptions(models, m => h("option", { value: m.version }, modelLabel(m)))
+    : h("option", { value: "" }, "暂无在线模型"));
+  const prompt = h("textarea", { rows: 3, maxlength: 4000, placeholder: "输入模型指令或手动示范的任务描述" });
   let promptTouched = false;
   prompt.addEventListener("input", () => { promptTouched = true; });
   const maxSteps = h("input", { type: "number", min: 1, max: 100, value: 30 });
   const temperature = h("input", { type: "number", min: 0, max: 2, step: 0.1, value: 0 });
+  const voice = deviceDictation(prompt);
+  const currentGoal = h("div", { class: "wide device-goal", hidden: true, "aria-live": "polite" });
+  const mode = h("select", { "aria-label": "实时指令方式" },
+    h("option", { value: "append" }, "追加要求"), h("option", { value: "replace" }, "更换目标"));
+  const modeLabel = h("label", { hidden: true }, mode);
+  const feedback = h("span", { class: "hint", role: "status" });
+  let state = null, sending = false, stream = null, reconnectAt = 0, lastPush = 0;
   const start = h("button", { class: "primary", disabled: !models.length, onclick: async () => {
-    if (replaying) { message.replaceChildren(h("p", { class: "error-text" }, "轨迹重放完成后再启动模型")); return; }
-    if (await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/agent`, {
-      model_version: modelSelect.value, instruction: prompt.value.trim(),
-      max_steps: Number(maxSteps.value), temperature: Number(temperature.value) })) lastHash = "";
+    if (sending || replaying || phoneStarting || apkInstalling || state.phone_agent_active) return;
+    const live = state.status === "running";
+    const instruction = prompt.value.trim();
+    if (!instruction) { feedback.textContent = "请先输入指令。"; prompt.focus(); return; }
+    if (live && !duplex) return;
+    voice.abort();
+    sending = true;
+    updateButtons();
+    const draft = prompt.value;
+    const version = state.instruction_version;
+    const body = live ? { instruction, mode: mode.value, version } : {
+      model_version: modelSelect.value, instruction, max_steps: Number(maxSteps.value), temperature: Number(temperature.value) };
+    try {
+      const result = await post(live ? `${path}/agent/instruction` : `${path}/agent`, body);
+      if (!result) { feedback.textContent = "未确认送达，请核对当前指令。"; return; }
+      if (duplex && draft === prompt.value) prompt.value = "";
+      mode.value = "append";
+      feedback.textContent = live ? "已接收，将按更新后的指令继续。" : "";
+      render(result);
+    } finally {
+      sending = false;
+      updateButtons();
+    }
   } }, "让模型操作");
-  const stop = h("button", { class: "danger", onclick: () => post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/agent/stop`) }, "停止 Console 模型");
+  prompt.addEventListener("keydown", event => {
+    if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+      event.preventDefault();
+      start.click();
+    }
+  });
+  const stop = h("button", { class: "danger", onclick: async () => {
+    voice.abort();
+    const stopped = await post(`${path}/agent/stop`);
+    if (stopped) render(stopped);
+  } }, "停止 Console 模型");
   const phoneStart = h("button", { class: "primary", disabled: !models.length, onclick: async () => {
-    if (replaying || running || phoneStarting) return;
+    if (replaying || running || phoneStarting || sending) return;
+    voice.abort();
     phoneStarting = true;
     phoneStart.disabled = true;
     phoneStart.textContent = "安装启动中…";
@@ -2522,27 +2663,56 @@ async function deviceDetailPage(sandboxId) {
   const apkInstall = h("button", { onclick: () => { if (!(running || replaying || apkInstalling)) apkFile.click(); } }, "安装 APK（仅安装）");
   const agentCard = h("div", { class: "card" }, h("h3", {}, "模型操作"),
     h("div", { class: "form" },
-      field("模型", modelSelect, models.length ? "从模型服务里选已上线的版本；LoRA / Checkpoint 在对应分组里" : "模型服务里还没有可用版本，先到资源页上线"),
+      field("模型", modelSelect, models.length ? "仅显示已上线的公共 H800 模型。" : "请先在资源页将模型上线到 H800，待上线后刷新此页。"),
       field("最大步数", maxSteps, "到步数自动停止"), field("temperature", temperature, "0 贪心，结果可复现"),
-      h("label", { class: "wide" }, "Prompt（默认是当前任务指令，可改；改了就和评测数据不一致）", prompt),
-      h("div", { class: "wide row" }, start, stop, phoneStart, phoneStop, message),
-      h("div", { class: "wide row" }, apkFile, apkInstall),
-      h("div", { class: "wide hint" }, "通用 APK 上传仅安装、不启动，最大 50 MiB；与 Agent 运行互斥。手机 Agent 模式由服务端安装 APK、启用无障碍并注入 token；token 不经过浏览器，也不写入执行记录。两种 Agent 模式互斥。")));
+      currentGoal,
+      h("label", { class: "wide" }, "指令", prompt),
+      h("div", { class: "wide row" }, modeLabel, voice.button, voice.hint),
+      h("div", { class: "wide hint" }, duplex ? "全双工 · 运行中可追加要求或更换目标，Ctrl / ⌘ + Enter 发送。" : "服务更新后可在运行中发送指令。", feedback),
+      h("div", { class: "wide row" },
+        h("div", { class: "row device-model-actions" }, start, stop, !desktop && [apkInstall, apkFile]),
+        supportsPhoneAgent && [phoneStart, phoneStop], message),
+      !desktop && h("div", { class: "wide hint" }, "通用 APK 上传仅安装、不启动，最大 50 MiB；与 Agent 运行互斥。", supportsPhoneAgent ? "手机 Agent 模式由服务端安装 APK、启用无障碍并注入 token；token 不经过浏览器，也不写入执行记录。两种 Agent 模式互斥。" : "手机 Agent 仅支持 Firecracker。")));
 
   view.replaceChildren(
     h("div", { class: "row" }, h("a", { href: "#/devices" }, "← 真机实测"), h("h2", {}, `设备 ${sandboxId}`), h("div", { class: "spacer" }),
-      actionButton("销毁手机", `销毁 ${sandboxId}？`, () => api(`/api/v1/devices/${encodeURIComponent(sandboxId)}/destroy`, { method: "POST" }), "#/devices")),
-    h("div", { class: "device-grid" },
+      actionButton(`销毁${device}`, `销毁 ${sandboxId}？`, () => api(`/api/v1/devices/${encodeURIComponent(sandboxId)}/destroy`, { method: "POST" }), "#/devices")),
+    h("div", { class: desktop ? "device-grid desktop" : "device-grid" },
       h("div", {}, statusLine, frame),
       h("div", { class: "device-side" },
+        agentCard,
         h("div", { class: "card" }, h("h3", {}, "手动操作"), controls),
-        h("div", { class: "card" }, h("h3", {}, "轨迹重放"), replayControls),
-        agentCard)),
+        h("div", { class: "card" }, h("h3", {}, "轨迹重放"), replayControls))),
     h("h3", {}, "执行记录"), stepsBox);
 
-  await poll(async () => {
-    const d = await api(`/api/v1/devices/${encodeURIComponent(sandboxId)}`);
+  const updateButtons = () => {
+    const live = state.status === "running";
+    start.disabled = sending || phoneStarting || replaying || apkInstalling || state.phone_agent_active
+      || (live ? !duplex || state.done || state.step_count >= state.max_steps : !models.length);
+    start.textContent = live && duplex ? "发送指令" : "让模型操作";
+    modelSelect.disabled = running || !models.length;
+    maxSteps.disabled = temperature.disabled = running;
+    phoneStart.disabled = running || sending || phoneStarting || replaying || !models.length;
+    phoneStop.disabled = !state.phone_agent_active;
+    apkInstall.disabled = running || sending || apkInstalling || replaying;
+    replayButton.disabled = traceSelect.disabled = running || sending || replaying;
+    stop.disabled = !live;
+  };
+  const render = (d) => {
+    if (token !== routeToken || (duplex && state && d.revision < state.revision)) return;
+    const live = duplex && d.status === "running";
     const phoneActive = d.phone_agent_active === true;
+    if (live && state?.status !== "running") {
+      if (prompt.value.trim() === d.instruction) prompt.value = "";
+      if (models.some(m => m.version === d.model_version)) modelSelect.value = d.model_version;
+      maxSteps.value = d.max_steps;
+    }
+    if (!live && !prompt.value && (!promptTouched || state?.status === "running" || sending)) prompt.value = d.instruction || "";
+    if (state?.status === "running" && !live) { feedback.textContent = ""; voice.abort(); }
+    state = d;
+    currentGoal.hidden = modeLabel.hidden = !live;
+    if (live) currentGoal.textContent = `当前指令 #${d.instruction_version}：${d.instruction}`;
+    prompt.placeholder = live ? "追加要求，或选择「更换目标」后输入新指令" : "输入模型指令或手动示范的任务描述";
     running = d.status === "running" || phoneActive;
     statusLine.replaceChildren(deviceBadge(d.status),
       phoneActive ? h("span", { class: "badge warning" }, "APK Agent 运行中") : "",
@@ -2552,12 +2722,13 @@ async function deviceDetailPage(sandboxId) {
     stepsBox.replaceChildren(d.steps.length ? h("div", { class: "card" }, h("ol", { class: "devsteps" },
       d.steps.map((s) => h("li", {},
         h("div", { class: "row" }, h("strong", {}, `#${s.step}`), deviceSourceBadge(s.source),
+          s.instruction_version ? h("span", { class: "hint" }, `指令 #${s.instruction_version}`) : null,
           s.invalid ? h("span", { class: "badge serious" }, "非法输出") : null,
           s.done ? h("span", { class: "badge good" }, "任务结束") : null,
           s.reward?.success ? h("span", { class: "badge good" }, "成功") : null,
           s.latency_ms != null ? h("span", { class: "muted" }, fmt.ms(s.latency_ms)) : null,
           h("span", { class: "spacer" }),
-          h("button", { class: "danger", disabled: running || replaying, title: "只删除记录，不会撤销手机已执行的操作", onclick: async () => {
+          h("button", { class: "danger", disabled: running || replaying, title: "只删除记录，不会撤销设备已执行的操作", onclick: async () => {
             if (replaying) return;
             await post(`/api/v1/devices/${encodeURIComponent(sandboxId)}/steps/${s.step}/delete`);
           } }, "删除")),
@@ -2565,13 +2736,32 @@ async function deviceDetailPage(sandboxId) {
         h("div", { class: "mono" }, describeAction(s.action) || "（无动作）"),
         s.raw_output ? h("details", {}, h("summary", { class: "muted" }, "模型原文"), h("pre", { style: "white-space:pre-wrap" }, s.raw_output)) : null))))
     : h("div", { class: "card muted" }, "还没有执行步骤；点屏幕或让模型操作"));
-    if (!promptTouched && !prompt.value && d.instruction) { prompt.value = d.instruction; }
-    start.disabled = running || phoneStarting || replaying || !models.length;
-    phoneStart.disabled = running || phoneStarting || replaying || !models.length;
-    phoneStop.disabled = !phoneActive;
-    apkInstall.disabled = running || apkInstalling || replaying;
-    replayButton.disabled = traceSelect.disabled = running || replaying;
-    stop.disabled = d.status !== "running";
+    updateButtons();
+    if (!live) { stream?.close(); stream = null; }
+    if (live && !stream && window.EventSource && Date.now() >= reconnectAt) {
+      const events = stream = new EventSource(`${path}/agent/events`);
+      events.onmessage = e => {
+        if (events !== stream) return;
+        lastPush = Date.now();
+        render(JSON.parse(e.data));
+      };
+      events.onerror = () => {
+        events.close();
+        if (events === stream) { stream = null; reconnectAt = Date.now() + 10000; }
+      };
+    }
+  };
+  const dispose = () => {
+    stream?.close(); stream = null;
+    voice.abort();
+    window.removeEventListener("pagehide", dispose);
+    window.removeEventListener("hashchange", dispose);
+  };
+  window.addEventListener("pagehide", dispose);
+  window.addEventListener("hashchange", dispose);
+  await poll(async () => {
+    if (!state) render(initial);
+    else if (!stream || stream.readyState !== EventSource.OPEN || Date.now() - lastPush > 5000) render(await api(path));
   }, 1500);
 }
 
@@ -2615,7 +2805,7 @@ function rewriteGuideLinks(root, path) {
     if (/^https?:/i.test(href)) continue;
     const target = new URL(href, base);
     const next = target.pathname.slice(1);
-    if (target.origin !== location.origin || !/^(README\.md|android-agent\/README\.md|docs\/.+\.md)$/.test(next)) {
+    if (target.origin !== location.origin || !/^(README\.md|(?:android|mac)-agent\/README\.md|docs\/.+\.md)$/.test(next)) {
       a.removeAttribute("href");
       a.title = "仅在代码仓库中可用";
       continue;
@@ -2758,15 +2948,149 @@ function rsiFlow(r) {
     })), h("div", { class: "secondary" }, message));
 }
 
+function desktopRsiPanel(evaluations) {
+  const progress = h('div'), report = h('div', {role:'status'});
+  const options = evaluations.filter(e => e.status === 'FINISHED' && e.runtime_backend === 'osworld' &&
+    e.task_set.length === 347 && e.max_steps === 50 && e.seeds?.length === 1 && e.seeds[0] === 0 && e.trials_per_task === 1 && e.temperature === 0 && e.step_budget === 'fixed');
+  const source = h('select', {'aria-label':'桌面评测与模型'}, options.flatMap(e => e.model_versions.map(version =>
+    h('option', {value:JSON.stringify([e.eval_id,version])}, `${fmt.short(e.eval_id)} · ${version}`))));
+  const priorities = {completion:'完成判断', recovery:'纠错', long_workflow:'长程操作', format:'协议', feasibility:'可行性辨别'};
+  function render(d) {
+    const c = d.comparison, r = d.regular;
+    const signed = n => n > 0 ? `+${n}` : String(n);
+    report.replaceChildren(h('p', {}, `${d.version} · 通过 ${d.counts.ok || 0} · 满步未通过 ${d.counts.timeout || 0}（其中同画面连续重复 ≥3 次 ${d.stuck}）· 主动结束未通过 ${d.counts.failed_stop || 0} · 无效输出 ${d.counts.invalid_output || 0} · 环境异常 ${d.counts.infra || 0} · 证据不足 ${d.incomplete_evidence || 0}`),
+      ...(c ? [h('p', {}, c.complete
+        ? `同场对比 ${c.against}（仅诊断，不晋级）：新过 ${c.up} · 回退 ${c.down} · 净 ${signed(c.net)}（普通 ${signed(c.regular.net)}，不可行 ${signed(c.infeasible.net)}）· 双侧 p=${c.p.toPrecision(3)}`
+        : '同场证据不全，暂不比较。')] : []),
+      ...(r ? [h('p', {}, `完整证据：普通题通过 ${r.ok || 0}/${r.tasks || 0} · 官方不可行题通过 ${d.infeasible.ok}/${d.infeasible.tasks}。普通题满步失败 ${r.timeout || 0}，其中连续相同操作 ≥10 次 ${r.repeated_action || 0}，同屏同操作累计 ≥5 次 ${r.revisited || 0}（可重叠）。`)] : []),
+      table([{label:'领域',key:'domain'}, {label:'题数',key:'tasks',num:true},
+        ...[['ok','通过'],['stuck','循环超时'],['failed_stop','结束未通过'],['false_infeasible','误判不可行'],['invalid_output','格式错误']]
+          .map(([key,label]) => ({label,num:true,render:r => r[key] || 0})),
+        ...(c?.complete ? [{label:'新过 / 回退',render:r => `${c.by_domain[r.domain].up} / ${c.by_domain[r.domain].down}`}] : []),
+        {label:'建议优先补录（相关题数）',render:r => r.priority.map(k=>`${priorities[k]} ${r.needs?.[k] ?? ''}`).join(' · ') || '–'},
+        {label:'建议恢复配额',key:'recovery_quota',num:true}], d.domains));
+  }
+  const analyze = h('button', {disabled:!options.length, onclick:async () => {
+    const [eval_id,version] = JSON.parse(source.value);
+    analyze.disabled = true;
+    try { render(await api('/api/v1/rsi/osworld/diagnosis?'+new URLSearchParams({eval_id,version}))); }
+    catch (e) { report.textContent = e.message; } finally { analyze.disabled = false; }
+  }}, '只读分析');
+  const gaps = h('div');
+  const gapDetails = h('details',{}, h('summary',{},'采集缺口与未入集原因'), gaps);
+  let published;
+  const v5Progress = h('div', {role:'status'}), v5Controls = h('div',{class:'row'});
+  const v5Path = '/api/v1/rsi/osworld/v5';
+  const labels5 = {pilot:'首批错表与可行性', recovery:'操作恢复', calc:'Calc', impress:'Impress',
+    multi_apps:'跨应用', file_menu:'文件菜单', verification:'终态核验'};
+  const wave5 = h('select', {'aria-label':'V5 录制专项'}, h('option',{value:''},'按诊断优先级'),
+    Object.entries(labels5).filter(([k])=>k!=='pilot').map(([k,v])=>h('option',{value:k},v)));
+  async function refreshV5() {
+    try {
+      const s = await api(v5Path), r = s.round, p = r?.preview;
+      const action = (label,stage,disabled) => h('button',{disabled,onclick:async e=>{
+        const query = new URLSearchParams();
+        if (stage==='diagnose') {
+          const [eval_id,base] = JSON.parse(source.value);
+          if (!confirm(`绑定 ${eval_id} / ${base} 作为 V5 诊断来源？`)) return;
+          query.set('eval_id',eval_id); query.set('base',base);
+        } else if (stage==='record' || stage==='resume') {
+          if (!confirm('使用独立桌面和教师服务补录所选专项，最多 12 次尝试、3 路并发；不发布或训练。继续？')) return;
+          if (wave5.value) query.set('wave',wave5.value);
+        }
+        e.currentTarget.disabled=true;
+        try { await api(`${v5Path}/${stage}?${query}`,{method:'POST'}); }
+        catch (error) { alert(error.message); }
+        await refreshV5();
+      }},label);
+      const closed = !r || r.status!=='DIAGNOSED';
+      v5Controls.replaceChildren(...(!r ? [action('绑定下方所选 V4 诊断来源','diagnose',s.running || !options.length)] : []),
+        wave5,action(s.paused?'恢复补录':'补录',s.paused?'resume':'record',closed || s.running || s.ready),
+        action('排空后暂停','pause',closed || s.paused),action('复验 Memory 预览','preview',!r || s.running));
+      v5Progress.replaceChildren(h('p',{},`${s.paused?'暂停中':s.running?'作业中':r?.status || '未绑定'} · ${s.accepted}/${s.target} 条 · ${s.rows} 行新增监督 · 仅本地候选`),
+        r && h('p',{class:'hint'},`诊断：${r.diagnostic_model} · ${r.priority.map(k=>labels5[k]).join(' → ')}`),
+        s.last_step?.status==='failed' && h('p',{},`上一步失败：${s.last_step.stage} / ${s.last_step.error}，请检查 controller.log`),
+        p && h('p',{},`上次预览 ${p.new_episodes} 条 · 新增 ${p.new_rows} 行 + 回放 ${p.replay_rows} 行 · 屏蔽前缀 ${p.masked_steps} 步`),
+        s.adaptive?.batches?.length ? h('details', {},
+          h('summary', {}, `独立技能发现与学生接管 · ${s.adaptive.running?'运行中':'已停止'} · 不计入主批次`),
+          table([{label:'批次', key:'batch'}, {label:'生成组合',key:'skills',num:true},
+            {label:'文件正反例',render:b=>b.checked?'已校验':'待校验'},
+            {label:'通过 / 目标',render:b=>`${b.accepted} / ${b.target ?? '试点'}`},
+            {label:'尝试',key:'attempts',num:true},
+            {label:'非首步接管',render:b=>b.later_handoffs ?? '–'},
+            {label:'合格轨迹中学生执行步数',key:'student_steps',num:true},
+            {label:'教师监督行',key:'targets',num:true}, {label:'待审',key:'pending_reviews',num:true}], s.adaptive.batches)) : null,
+        table([{label:'专项',render:w=>labels5[w.key]}, {label:'通过 / 目标',render:w=>`${w.accepted} / ${w.target}`},
+          {label:'在途 / 待审',render:w=>`${w.inflight} / ${w.pending}`}, {label:'监督行',key:'rows',num:true},
+          {label:'缺额和暂停',render:w=>[...Object.entries(w.missing).map(([k,n])=>`${k} × ${n}`),...w.blocked,w.stopped?'已暂停':''].filter(Boolean).join(' · ') || '–'},
+          {label:'未入集原因',render:w=>Object.entries(w.failures).map(([k,n])=>`${k} × ${n}`).join(' · ') || '–'}],s.waves));
+    } catch (e) { v5Progress.textContent=`V5 进度不可用：${e.message}`; }
+  }
+  const panel = h('div',{class:'card'},h('strong',{},'OSWorld · V5 Memory'),v5Progress,v5Controls,
+    h('details',{},h('summary',{},'OSWorld · V4 首批'),progress, gapDetails),
+    h('details',{},h('summary',{},'按领域诊断 · 347 题 / 50 步 / seed 0'),
+      h('div',{class:'row'},options.length ? source : '没有可用的桌面评测',analyze),report));
+  async function refresh() {
+    await refreshV5();
+    try {
+      const s = await api('/api/v1/rsi/osworld');
+      const total = k => s.waves.reduce((n,w)=>n+w[k],0);
+      const waveLabel = w => ({office:'办公与纠错',long:'长程交接',refill:'独立补录',outline:'选框重采补录'})[w.key] + (w.frozen?'（冻结）':'');
+      const reasons = {environment:'环境',visual_rejection:'视觉拒绝',teacher_outcome:'终态未通过',protocol:'协议',teacher_service:'教师服务',pipeline_error:'程序异常'};
+      gaps.replaceChildren(...s.waves.map(w=>h('div',{},
+        h('strong',{},waveLabel(w)),
+        h('p',{},'缺额：'+(Object.entries(w.missing).map(([k,n])=>`${k} × ${n}`).join(' · ') || '无')),
+        h('p',{},'未入集：'+(Object.entries(w.failures).map(([k,n])=>`${reasons[k] || k} ${n}`).join(' · ') || '无')))));
+      if (s.round && !source.dataset.initialized && options.some(e=>e.eval_id===s.round.source && e.model_versions.includes(s.round.base))) {
+        source.value = JSON.stringify([s.round.source,s.round.base]); source.dataset.initialized = '1';
+        render(s.round.diagnosis);
+      }
+      // The published QC is immutable; a running server may still know only the original two collectors.
+      const version = s.round?.dataset;
+      gapDetails.hidden = !!version;
+      if (version) {
+        if (published?.dataset_version !== version) published = await api(`/api/v1/datasets/${encodeURIComponent(version)}/qc`);
+        const q = published;
+        if (q.dataset_version !== version || !q.complete || q.preview !== false) throw new Error('正式版本质检不一致');
+        const labels = {'osworld-teacher-v4-office-01':'办公与纠错', 'osworld-teacher-v4-long-02':'长程交接',
+          'osworld-teacher-v4-refill-03':'独立补录', 'osworld-teacher-v4-outline-04':'选框重采补录'};
+        progress.replaceChildren(h('p',{},`已发布 · ${q.new_episodes}/${total('target')} 条通过 · 新增 ${q.new_rows} 行 · 回放 ${q.replay_rows} 行 · 合计 ${q.rows} 行`),
+          table([{label:'来源',key:'name'}, {label:'合格轨迹',key:'episodes',num:true}, {label:'训练行',key:'rows',num:true}],
+            Object.entries(q.parents).map(([key, value])=>({name:labels[key] || `回放 · ${key}`,...value}))),
+          h('p',{class:'hint'},`新增：超过 16 步 ${q.new_long_episodes} 条 · 满历史 ${q.new_full_history_rows} 行 · 恢复 ${q.new_labels.recovery || 0} 行`),
+          h('p',{},`${s.round.status} · `,h('a',{href:'#/data'},version), ' · ',
+            h('a',{href:`/api/v1/datasets/${encodeURIComponent(version)}/download`},'下载训练包'), ' · ',
+            h('a',{href:`#/evaluations/${s.round.source}`},'来源评测'),
+            s.round.run_id && h('a',{href:`#/runs/${s.round.run_id}`},' · 训练'),
+            s.round.eval_id && h('a',{href:`#/evaluations/${s.round.eval_id}`},' · 同场评测'),
+            s.round.decision && ` · ${s.round.decision.eligible?'符合晋级条件，待确认':s.round.decision.reasons.join('；')}`));
+        return;
+      }
+      progress.replaceChildren(h('p',{},`${s.running?'后台作业运行中':s.ready?'已满额':'未运行'} · ${total('accepted')}/${total('target')} 条通过 · ${total('rows')} 行 · ${total('inflight')} 条在途 · ${total('pending')} 条待审`),
+        table([{label:'批次',render:w=>waveLabel(w)},
+          {label:'合格 / 目标',render:w=>`${w.accepted} / ${w.target}`},
+          ...[['attempts','尝试'],['reviewed_preview','已导出轨迹'],['rows','训练行'],['long_episodes','超过 16 步'],['full_history_rows','满历史行'],['recovery','恢复行']]
+            .map(([key,label])=>({key,label,num:true})),
+          {label:'耗尽重试',render:w=>w.exhausted.join('、') || '无'}],s.waves),
+        h('div',{class:'hint'},'首批共 100 条目标，补录只填缺口，不重复计数。通过不等于正式发布；不与 AndroidWorld 共用晋级记录。'),
+        s.round ? h('p',{},`${s.round.status} · ${s.round.base} · `,h('a',{href:`#/evaluations/${s.round.source}`},'来源评测'),
+          s.round.run_id && h('a',{href:`#/runs/${s.round.run_id}`},' · 训练'),s.round.eval_id && h('a',{href:`#/evaluations/${s.round.eval_id}`},' · 同场评测'),
+          s.round.decision && ` · ${s.round.decision.eligible?'符合晋级条件，待确认':s.round.decision.reasons.join('；')}`) : null);
+    } catch (e) { progress.textContent = `桌面进度不可用：${e.message}`; }
+  }
+  return {panel,refresh};
+}
+
 async function rsiPage() {
   const [catalog, evaluations, champion, recipes, policies] = await Promise.all([
     api("/api/v1/catalog"), api("/api/v1/evaluations"), api("/api/v1/rsi/champion"), loadRecipes(), api(strategyPath).catch(() => null)]);
   const models = catalog.model_versions;
   const list = h("div", { class: "card", hidden: true });
-  view.replaceChildren(pageHeading("SELF-IMPROVEMENT / 06", "RSI 迭代"), rsiForm(models, evaluations, champion, recipes, catalog, policies),
+  const desktop = policies && Object.hasOwn(policies.defaults,'include_flaky') ? desktopRsiPanel(evaluations) : {panel:null,refresh:()=>null};
+  view.replaceChildren(pageHeading("SELF-IMPROVEMENT / 06", "RSI 迭代"), desktop.panel, rsiForm(models, evaluations, champion, recipes, catalog, policies),
     list);
   await poll(async () => {
-    const rounds = await api("/api/v1/rsi/rounds");
+    const [rounds] = await Promise.all([api("/api/v1/rsi/rounds"), desktop.refresh()]);
     if (!rounds.length) { list.hidden = true; return; }
     list.hidden = false;
     list.replaceChildren(h('strong', {}, '已有轮次 · 点击继续'), table([
@@ -2826,7 +3150,7 @@ const strategyLabels = {
   primary: '主教师', fallback: '备用教师', attempts_per_seed: '每个 seed 最多尝试', failed_seeds: '失败 seed 上限',
   workers: 'Firecracker 并发', emulator_workers: 'Emulator 并发', replay_fraction: '每题回放比例',
   protected_rows_per_new_row: '保护回放上限 / 新增行', max_new_rows_per_task: '每题新增行上限',
-  correction_weight: '接管纠错权重', memory_rebuild: '记忆重建视图', same_state: '同状态教师纠错', recipe: '训练配方',
+  include_flaky: '补录低稳定题', correction_weight: '接管纠错权重', memory_rebuild: '记忆重建视图', same_state: '同状态教师纠错', recipe: '训练配方',
 };
 const strategyPercents = new Set(['replay_fraction', 'protected_rows_per_new_row']);
 const strategyLabel = s => s.version ? `#${s.version} · ${s.name}` : '内置分级策略';
@@ -2878,13 +3202,15 @@ function rsiForm(models, evaluations, champion, recipes, catalog, policies) {
   const base = h('select', {}, formal.map(m => h('option', {value:m.version}, modelLabel(m))));
   if (formal.some(m => m.version === champion.version)) base.value = champion.version;
   const evalSelect = h('select'), roundType = h('span', {class:'badge'});
-  const versions = [{version:0, name:'内置分级策略', config:policies.defaults}, ...policies.versions];
+  const hasFlaky = Object.hasOwn(policies.defaults, 'include_flaky');
+  const versions = [{version:0, name:'内置分级策略', config:policies.defaults}, ...policies.versions.map(s=>({...s,config:{...(hasFlaky ? {include_flaky:false}:{}),...s.config}}))];
   const option = s => h('option', {value:String(s.version)}, strategyLabel(s));
   const selected = h('select', {}, versions.map(option));
   const compare = h('select', {}, versions.map(option));
   const name = h('input', {'aria-label':'策略版本名称', maxLength:80, placeholder:'新版本名称'});
   const diff = h('div', {class:'hint'}), state = h('span', {class:'secondary'});
   const recipe = h('select'), recipeSummary = h('div'), editorHost = h('div');
+  const flaky = h('input', {type:'checkbox'});
   const sameState = h('input', {type:'checkbox'}), memory = h('input', {type:'checkbox'});
   const controls = {};
   const setting = key => {
@@ -2898,6 +3224,7 @@ function rsiForm(models, evaluations, champion, recipes, catalog, policies) {
     settingsGroup('每题目标示范数 · 2–6 条', ...['p0','p1','p2'].map(setting)),
     settingsGroup('教师与重试', ...['primary','fallback','attempts_per_seed','failed_seeds','workers','emulator_workers'].map(setting)),
     settingsGroup('回放与新增样本', ...['replay_fraction','protected_rows_per_new_row','max_new_rows_per_task','correction_weight'].map(setting)),
+    hasFlaky && h('label', {class:'row'}, flaky, '同时补录完整判分 1/4、2/4 的低稳定操作题（默认关闭）'),
     h('label', {class:'row'}, memory, '重建记忆视图（仅 structured-v3）'),
     h('label', {class:'row'}, sameState, '同状态教师纠错（录制时可按需部署 H800）'),
     h('p', {class:'hint'}, '约一半直接名额尝试纠错，重复超时题先尝试。教师会收到截图、学生提议和历史。'));
@@ -2931,7 +3258,7 @@ function rsiForm(models, evaluations, champion, recipes, catalog, policies) {
     }
   }
   const settings = () => {
-    const config = {same_state:sameState.checked, memory_rebuild:memory.checked};
+    const config = {same_state:sameState.checked, memory_rebuild:memory.checked, ...(hasFlaky ? {include_flaky:flaky.checked}:{})};
     for (const [k, control] of Object.entries(controls)) config[k] = control.type === 'number'
       ? control.valueAsNumber / (strategyPercents.has(k) ? 100 : 1) : control.value;
     const saved = compatible.find(r => recipeLabel(r) === recipe.value);
@@ -2978,6 +3305,7 @@ function rsiForm(models, evaluations, champion, recipes, catalog, policies) {
     const active = version(selected), cfg = active.config;
     name.value = active.version ? active.name : 'RSI 分级补录';
     for (const [k, control] of Object.entries(controls)) control.value = strategyPercents.has(k) ? Number((cfg[k]*100).toFixed(8)) : cfg[k];
+    flaky.checked = !!cfg.include_flaky;
     sameState.checked = cfg.same_state;
     memory.checked = cfg.memory_rebuild;
     setupRecipes(cfg.recipe);
@@ -3043,7 +3371,7 @@ function rsiForm(models, evaluations, champion, recipes, catalog, policies) {
   };
   evalSelect.onchange = sourceChanged;
   recipe.onchange = () => { missing = false; changed(); };
-  for (const control of [...Object.values(controls), memory, sameState]) control.addEventListener('input', changed);
+  for (const control of [...Object.values(controls), memory, sameState, flaky]) control.addEventListener('input', changed);
   const training = h('details', {class:'strategy-settings'}, h('summary', {}, '训练配方与自适应课程'),
     settingsGroup('训练配方', field('选择配方', recipe, '仅显示当前模型可用的配方。')), recipeSummary, editorHost);
   const advanced = h('details', {class:'rsi-advanced'}, h('summary', {}, '高级设置', state),
@@ -3053,7 +3381,7 @@ function rsiForm(models, evaluations, champion, recipes, catalog, policies) {
       h('p', {}, `${policies.policy_version} · ${policies.task_count} 题 × ${policies.gate.eval_trials} 次。${gateText(policies.gate)}`)),
     h('div', {class:'row strategy-actions'}, name, save, reset));
   const root = h('div', {class:'card rsi-setup'},
-    h('div', {class:'row'}, h('strong', {}, '新建迭代'), roundType),
+    h('div', {class:'row'}, h('strong', {}, 'AndroidWorld · 新建迭代'), roundType),
     h('section', {class:'settings-group'}, h('div', {class:'form'}, field('基座模型', base), field('诊断用评测', evalSelect))),
     result, advanced, message, h('div', {class:'row rsi-next'}, submit, preview, next));
   for (const group of [advanced, training]) group.addEventListener('toggle', () => {
@@ -3259,6 +3587,7 @@ function rsiReview(r, actions) {
     const more = h('details', {}, h('summary', {}, '诊断依据与恢复示范'),
       h('p', {}, [runtimeLabel(t.runtime_backend), `合格回放 ${t.replay_count ?? '–'} 条`, RSI_BUCKETS[t.bucket],
         rsiScore(t.base_ok,t.base_n,t.base_timeout,t.base_invalid_output)].join(' · ')),
+      h('p', {}, `同画面连续重复 ≥3 次：${t.stuck_trials ?? '–'} 次试验 · 结束未通过：${t.failed_stops ?? '–'} 次${t.quota_source ? ' · 已按诊断分配恢复示范，可手动调整' : ''}`),
       h('p', {}, [t.gap_by, t.evidence, ...(t.gap_from || [])].filter(Boolean).join(' · ') || '暂无诊断依据'),
       t.rules ? h('p', {}, `教师规则（修改技能后重新生成）：${t.rules}`) : null,
       h('div', {class:'form'}, field('其中恢复示范数', recovery, '至少保留一条直接示范'), field('恢复技能', skill, '录制恢复示范时请写清误操作、可见症状和纠正方法。')));
@@ -3358,7 +3687,7 @@ function rsiTargets(r, open) {
     } },
     { label: "教师成功轨迹数", render: t => Object.entries(t.rec?.teachers || {}).map(([k, v]) => `${k}×${v}`).join(", ") },
   ];
-  const runtimeProgress = ["firecracker", "docker_emulator"].map(backend => {
+  const runtimeProgress = ["firecracker", "emulator"].map(backend => {
     const group = rows.filter(t => t.runtime_backend === backend);
     if (!group.length) return null;
     const solved = group.reduce((n, t) => n + (t.rec?.solved?.length || 0), 0);

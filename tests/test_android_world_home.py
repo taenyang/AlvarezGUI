@@ -10,7 +10,7 @@ from alvarezgui.console_store import EvaluationRequest
 from alvarezgui.consumer import home_open_app
 from alvarezgui.model import InferenceRequest, InvalidActionOutputError
 from alvarezgui.model_service import parse_served_action
-from alvarezgui.node_agent.docker_emulator import DockerEmulatorConfig, DockerEmulatorRuntime
+from alvarezgui.node_agent.emulator import EmulatorConfig, EmulatorRuntime
 from alvarezgui.policy_output import policy_instruction
 from alvarezgui.task_store import AW_HOME_GROUP
 
@@ -54,7 +54,7 @@ def test_v4_open_app_is_visible_in_prompt_and_replayed_history():
 
 
 def test_home_emulator_reset_and_one_nonterminal_action(tmp_path):
-    rt = DockerEmulatorRuntime(DockerEmulatorConfig(binary='docker', state_dir=tmp_path))
+    rt = EmulatorRuntime(EmulatorConfig(binary='docker', state_dir=tmp_path))
     rt._request = Mock(side_effect=lambda method, path, **kw: (
         {'goal': 'Send SMS'} if path == '/task/goal' else {'status': 'success'}))
     rt._docker = Mock(return_value=subprocess.CompletedProcess([], 0, b'1\n', b''))

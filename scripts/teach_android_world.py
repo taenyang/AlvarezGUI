@@ -39,6 +39,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from alvarezgui import working_memory as wm
+from alvarezgui.action import validate_action
 from alvarezgui.config import Settings
 from alvarezgui.teacher_capture import (caret_change, matches_review, match_capture, note_flags,
                                         retry_progress_frame, retry_vlc_loading, transcription_frame)
@@ -114,9 +115,12 @@ def main(args) -> int:
     env_files = (Path(__file__).resolve().parents[1] / ".env", args.env_file)
     settings = Settings(_env_file=env_files)
     backend = runtime_for_task(args.task)
-    emulator = backend == 'docker_emulator'
+    emulator = backend == 'emulator'
     if emulator and (args.rootfs is not None or args.resume):
         raise SystemExit('Emulator recording requires a fresh shared lease, not --rootfs/--resume')
+    home = getattr(args, 'home_open_app', False)
+    if home and (emulator or args.resume or not args.require_capture):
+        raise SystemExit('Home/OpenApp requires a fresh frame-bound Firecracker session')
     image = f"android_world:{args.task}:{args.seed}"
     instruction = None if emulator else default_instruction('android_world', image)
     out = args.out / f"{args.task}-{args.seed}"
@@ -158,7 +162,10 @@ def main(args) -> int:
             signal.signal(signal.SIGTERM, stop_bench)
         # Empty expected instruction: tasks whose goal is only decided during setup would fail the
         # runtime's match check, so the goal actually in effect is read back and used for every row.
-        initialized = runtime.init if emulator else runtime.initialize_task(sandbox, 'android_world', image, '')
+        if home:
+            initialized = runtime.initialize_task(sandbox, 'android_world', image, '', home_open_app=True)
+        else:
+            initialized = runtime.init if emulator else runtime.initialize_task(sandbox, 'android_world', image, '')
         instruction = initialized.get('instruction') or instruction
         emit(event='ready', task=args.task, seed=args.seed, instruction=instruction, sandbox=sandbox, runtime_backend=backend)
         # A dedicated bench pipe must see EOF if its parent dies. Hand-driven FIFOs
@@ -249,7 +256,10 @@ def main(args) -> int:
                 expected = action.get('input_sha256')
                 thought, action = action.get("thought", ""), action["action"]
             try:
-                action = validate_teacher_action(action, instruction)
+                if home and isinstance(action, dict) and action.get('type') == 'open_app':
+                    action = validate_action(action, allow_open_app=True)
+                else:
+                    action = validate_teacher_action(action, instruction)
                 if update is not None:
                     wm.validate_profile(wm.FORMAT, profile)
                     next_memory = wm.apply(memory, update, profile=profile)
@@ -389,6 +399,7 @@ if __name__ == "__main__":
     parser.add_argument("--commands", type=Path, required=True, help="FIFO or - for the bench's stdin pipe")
     parser.add_argument("--rootfs", type=Path)
     parser.add_argument('--require-capture', action='store_true', help='require the step and frame digest from look')
+    parser.add_argument('--home-open-app', action='store_true', help='fresh Home start with open_app enabled')
     parser.add_argument("--resume", action="store_true", help="replay legacy unbound steps only")
     args = parser.parse_args()
     if args.require_capture and args.resume:

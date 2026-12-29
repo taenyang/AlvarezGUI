@@ -8,7 +8,7 @@ from alvarezgui.config import Settings
 TASK_STREAM = "alvarez:tasks:firecracker"
 TASK_CONSUMER_GROUP = "alvarez:task-workers"
 LIFECYCLE_CONSUMER_GROUP = "alvarez:lifecycle-workers"
-RUNTIME_BACKENDS = ("firecracker", "docker_emulator", "osworld")
+RUNTIME_BACKENDS = ("firecracker", "emulator", "osworld")
 
 
 def stream_for_backend(runtime_backend: str) -> str:

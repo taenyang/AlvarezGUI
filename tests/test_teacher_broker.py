@@ -27,11 +27,11 @@ def test_full_suite_routes_and_separate_scores():
     base = [dict(version='v', task=t, trial=i, state='fail') for t in EVAL_NAMES for i in range(4)]
     _, picks = complete_diagnosis(base, 'v')
     assert len(picks) == 109
-    assert {p['task'] for p in picks if p['runtime_backend'] == 'docker_emulator'} == DOCKER_TASKS
+    assert {p['task'] for p in picks if p['runtime_backend'] == 'emulator'} == DOCKER_TASKS
     assert not {p['task'] for p in picks} & NOOP_EVAL_TASKS
     result = compare(base, [dict(x, version='new', state='ok') for x in base])
-    assert {k: v['tasks'] for k, v in result['by_runtime'].items()} == {'noop': 7, 'firecracker': 95, 'docker_emulator': 14}
-    assert result['by_runtime']['docker_emulator']['new_ok'] == 56
+    assert {k: v['tasks'] for k, v in result['by_runtime'].items()} == {'noop': 7, 'firecracker': 95, 'emulator': 14}
+    assert result['by_runtime']['emulator']['new_ok'] == 56
     for row in base:
         if row['task'] == 'SimpleSmsSend' and row['trial'] == 0:
             row['state'] = 'infra'
@@ -42,7 +42,7 @@ def test_actual_runtime_mismatch_is_not_a_student_failure():
     c = Mock()
     c.execute.return_value.fetchall.return_value = [dict(version='m', app_image='android_world:SimpleSmsSend:1000000',
         seed=0, status='FAILED', cancel_reason=None, result={'final_reward': {'success': False}},
-        runtime_backend='docker_emulator', actual_runtime_backend='firecracker')]
+        runtime_backend='emulator', actual_runtime_backend='firecracker')]
     assert fetch_trials(c, 'eval')[0]['state'] == 'infra'
 
 
@@ -221,6 +221,7 @@ def test_emulator_recording_uses_worker_goal_and_round_trips_into_replay(broker,
     raw = load(tmp_path)
     assert len(raw[eid]) == 2 and all(r['runtime_backend'] == runtime_for_task(task) for r in raw[eid])
     assert raw[eid][0]['conversations'][0]['content'] == 'Send a test message'
+    assert eligible(eid, [dict(raw[eid][0], runtime_backend='docker_emulator')])
     assert not eligible(eid, [dict(raw[eid][0], runtime_backend='firecracker')])
     assert not eligible(eid, [{k:v for k,v in raw[eid][0].items() if k != 'runtime_backend'}])
     chosen, drops = raw_examples(raw, {}, {task})
@@ -230,10 +231,10 @@ def test_emulator_recording_uses_worker_goal_and_round_trips_into_replay(broker,
     qc = dict(dataset_version='new', policy_version='test', round_id='r', selection='raw-v1',
               replay_pool={'selected':{}}, corrections={}, added=[dict(episode_id=eid, mistakes=[])])
     ds = assemble(raw, chosen, chosen[eid], qc, {}, tmp_path)
-    assert ds.episodes[0]['runtime_backend'] == 'docker_emulator'
+    assert ds.episodes[0]['runtime_backend'] == 'emulator'
     rows = ds.export(tmp_path)
-    assert all(r['runtime_backend'] == 'docker_emulator' for r in rows)
-    assert 'docker_emulator' not in json.dumps(rows[0]['conversations'])
+    assert all(r['runtime_backend'] == 'emulator' for r in rows)
+    assert 'emulator' not in json.dumps(rows[0]['conversations'])
     pool = ReplayPool()
     pool.add('new', rows, qc)
     assert eid in pool.episodes

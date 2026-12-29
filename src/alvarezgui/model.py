@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal, Protocol
 from pydantic import BaseModel, Field
 
 from alvarezgui.action import validate_action
+from alvarezgui.policy_output import OutputFormat
 
 
 class InferenceRequest(BaseModel):
@@ -15,6 +16,7 @@ class InferenceRequest(BaseModel):
     model_version: str = Field(min_length=1)
     instruction: str = Field(min_length=1)
     image_uri: str = Field(min_length=1)
+    history_image_uris: list[str] = Field(default_factory=list, max_length=2)
     ui_tree_uri: str | None = None
     # This episode's previous actions, oldest first (at most MAX_HISTORY); each checkpoint uses its last history_steps.
     history: list[dict[str, Any]] = Field(default_factory=list, max_length=16)
@@ -61,7 +63,7 @@ class InferenceResponse(BaseModel):
     raw_output: str
     model_version: str
     latency_ms: int = Field(ge=0)
-    output_format: Literal["action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1", "thought-memory-action-v2"] = "action-v1"
+    output_format: OutputFormat = "action-v1"
     # Mean per-token entropy (nats) of the distribution each output token was sampled from.
     entropy: float | None = Field(default=None, ge=0)
     rollout_trace: RolloutTrace | None = None

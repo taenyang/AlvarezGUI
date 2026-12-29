@@ -108,15 +108,28 @@ class TasksApiTest(unittest.TestCase):
         replay_status, replay = self.create("legacy-key")
         self.assertEqual((first_status, replay_status), (201, 200))
         self.assertEqual(replay["task_id"], first["task_id"])
-        self.assertEqual(self.create("legacy-key", runtime_backend="docker_emulator")[0], 409)
+        self.assertEqual(self.create("legacy-key", runtime_backend="emulator")[0], 409)
 
-    def test_docker_task_persistence_and_backend_conflict(self) -> None:
-        status, created = self.create("docker-key", runtime_backend="docker_emulator")
+    def test_emulator_accepts_pre_migration_idempotency_key(self) -> None:
+        status, created = self.create("old-emulator", runtime_backend="docker_emulator")
         self.assertEqual(status, 201)
-        self.assertEqual(self.create("docker-key", runtime_backend="docker_emulator")[0], 200)
+        values = TaskCreateRequest(task_type="shopping", instruction="在测试商城中购买指定商品",
+                                   app_image="android-shop-v1", policy_version="policy-sft-v1", max_steps=100).model_dump()
+        values["runtime_backend"] = "docker_emulator"
+        with connect(self.settings) as connection:
+            connection.execute("UPDATE tasks SET request_fingerprint = %s WHERE task_id = %s",
+                               (TaskStore._fingerprint(values), created["task_id"]))
+        status, replay = self.create("old-emulator", runtime_backend="emulator")
+        self.assertEqual((status, replay["task_id"]), (200, created["task_id"]))
+        self.assertEqual(self.create("old-emulator", runtime_backend="firecracker")[0], 409)
+
+    def test_emulator_task_persistence_and_backend_conflict(self) -> None:
+        status, created = self.create("docker-key", runtime_backend="emulator")
+        self.assertEqual(status, 201)
+        self.assertEqual(self.create("docker-key", runtime_backend="emulator")[0], 200)
         self.assertEqual(self.create("docker-key", runtime_backend="firecracker")[0], 409)
         _, task = request(self.app, "GET", f"/api/v1/tasks/{created['task_id']}")
-        self.assertEqual(task["runtime_backend"], "docker_emulator")
+        self.assertEqual(task["runtime_backend"], "emulator")
         request(self.app, "POST", f"/api/v1/tasks/{created['task_id']}/cancel", {"reason": "test_cleanup"})
 
     def test_idempotent_replay_and_conflict(self) -> None:

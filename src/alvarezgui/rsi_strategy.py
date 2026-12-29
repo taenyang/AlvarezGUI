@@ -38,6 +38,7 @@ class Strategy(BaseModel):
     correction_weight: float = Field(default=ASSEMBLE['correction_weight'], ge=1, le=10)
     memory_rebuild: bool = True
     same_state: bool = True
+    include_flaky: bool = False
     recipe: RecipeRef | None = None
 
     @model_validator(mode='after')
@@ -154,9 +155,9 @@ def preview(connection, request: StrategyPreview) -> dict:
     if cfg.same_state and (model.get('metrics') or {}).get('output_format', training.output_format) != training.output_format:
         raise ValueError('同状态纠错要求底座与训练协议一致')
     trials = fetch_trials(connection, eid, official=True, repeats=True)
-    buckets, picks = complete_diagnosis(trials, version)
+    buckets, picks = complete_diagnosis(trials, version, include_flaky=cfg.include_flaky)
     if not picks:
-        raise ValueError('该底座没有完整计分的 0/4 操作题')
+        raise ValueError('该底座没有符合选题策略的完整计分操作题')
     sources, persistent = evidence(connection, eid, trials)
     root = CFS_ROOT / 'alvarez-data'
     name, rows = base_dataset(connection, version, root)

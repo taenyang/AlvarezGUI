@@ -30,6 +30,77 @@
 - 只用桌面 GUI 输入执行教学动作，应用和独立素材由环境初始化。按任务自定义检查实际文件、窗口、像素或播放状态，调用上游 `exact_match`，并非官方题目判分。执行前复核输入帧；对已知时钟、光标和播放进度差异有条件容忍。每条满分示范还要用独立上下文逐帧审核；只收全程 `keep/recovery`，其余整条隔离，不用事后改写教师操作。
 - 训练行使用 `desktop-thought-action-v1`，保留最近 16 步历史。教师侧稀疏记忆保存在 `steps.jsonl` 参与复核，不作为桌面模型的记忆监督。`holdout.jsonl` 为独立保留的题目定义，并非已录好的验证轨迹。桌面任务没有套用 Android 的 complexity 步数表。
 
+### V2 首批：独立多步任务
+
+默认仍是 V1。`--batch v2` 选用 `scripts/osworld_teacher_v2.py` 的 `osworld-teacher-v2-workflows-01`，使用**新工作区**。首批不是全领域数据集：Chrome（长表单、检查登记、拖放排序）、Multi Apps（Chrome / Calc 查单写入文本）、Calc（逐行公式和汇总）、Files（分类和交接）、Writer（格式、替换、签署）、VS Code（清单、名册），共 13 类。每类 seed 0–6 中收 5 个不同的通过变体，共 65 条目标轨迹；seed 8 的 13 条仅作留出题面，不计入采集目标。每条最多 32 步（含终止），不人为延长轨迹。
+
+```sh
+# 只生成或核验计划，不启动 VM 或调用教师
+.venv/bin/python scripts/collect_osworld_teacher.py var/ow-teacher-v2-1228 --batch v2 --plan-only
+# 授权后限量试录。max-attempts 是本次新增尝试上限，包含失败；去掉该选项继续至配额或种子耗尽
+.venv/bin/python scripts/collect_osworld_teacher.py var/ow-teacher-v2-1228 --batch v2 --jobs 3 --max-attempts 3
+```
+
+检查 `progress.json` 的 `attempts/accepted/complete_skills` 及拒绝原因。V2 计划还绑定批处理器和 V2 题库的文件摘要；变更代码后不要改写原计划来续录。多批不能在同一机器同时占用 9520 起的采集端口。V2 达到全部配额才自动导出 `candidate/`；中途用 `--export` 向新目录独立复验的快照不是正式发布。导出后还需核对 `qc.complete`、逐步证据、动作和长度分布，再单独发布。以上命令都不提交训练或评测。
+
+### V2 编辑器补录
+
+原批放 `STOP` 并排空后，保留 `STOP` 和原证据，使用 `.venv/bin/python scripts/refill_osworld_teacher.py var/ow-teacher-v2-1228 --jobs 4`。仅针对 VS Code 和 Calc 的四种编辑任务，提示教师逐行输入、独立回车，不放宽动作解析、终态或复审。`single-line-01/` 下独立记录提示摘要、脚本摘要、尝试及审核证据，新提示下每个训练 seed 最多两次，不复录已通过且在预算内的 seed。补录与原批共用互斥锁，停止补录使用 `single-line-01/STOP`。原目录的 `progress.json` 不统计补录；以下组装命令自动合并各来源，按题型和 seed 去重，合计以复验后 `qc.json` 为准。
+
+首次补录耗尽预算后，用 `.venv/bin/python scripts/extend_osworld_teacher.py var/ow-teacher-v2-1228 --jobs 6` 仅补 `invoice`、`clean-roster`、`update-manifest`。独立的 `editor-variants-02/plan.json` 绑定脚本、提示、原批与首次补录摘要，使用 seed 9–16，不改原 `plan.json` 或 seed 8 留出集。每轮先复验全部来源，按缺额并发；每个新 seed 至多两次，服务中断的视觉审核优先复用原轨迹重试，不翻审负面裁决。查看 `editor-variants-02/progress.json` 的 `combined_accepted` 和 `missing_variants`；用该子目录的 `STOP` 停止。`qc.json` 的 `extension` 保存这份补录计划，组装及分发时按轨迹所属批次分别核验 seed 和题面。
+
+### V2 正式组装与复验
+
+原采集器的 `candidate/` 和 `--export` 都只提供原始候选，不能直接作为 V2 正式数据注册。冻结录制时的 32 步上限不变。用下面的独立步骤检查真实证据、重新选样并写入新目录，不改原始录制。默认仅读本机，不调用网关。
+
+```sh
+# 在途可用，预览即使满额也不能注册或送训
+.venv/bin/python scripts/quality_osworld_teacher.py var/ow-teacher-v2-1228 var/ow-teacher-v2-1228/checks/my-preview --preview
+# 采集退出后独占工作区；未满额、存在未结束尝试或待审核记录则拒绝正式组装
+.venv/bin/python scripts/quality_osworld_teacher.py var/ow-teacher-v2-1228 var/ow-teacher-v2-1228/verified/osworld-teacher-v2-workflows-01
+```
+
+- `src/alvarezgui/osworld_quality.py` 固定首批计划摘要及各题型入集上限（10–28 步，含终止）。不截断长轨迹。同题优先短路径、同长度优先不同动作序列、同 seed 只取一次；每题最多 5 个变体，复用 RSI 的每题 120 行上限。原采集器凑齐配额即停，不保证有冗余候选；超预算或不足须补录，不能直接改配额。新批次或计划修订须单独验收版本和摘要。
+- `qc.json` 分开统计输入协议、教师结果、视觉拒绝、录制环境、教师服务和程序错误。仅明确的 `review unavailable` 可用 `--retry-reviews` 请求已配置的审核教师重新审核原轨迹（需授权并独占工作区），复用相同提示、轨迹和截图的结果，不重新执行 GUI，不重审负面裁决。不改变旧采集器自身的失败重试行为。
+- `sampling.jsonl` 和训练行使用 `basic/standard/hard/recovery`；动作缺口仅供诊断，不为凑分布添加多余步骤。注册与 H800 分发前复验清单、计划、留出集、终态、审核、训练历史、采样和图片。V2 正式版只认 `osworld-teacher-v2-workflows-01`，其他 `osworld-teacher-v2-` 版本默认拒绝。V1 版本不变。导出器把目标目录写入训练行的绝对图片路径；迁移到正式本机路径须重定位并更新清单，再将同份文件同步到 CFS（图片引用保留本机路径）。组装本身不发布、注册或训练。
+
+### V3 合并版
+
+`osworld-teacher-clean-v3-merged` 是 `osworld-teacher-clean-v1-49` 与 `osworld-teacher-v2-workflows-01` 两份**已发布数据**的有序并集。用 `.venv/bin/python scripts/merge_osworld_teacher.py var/ow-teacher-v3-1228/rebuild` 向不存在的目录复建，输出行引用正式本机图片路径，不会注册或提交训练。复验时调用 `osworld_quality.verify_release(osworld_quality.MERGED, directory, image_root=Path('/home/alvarez-datasets') / osworld_quality.MERGED)`。合并版固定了正式清单摘要；源版本或样本发生变化须另立版本。
+
+V1 的 `vlc-speed` 原本未收满，不在并集内；V3 `complete` 仅表示两份发布数据均完整合入，`qc.parents` 和 `plan.json` 保留各自原始状态及计划。每行保留原始训练目标、历史和权重，按 V2 规则补齐 V1 的难度元数据，来源见 `episodes.jsonl` 和 `sampling.jsonl` 的 `source_version`。按 `group_id`（领域＋技能）统计共 62 类、163 条轨迹、1,098 行。留出集按版本保留，不能把某版的 seed 直接当作另一版的分割标准。
+
+### V4 独立采集（首批已发布）
+
+第一组 `scripts/collect_osworld_v4.py` 使用 `var/ow-teacher-v4-1228`，办公、跨应用及表单修复 14 类；第二组 `scripts/osworld_v4_long.py` 使用 `var/ow-teacher-v4-long-1228`，多记录交接和多阶段表单 6 类。每类从 seed 0–9 收 5 个不同变体，seed 10 只留题面。每条最多 50 步（含终止），不以最短步数筛样或强行加长。两个工作区**不能同时录制**，复用 9520 起的本机端口。每个 CLI 独立进程执行，不要复用同一解释器连续切换批次。
+
+```sh
+# 只核验计划；不改写已有计划
+.venv/bin/python scripts/collect_osworld_v4.py var/ow-teacher-v4-1228 --plan-only
+# 独占空闲主机时续录，参数约束本次新增尝试而非成功数
+.venv/bin/python scripts/osworld_v4_long.py var/ow-teacher-v4-long-1228 --jobs 6 --max-attempts 6
+# 排空后复验，输出必须为本工作区 checks 下不存在的目录
+.venv/bin/python scripts/collect_osworld_v4.py var/ow-teacher-v4-1228 --preview var/ow-teacher-v4-1228/checks/office-preview
+```
+
+`plan.json` 和 `binding.json` 固定题面、教师与审核提示、脚本及 V3 来源。改动冻结来源需另开工作区，不能更新旧摘要。`STOP` 排空在途尝试。`progress.json` 按已结束尝试刷新，`missing` 是实际缺额；`exhausted` 是耗尽新种子和重试的题型，不代表完成。`recovery_scenarios` 统计预设错误场景，`labels.recovery` 仅统计独立审核标记的有效恢复动作；`full_history_rows` 只计已有 16 步历史的训练行。只对审核服务不可用重试原证据，不翻审负面裁决。候选快照不能作为正式 V4 直接注册、同步或送训；两组满额也仅为扩充计划的前 100 条。
+
+**发布结果**：`osworld-teacher-v4-office-100` 合并 100 条新增轨迹（20 类各 5 条、1,386 行）和 163 条 V3 回放（1,098 行）。共 2,484 行，新增 178 行满历史、342 行恢复。正式发布后 RSI 面板按注册版本 `qc.json` 展示；离线验收见 `var/rsi-osworld/osworld-teacher-v4-office-100/published.json`。这是首批 100 条，并非全量 850 条。
+
+### V4 首批独立补录
+
+两批原计划的 50+25 条合格轨迹按清单冻结，不改写原始进度。`var/ow-teacher-v4-refill-1228` 只补 4 类 Impress 各 5 条、`shift-roster` 4 条和 `dispatch-register` 1 条。新 seed 11–30 每种最多两次，31 仅留题面，保持 50 步和原视觉审查。只在 Impress 执行前检测到特定 1×75 光标差异时最多重新观测 6 次，执行图必须通过原始 `stable()`，不回放动作、不在判分时忽略差异。跨应用提示要求按数据行计数、检查焦点、避免重复返回已读表格。
+
+```sh
+.venv/bin/python scripts/refill_osworld_v4.py var/ow-teacher-v4-refill-1228 --plan-only
+.venv/bin/python scripts/osworld_rsi.py record --jobs 6 --attempts 12
+.venv/bin/python scripts/osworld_rsi.py preview
+```
+
+补录独占原扩录锁和三个工作区，放置补录工作区 `STOP` 排空。补录子快照沿用原始每类 5 条的导出格式，因此它单独的 `qc.complete` 不代表补录完成；以补录进度的 25 条及三份来源合并后 `qc.complete` 为准。正式组装重验两份冻结父集、独立计划、实际缺额与逐步证据；不得用补录替换原有成功种子。控制台服务需要加载新版 `osworld_rsi` 才显示第三行；运行中不要为看进度打断交互会话。
+
+**选框重采修订**：第三组在 15 条通过后冻结，保留其 `STOP`。`scripts/outline_osworld_v4.py` 在 `var/ow-teacher-v4-outline-1228` 独立补 `trim-briefing` 5 条、`repair-deck` 和 `insert-copy` 各 2 条、`shift-roster` 1 条。只用这四类尚未尝试的 seed 14–29，另留 seed 30；原留出集不变。除光标外，只有已实测标题选框差分摘要完全匹配时才重采，不能把选框变化直接当作执行帧相同。`scripts/osworld_rsi.py record` 自动选择末批，`preview`、`publish` 和 H800 复验均保留各次来源。实收按 50+25+15+10 合计，不对冻结批次重复计缺额。
+
 ## 官方清单
 
 - 免 Drive 验收清单来自 `evaluation_examples/test_nogdrive.json`（360），不单独作为评测集展示，也不对 `examples` 目录做 glob。目录里另有一道不属于 `test_all.json` 的 Writer 题。

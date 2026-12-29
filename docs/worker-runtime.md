@@ -6,7 +6,11 @@
 
 每个后端独立进程。`ALVAREZ_SERVER_MODE=worker` 禁用调度器，**不禁用 HTTP 服务**。每个进程使用唯一 `NODE_ID`、独立 `CONSOLE_PORT` 和 `FIXTURE_PORT`，只在受限网络开放所需端口。启动入口为工作目录下的 `.venv/bin/python -m alvarezgui.server`，不要用系统 Python。
 
-现场布局（2026-12-26；新增机器使用独立节点 ID 和数据目录）：
+**2026-12-28 生效：`20261228-em31`**。209、212、213 的三类 Worker 和 215 的 Emulator、OSWorld（共 11 个）通过 `99-em31.conf` 追加 `/home/alvarez-worker-releases/20261228-em31/{fc,em,ow}.env`，均从该发行目录下的 `src` 导入，不再从工作目录或 `strict1` 导入。215 的平台（兼任 Firecracker）与 H800 Launcher 仍用仓库源码，`99-em31.conf` 只覆盖调度后端列表。原解释器、工作目录、素材、模板、严格评测协议、OSWorld 分流和端口不变。查看运行进程的实际导入路径，勿只改下表中的旧目录。
+
+生产库已执行 `031_emulator_runtime.sql`，模拟器任务流为 `alvarez:tasks:emulator`，生命周期流为 `alvarez:lifecycle:emulator:<node_id>`。旧流已排空保留，不再用于接单。不要仅回退一个服务：回滚前先停止接单、排空并备份，协调恢复数据库约束和后端值、控制面、Launcher 与全部 Worker；切换后的新数据不能用旧库直接覆盖。验收、备份摘要与原包清单见 `var/deployments/20261228-em31/`。
+
+以下为原始目录和历次覆盖关系（新增机器使用独立节点 ID 和数据目录）：
 
 | 机器 | systemd 单元 | 工作目录、包来源 | HTTP / Fixture |
 |---|---|---|---|
@@ -46,8 +50,16 @@
 - `ALVAREZ_SERVER_MODE=worker`、`RUNTIME_BACKEND` 或 `ALVAREZ_RUNTIME_BACKEND`、`NODE_ID`、`NODE_ADDRESS`、`ALVAREZ_DATA_DIR`、`MODEL_BACKEND=http`、`SANDBOX_CAPACITY`。当前共享服务：PostgreSQL `10.41.51.215:15432`、Redis `10.41.51.215:16379`、MinIO `10.41.51.215:19000`，以及动态分配的模型 HTTP 端点。配置对应的主机、端口、库、桶与授权，不能使用回环默认地址。密码、MinIO 凭据和 `CONSOLE_PASSWORD` 由本机受限环境文件提供；不要打印进程完整环境。确认普通内网流量不经过公网代理。
 - Android 两种后端：固定兼容的 `android_world`（现从 `/home/github/android_world` 导入）、`android_env` 及其依赖；核验 `numpy`、`Pillow`、`pydub`、`imageio-ffmpeg`、`grpcio`。三台现场版本分别为 1.26.3、12.2.0、0.25.1、0.7.0、1.85.4，作为排查基线，不是所有后端的统一版本约束。
 - [Firecracker](sandbox.md#firecracker)：`/dev/kvm`、运行权限、`dm_snapshot`、loop 设备、`dmsetup`、`ip`、`iptables`/conntrack、可用网段、ADB、Firecracker 二进制、匹配的 kernel/rootfs 和启动模板。现场 `MICROVM_STATE_DIR` 位于 `var/microvm`，`ADB_BINARY` 为其下的 `adb-host-wrapper`，依赖相应的 ADB 宿主运行环境，不能只检查 `which adb`。
-- [Docker Emulator](sandbox.md#弹性-emulator-设备池可选默认关闭)：Docker、KVM、`androidworld-ipv6`、官方镜像、Golden Reset 和匹配的 AVD COW 模板。静态槽位和弹性池二选一。弹性池由本机唯一 Worker 管理；Teacher Broker 在该进程 `ALVAREZ_DATA_DIR` 下监听 `rsi-emulator.sock`，不跨主机共享。核验预热、容量和模板 manifest。
+- [Emulator](sandbox.md#弹性-emulator-设备池可选默认关闭)：Docker、KVM、`androidworld-ipv6`、官方镜像、Golden Reset 和匹配的 AVD COW 模板。静态槽位和弹性池二选一。弹性池由本机唯一 Worker 管理；Teacher Broker 在该进程 `ALVAREZ_DATA_DIR` 下监听 `rsi-emulator.sock`，不跨主机共享。核验预热、容量和模板 manifest。
 - [OSWorld](osworld.md#配置)：固定可信 checkout、Ubuntu qcow2、Docker 镜像、KVM、桌面任务目录和对应的控制器/判分依赖。独立核验 `ALVAREZ_OSWORLD_EVAL_TIMING`，必要时指定兼容的 `PLAYWRIGHT_NODEJS_PATH`。
+
+## 控制机截图回收（不在 Worker 上跑）
+
+`alvarez-artifact-gc.timer` 每天 03:30 起随机延迟最多 15 分钟。预演需在控制机仓库根目录，使用与服务相同的 `var/platform.env` 和项目虚拟环境，运行 `.venv/bin/python -m alvarezgui.artifact_maintenance gc --dry-run`。默认保留 30 天，只处理 `screenshots/sandbox_task_<32 位十六进制 ID>/<SHA256>-<UUID>.png`。不删除迁移对象、非标准键、本地图片或备份。`referenced` 为在线库命中，`external` 为外部保护，`unmanaged` 为未纳管，`candidates` 为通过初筛的对象，并非已删除数量。
+
+- 依赖生产库迁移 026、同端点的 `alvarez_test` 只读访问、可用的 `pg_restore`（或本机 `alvarezgui-postgres-1` 容器）和 `zstd`。检查 `ALVAREZ_DATA_DIR`（含 `backups`）、`ALVAREZ_GC_HOME`（默认 `/home`）下的 `alvarez-{archives,datasets,h800-stage-data,worker-releases}` 及 `ALVAREZ_CFS_ROOT` 下的 `alvarez-{data,archives,runs,serving,checkpoints,merges}`。根目录缺失、解码或读取失败时停止，不要建空目录绕过。
+- 按 [扫描规则](../src/alvarezgui/screenshot_roots.py) 检查清单、日志、COPY、PostgreSQL 转储和压缩归档。保留独立文件名引用，命中截图或运行目录时保留整个沙箱。目录软链接不跟随，嵌套压缩包、其他库和私有格式中的引用需另存为受扫描的 JSONL 清单。外部发布不受生产库写入保护：归档、恢复、迁移或生成新引用期间须避开回收窗口，确认服务已退出后再切换文件。
+- `--apply` 在生产库写入保护下按 ETag 条件删除。LIST 和 HEAD 的时间均需过期，HEAD 仅接受相同时间或截去小数的整秒，大小和 ETag 必须一致。查看 `journalctl -u alvarez-artifact-gc.service` 中的 `changed`、`busy`、`active`、`errors` 和服务退出码；不要直接清理 MinIO 数据目录。
 
 ## 发布验收和回滚
 

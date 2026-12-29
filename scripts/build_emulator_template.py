@@ -10,8 +10,8 @@ import time
 import uuid
 from pathlib import Path
 
-from alvarezgui.node_agent.docker_emulator import (
-    DockerEmulatorConfig, DockerEmulatorRuntime, DockerEmulatorSlot,
+from alvarezgui.node_agent.emulator import (
+    EmulatorConfig, EmulatorRuntime, EmulatorSlot,
 )
 from alvarezgui.node_agent.emulator_template import (
     AVD, AVD_PATH, BASE, COW_FORMAT, GOLDEN_NAME, START, container_args, golden_args, metadata,
@@ -101,9 +101,9 @@ def launch(target: Path, name: str, port: int, *, verify_only: bool = False) -> 
         url = "http://" + docker("port", cid, "5000/tcp")
         wait_health(cid, url, 180)
         print(f"Fresh container ready in {time.monotonic() - started:.2f}s", flush=True)
-        slot = DockerEmulatorSlot(name, url)
+        slot = EmulatorSlot(name, url)
         with tempfile.TemporaryDirectory() as work:
-            runtime = DockerEmulatorRuntime(DockerEmulatorConfig(
+            runtime = EmulatorRuntime(EmulatorConfig(
                 "docker", Path(work), slots=(slot,), golden_reset=True,
             ))
             for i in range(2):

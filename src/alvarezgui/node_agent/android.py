@@ -127,7 +127,7 @@ class AndroidRuntime:
         self._android_world.pop(sandbox_id, None)
         if (task.android_world[0] in android_world_tasks.DOCKER_TASKS
                 and not getattr(self.config, "android_world_emulator", False)):
-            raise InvalidStateError(f"task requires Docker/Emulator: {task.android_world[0]}")
+            raise InvalidStateError(f"task requires Emulator: {task.android_world[0]}")
         env = android_world_env.make_env(
             lambda args, timeout=None, input=None: self._adb_run(sandbox_id, args, timeout, input),
             self.config.api_timeout,

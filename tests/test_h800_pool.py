@@ -404,8 +404,9 @@ def test_pending_training_takeover_is_fenced(tmp_path, case):
         assert launch.pool.find('run_abc') == slot
 
 
+@pytest.mark.parametrize('rsi_owner', [None, 'rsi_' + '1'*16], ids=['manual', 'rsi'])
 @pytest.mark.parametrize('fallback', [False, True])
-def test_rsi_student_pool_lease_restart_health_and_cleanup(tmp_path, fallback):
+def test_deployment_pool_lease_restart_health_and_cleanup(tmp_path, fallback, rsi_owner):
     launch = setup(tmp_path)
     slot, = launch.pool.desired
     model = tmp_path / 'model'
@@ -416,7 +417,7 @@ def test_rsi_student_pool_lease_restart_health_and_cleanup(tmp_path, fallback):
     launch.serving_model = lambda version: model
     launch.snapshot_source = MagicMock()
     launch.healthy = MagicMock(return_value=True)
-    row = dict(model_version='base', rsi_owner='rsi_' + '1'*16, requested_epoch=1, endpoint=None, error=None)
+    row = dict(model_version='base', rsi_owner=rsi_owner, requested_epoch=1, endpoint=None, error=None)
     rows = [row]
     def call(method, path, body=None):
         if method == 'GET':
@@ -430,9 +431,16 @@ def test_rsi_student_pool_lease_restart_health_and_cleanup(tmp_path, fallback):
     launch.tick_deployments()
     work = launch.deployment_work('base')
     owner = (work / 'pool-owner').read_text()
-    assert (work / 'rsi-owner').read_text() == row['rsi_owner']
+    spec = json.loads((work / 'spec.json').read_text())
+    assert spec.get('public_deployment', False) is (rsi_owner is None)
+    if rsi_owner:
+        assert (work / 'rsi-owner').read_text() == rsi_owner
+        assert owner.startswith(f'eval_{rsi_owner}_')
+    else:
+        assert not (work / 'rsi-owner').exists()
+        assert owner.startswith('eval_manual_')
     if fallback:
-        (work / 'rsi-owner').unlink()  # in-flight deployment from the previous launcher
+        (work / 'rsi-owner').unlink(missing_ok=True)  # legacy student without explicit ownership
         name = launch.deployment_pod_name('base')
         pending_pod(launch, name)
         assert not launch.pool.find(owner, 0)
@@ -452,7 +460,8 @@ def test_rsi_student_pool_lease_restart_health_and_cleanup(tmp_path, fallback):
     launch.tick_deployments()
     assert row['endpoint'] == 'http://10.0.0.8:4321'
     launch.tick_deployments()
-    assert row['rsi_owner'] == 'rsi_' + '1'*16
+    assert row['rsi_owner'] == rsi_owner
+    assert (work / 'rsi-owner').exists() == bool(rsi_owner)
     launch.kube.pods[slot]['metadata']['uid'] = 'replacement'
     launch.pool.reconcile(deployment_manifest)
     launch.tick_deployments()
@@ -462,8 +471,68 @@ def test_rsi_student_pool_lease_restart_health_and_cleanup(tmp_path, fallback):
     assert row['endpoint']
     rows.clear()
     launch.tick_deployments()
-    assert not work.exists() and not launch.student_pool_work(owner).is_symlink()
+    assert not work.exists() and not launch.deployment_pool_work(owner).is_symlink()
     assert not list(launch.pool.leases()) and list(launch.kube.deployments) == [slot]
+
+
+@pytest.mark.parametrize('bound', [False, True])
+def test_legacy_manual_deployment_only_moves_while_unscheduled(tmp_path, bound):
+    launch = setup(tmp_path, '1')
+    slot, = launch.pool.desired
+    row = dict(model_version='base', requested_epoch=1, endpoint=None, error=None)
+    launch.cp.call.return_value = [row]
+    work = launch.deployment_work('base')
+    work.mkdir(parents=True)
+    (work / 'requested.json').write_text('1')
+    (work / 'spec.json').write_text('{}')
+    (work / 'token').write_text('original')
+    (work / 'pod.sh').touch()
+    launch.apply_deployment_pod('base', work)
+    name = launch.deployment_pod_name('base')
+    pod = pending_pod(launch, name)
+    if bound:
+        pod['spec']['nodeName'] = 'assigned'
+    launch.tick_deployments()
+    assert (work / 'token').read_text() == 'original'
+    assert (name in launch.kube.deployments) == bound
+    assert launch.pool.find((work / 'pool-owner').read_text(), 0) == (None if bound else slot)
+
+
+def test_manual_failure_returns_slot_and_retry_uses_new_lease(tmp_path):
+    launch = setup(tmp_path, '1')
+    launch.snapshot_source = MagicMock()
+    launch.serving_model = lambda version: tmp_path
+    row = dict(model_version='base', requested_epoch=1, endpoint=None, error=None)
+    launch.cp.call.return_value = [row]
+    launch.tick_deployments()
+    work = launch.deployment_work('base')
+    slot, job = next(launch.pool.leases())
+    (work / 'FAILED').write_text('load failed')
+    launch.tick_deployments()
+    assert not list(launch.pool.leases()) and slot in launch.kube.deployments
+    assert not launch.deployment_pool_work(job['owner']).is_symlink()
+    assert launch.cp.call.call_args.args[2]['error'] == 'load failed'
+    row['requested_epoch'] = 2
+    launch.tick_deployments()
+    retry = dict(launch.pool.leases())[slot]
+    assert retry['owner'] != job['owner'] and retry['id'] != job['id']
+
+
+def test_cluster_switch_waits_for_student_but_releases_manual_slot(tmp_path):
+    launch = setup(tmp_path, '1,1')
+    launch.clusters.append(('other', ['k2'], 't2'))
+    launch.snapshot_source = MagicMock()
+    launch.serving_model = lambda version: tmp_path
+    launch.start_deployment('public')
+    launch.start_deployment('student', 'rsi_' + 'a'*16)
+    launch.switch_cluster(2)
+    assert launch.cluster_pending == 'other' and len(list(launch.pool.leases())) == 2
+    launch.stop_deployment('student', launch.deployment_work('student'))
+    old_pool = launch.pool.directory
+    launch.switch_cluster(2)
+    assert launch.cluster == 'other' and launch.cluster_pending is None
+    assert not launch.deployment_dirs() and not launch.kube.deployments
+    assert not list(old_pool.glob('*/lease.json'))
 
 
 def test_rsi_failed_staging_keeps_ownership_without_slot(tmp_path):

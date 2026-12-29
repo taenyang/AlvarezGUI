@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from alvarezgui.rsi import classify, compare, diagnose, targets
+from alvarezgui.rsi import classify, compare, diagnose
 
 
 def mk(version, task, trial, state):
@@ -59,6 +59,16 @@ class ClassifyTest(unittest.TestCase):
 
 
 class DiagnoseTest(unittest.TestCase):
+    def test_legacy_round_displays_emulator_without_rewriting_free_text(self):
+        from alvarezgui.rsi import _round_backends
+        legacy = "docker_emulator"
+        entry = {"runtime_backend": legacy, "gap": legacy}
+        row = _round_backends(dict(targets=[entry.copy()], recording={"sms": entry.copy()},
+            diagnosis={"buckets": {"never": [entry.copy()]}}, decision={"by_runtime": {legacy: {"tasks": 1}}}))
+        for item in (row["targets"][0], row["recording"]["sms"], row["diagnosis"]["buckets"]["never"][0]):
+            self.assertEqual(item, {"runtime_backend": "emulator", "gap": legacy})
+        self.assertEqual(row["decision"]["by_runtime"], {"emulator": {"tasks": 1}})
+
     def test_buckets_and_target_priorities(self):
         data = [
             mk("v", "Never", 0, "fail"), mk("v", "Never", 1, "fail"),
@@ -80,7 +90,7 @@ class DiagnoseTest(unittest.TestCase):
         buckets, picks = diagnose([mk("v", task, i, "fail") for task in tasks for i in range(4)], "v")
         self.assertEqual({row["task"] for row in buckets["never"]}, set(tasks))
         self.assertEqual({r['task']: r['runtime_backend'] for r in picks},
-                         {'ExpenseDeleteSingle': 'firecracker', 'SimpleSmsSend': 'docker_emulator'})
+                         {'ExpenseDeleteSingle': 'firecracker', 'SimpleSmsSend': 'emulator'})
 
     def test_legacy_partial_target_is_blocked_before_recording(self):
         from alvarezgui.rsi import complete_diagnosis, validate_recording
@@ -1431,7 +1441,7 @@ class RoundQualityTest(unittest.TestCase):
             rnd.record()
         fc, em = (rnd.row['recording'][name] for name in (self.task, device))
         self.assertEqual((fc['runtime_backend'], fc['solved']), ('firecracker', [11, 12]))
-        self.assertEqual((em['runtime_backend'], em['failed_seeds'], em['pending']['failures']), ('docker_emulator', [], 0))
+        self.assertEqual((em['runtime_backend'], em['failed_seeds'], em['pending']['failures']), ('emulator', [], 0))
         self.assertEqual(rnd.row['targets'][1]['gap_type'], 'coverage_gap')
         with patch.object(rnd, 'bench', return_value={'solved': True}) as again:
             rnd.record()
@@ -1799,7 +1809,7 @@ class RoundQualityTest(unittest.TestCase):
         self.assertIn('global Bluetooth preference', context)
         self.assertIn('Reject a visible reversion', context)
         with self.assertRaises(ValueError):
-            terminal_context(bt, [dict(bt_row, runtime_backend='docker_emulator')])
+            terminal_context(bt, [dict(bt_row, runtime_backend='emulator')])
 
     def test_task_convention_binds_review_cache_without_rewriting_goal(self):
         from rsi_self_review import VisualReview, TASK_CONVENTIONS, digest

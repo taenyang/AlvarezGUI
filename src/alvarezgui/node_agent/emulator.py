@@ -19,7 +19,7 @@ from uuid import UUID
 import requests
 
 from alvarezgui.node_agent.android import AndroidRuntime, _now, _png_dimensions, _validate_id
-from alvarezgui.node_agent.emulator_pool import DockerEmulatorSlot, EmulatorPool
+from alvarezgui.node_agent.emulator_pool import EmulatorSlot, EmulatorPool
 from alvarezgui.node_agent.emulator_template import GOLDEN_LABEL, GOLDEN_NAME, prefetch
 from alvarezgui.node_agent.runtime import (
     Capabilities,
@@ -35,7 +35,7 @@ _LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
-class DockerEmulatorConfig:
+class EmulatorConfig:
     binary: str
     state_dir: Path
     container_name: str = "androidworld-official"
@@ -45,7 +45,7 @@ class DockerEmulatorConfig:
     network_enabled: bool = False
     android_world_screen: str = "1080x2400@420"
     android_world_emulator: bool = True
-    slots: tuple[DockerEmulatorSlot, ...] = ()
+    slots: tuple[EmulatorSlot, ...] = ()
     # A slot that failed to start or tear down sits out this long, so the next episode gets a healthy one.
     slot_quarantine_seconds: float = 300.0
     grpc_screenshot: bool = False
@@ -151,7 +151,7 @@ class _EmulatorScreen:
 
 
 class _RemoteTask:
-    def __init__(self, runtime: DockerEmulatorRuntime, name: str, base_url: str):
+    def __init__(self, runtime: EmulatorRuntime, name: str, base_url: str):
         self.runtime = runtime
         self.name = name
         self.base_url = base_url
@@ -172,21 +172,21 @@ class _RemoteTask:
             raise RuntimeOperationError("official Emulator did not confirm task cleanup")
 
 
-class DockerEmulatorRuntime(AndroidRuntime):
+class EmulatorRuntime(AndroidRuntime):
     """Assign each episode an exclusive Emulator slot from a host-local pool."""
 
-    def __init__(self, config: DockerEmulatorConfig) -> None:
+    def __init__(self, config: EmulatorConfig) -> None:
         super().__init__(config)
         self.pool = EmulatorPool(self) if config.elastic else None
         self._slots = () if self.pool else config.slots or (
-            DockerEmulatorSlot(config.container_name, config.base_url),
+            EmulatorSlot(config.container_name, config.base_url),
         )
         self._free_slots = list(self._slots)
-        self._slot_for: dict[str, DockerEmulatorSlot] = {}
-        self._bad_until: dict[DockerEmulatorSlot, float] = {}
+        self._slot_for: dict[str, EmulatorSlot] = {}
+        self._bad_until: dict[EmulatorSlot, float] = {}
         # The server holds one suite per slot. Never replace it until the previous task
         # has been cleaned up, including when the initialize response was lost.
-        self._pending_cleanup: dict[DockerEmulatorSlot, _RemoteTask] = {}
+        self._pending_cleanup: dict[EmulatorSlot, _RemoteTask] = {}
         self._screens: dict[str, _EmulatorScreen] = {}
         self._feedback: dict[str, _Feedback] = {}
         self._slot_condition = threading.Condition()
@@ -257,7 +257,7 @@ class DockerEmulatorRuntime(AndroidRuntime):
             time.sleep(1)
         raise RuntimeOperationError(f"official Emulator did not become ready: {error}")
 
-    def _open_screen(self, sandbox_id: str, slot: DockerEmulatorSlot) -> None:
+    def _open_screen(self, sandbox_id: str, slot: EmulatorSlot) -> None:
         # Discover the slot's bridge address on every allocation: a container can be
         # replaced under the same name. Never share channels across assignments.
         try:
@@ -334,7 +334,7 @@ class DockerEmulatorRuntime(AndroidRuntime):
                 return payload
         return super()._capture_png(sandbox_id, screenshot)
 
-    def _golden_identity(self, slot: DockerEmulatorSlot) -> tuple[str, str]:
+    def _golden_identity(self, slot: EmulatorSlot) -> tuple[str, str]:
         # Only the purpose-built entrypoint reconstructs a private writable AVD on
         # restart. Never try a reset/restart against a regular or mismatched slot.
         fmt = ('{{.Id}} {{index .Config.Labels "' + GOLDEN_LABEL + '"}} '
@@ -364,7 +364,7 @@ class DockerEmulatorRuntime(AndroidRuntime):
         if state.decode(errors="replace").splitlines() != [boot_id, "golden-v1", "1", APP_PACKAGES["simple sms messenger"]]:
             raise RuntimeOperationError("Golden AVD boot, disk or SMS role mismatch")
 
-    def _reset_golden(self, sandbox_id: str, slot: DockerEmulatorSlot, cid: str, boot_id: str) -> None:
+    def _reset_golden(self, sandbox_id: str, slot: EmulatorSlot, cid: str, boot_id: str) -> None:
         try:
             if slot in self._pending_cleanup:
                 # A timed-out task handler can still be modifying the guest. AVD
@@ -407,13 +407,13 @@ class DockerEmulatorRuntime(AndroidRuntime):
             self._set_state(self._get(sandbox_id), SandboxState.ERROR)
             raise
 
-    def _clean_slot(self, slot: DockerEmulatorSlot) -> None:
+    def _clean_slot(self, slot: EmulatorSlot) -> None:
         remote = self._pending_cleanup.get(slot)
         if remote is not None:
             remote.tear_down()
             del self._pending_cleanup[slot]
 
-    def _freeze(self, slot: DockerEmulatorSlot) -> None:
+    def _freeze(self, slot: EmulatorSlot) -> None:
         # Idle Emulators are not idle: SystemUI re-measures its hidden shade forever (0.2-0.9 core each).
         # Frozen, a slot costs only memory; create() thaws it. Best effort: an unfrozen slot still works.
         try:
@@ -447,7 +447,7 @@ class DockerEmulatorRuntime(AndroidRuntime):
                 # The final release may leave the entire pool quarantined.
                 self._slot_condition.notify_all()
 
-    def _take_slot(self) -> DockerEmulatorSlot:
+    def _take_slot(self) -> EmulatorSlot:
         """Caller holds _slot_condition. Waits for a free, non-quarantined slot."""
         while True:
             now = time.monotonic()
@@ -461,7 +461,7 @@ class DockerEmulatorRuntime(AndroidRuntime):
             cooldowns = [self._bad_until[slot] - now for slot in self._free_slots]
             self._slot_condition.wait(min(cooldowns) if cooldowns else None)
 
-    def create(self, sandbox_id: str, *, teacher: bool = False) -> Sandbox:
+    def create(self, sandbox_id: str, *, teacher: bool = False, interactive: bool = False) -> Sandbox:
         if teacher and not self.pool:
             raise RuntimeOperationError('teacher sessions require the shared elastic pool')
         _validate_id(sandbox_id)
@@ -477,7 +477,7 @@ class DockerEmulatorRuntime(AndroidRuntime):
                 # An idle container can disappear between the background check and admission.
                 # Replace it once, before the task has made any changes. Never replay actions.
                 for attempt in range(2):
-                    slot = self.pool.acquire(teacher=True) if teacher else self.pool.acquire()
+                    slot = self.pool.acquire(teacher=teacher, interactive=interactive)
                     self._slot_for[sandbox_id] = slot
                     try:
                         identity = self._golden_identity(slot)
@@ -711,7 +711,7 @@ class DockerEmulatorRuntime(AndroidRuntime):
         if result.strip() != b"OK":
             raise RuntimeOperationError(f"Emulator rejected avd {command}")
 
-    def _thaw_episode(self, sandbox_id: str, slot: DockerEmulatorSlot) -> None:
+    def _thaw_episode(self, sandbox_id: str, slot: EmulatorSlot) -> None:
         self._docker("unpause", slot.container_name)
         if self.pool:
             self._avd_control(sandbox_id, "start")

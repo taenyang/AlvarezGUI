@@ -21,11 +21,11 @@ flowchart TB
 
     subgraph Runtime["沙箱执行池"]
         FC["Firecracker Worker × N<br/>Android microVM"]
-        DK["Docker Emulator Worker × N<br/>官方 Android Emulator 实例池"]
+        DK["Emulator Worker × N<br/>官方 Android Emulator 实例池"]
         OW["OSWorld Worker × N<br/>Ubuntu 桌面容器"]
     end
     Queue -->|firecracker| FC
-    Queue -->|docker_emulator| DK
+    Queue -->|emulator| DK
     Queue -->|osworld| OW
     Runtime -->|上传截图| MinIO[("MinIO")]
     Runtime <-->|截图、指令与动作| Model
@@ -88,6 +88,8 @@ done
 
 确认所有文件执行成功再继续。现有数据库先备份并对照部署记录，**不要重放早期限制后端的 SQL**。[028](migrations/028_android_memory_protocol.sql) 扩展数据集和评测的输出协议，[029](migrations/029_rsi_strategies.sql) 增加 RSI 策略版本表，[030](migrations/030_rsi_student_deployment.sql) 增加临时学生部署归属（升级控制面、任务调度和 H800 Launcher 前必须先执行）；已有库只执行尚未应用的迁移。`026` 是截图 GC 执行删除的前置条件；`027` 增加训练配方表和评测对照模型保护字段，**即使不使用配方，也要先迁移再启用新版训练 API**。启用记忆协议前，同步更新控制面、Console、RSI 脚本、两种 Android Worker、H800 Launcher 和模型服务。
 
+[031](migrations/031_emulator_runtime.sql) 把模拟器后端统一为 `emulator`。升级前停止接单，确认旧任务和生命周期队列无待处理消息、无租约或交互会话，停掉旧写入端并备份数据库。按单事务执行迁移，再同步升级控制面、Launcher 和各 Worker；不要让旧 Worker 消费新任务。核验节点心跳、`alvarez:tasks:emulator` 和生命周期队列后恢复接单。旧环境变量仍可读，新配置用 `ALVAREZ_EMULATOR_*`。训练和评测的设备分配规则不变。
+
 ### 3. 启动并验收控制面
 
 ```bash
@@ -149,6 +151,8 @@ done
 想保留示范时，全程手动操作，点击「完成任务」后选择「保存教师轨迹」。非自由模式还必须通过任务判分，混有模型步骤的会话不能直接保存。录制文件和动作前截图写入 `${ALVAREZ_DATA_DIR}/teacher-console/`，可回放，刷新画面本身不是一个动作。
 
 真实手机可安装 [Android Agent APK](android-agent/README.md)，通过无障碍服务操作，不需要 root 或连接 ADB。真实手机 API 需独立 `ALVAREZ_PHONE_API_TOKEN`（至少 32 字符，默认关闭）。在启用网络的 Firecracker 中还可安装 APK 做内网联调；APK 和 Console 模型控制不能同时接管设备。不要在未脱敏的个人设备上录制。
+
+Mac 本机实测预览版见 [Mac Agent 构建与权限说明](mac-agent/README.md)。默认只截取单窗口，可显式选择同应用多窗口或主屏全桌面。全桌面可能上传其他应用的可见内容。默认逐步确认，选择全双工后可在确认的步数内连续操作，支持中途更换目标、中文听写和本机输入记忆。平台模式使用独立的 `ALVAREZ_MAC_API_TOKEN` 获取在线模型列表（默认关闭）；直连模式手填获授权的推理地址、版本和推理令牌，不经控制面。这不是 OSWorld 官方评测环境。
 
 ### RSI 迭代
 

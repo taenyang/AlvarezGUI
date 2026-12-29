@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from alvarezgui.config import canonical_backend
 from alvarezgui.h800_launcher import to_cfs
 from alvarezgui.node_agent.android_world_tasks import DOCKER_TASKS, EVAL_SEEDS, NOOP_EVAL_TASKS
 from alvarezgui.node_agent.android_world_tasks import official_max_steps, parse_app_image, runtime_for_task, TRAIN_SEEDS
@@ -62,7 +63,7 @@ def eligible(eid: str, rows: list[dict]) -> bool:
     if task in DOCKER_TASKS and (int(seed) not in TRAIN_SEEDS or any(not r.get('runtime_backend') for r in rows)):
         return False  # Do not manufacture Emulator provenance for legacy data.
     return (task not in NOOP_EVAL_TASKS and int(seed) not in EVAL_SEEDS and
-            all(r.get('runtime_backend', backend) == backend and
+            all(canonical_backend(r.get('runtime_backend', backend)) == backend and
                 parse_app_image(r.get('app_image', '')) == (task, int(seed)) for r in rows))
 
 

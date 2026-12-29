@@ -4,21 +4,22 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Literal
 
-from alvarezgui import working_memory as wm
+from alvarezgui import working_memory as wm, transition as tr, native_tools as nt
 from alvarezgui.action import COORDINATE_SCALE, validate_action
 
 
-OUTPUT_FORMATS = ("action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1", wm.FORMAT)
+OUTPUT_FORMATS = ("action-v1", "thought-action-v1", "desktop-action-v1", "desktop-thought-action-v1", *wm.FORMATS)
+OutputFormat = Literal[*OUTPUT_FORMATS]
 # Each format fixes the prompt, the action space and the token budget. The desktop pair is the osworld
 # protocol: same JSON shape, but a Linux desktop's actions. Keeping them separate formats (not a flag)
 # means a checkpoint, its training rows and serving can never mix the two action spaces.
 FORMAT_ACTION_SPACES = {
-    "action-v1": "android", "thought-action-v1": "android", wm.FORMAT: "android",
-    "desktop-action-v1": "desktop", "desktop-thought-action-v1": "desktop",
+    **nt.SPACES, "action-v1": "android", "thought-action-v1": "android", wm.FORMAT: "android", tr.ANDROID: "android", tr.DESKTOP: "desktop",
+    "desktop-action-v1": "desktop", "desktop-thought-action-v1": "desktop", wm.DESKTOP_FORMAT: "desktop",
 }
-THOUGHT_FORMATS = frozenset({"thought-action-v1", "desktop-thought-action-v1", wm.FORMAT})
+THOUGHT_FORMATS = frozenset({"thought-action-v1", "desktop-thought-action-v1", *wm.FORMATS})
 # A base model learns its format from the prompt, so serving picks one from the task's action space
 # and the checkpoint's family (thought or not).
 _FORMAT_FOR = {("android", False): "action-v1", ("android", True): "thought-action-v1",
@@ -100,7 +101,19 @@ POLICY_SUFFIXES[wm.FORMAT] = (
     'back, home, enter, wait(duration_ms), terminate(reason,optional answer). ' + wm.RULES
 )
 # A thought costs tokens before the action; action-v1 keeps its 128 so existing checkpoints are untouched.
-MAX_TOKENS = {wm.FORMAT: wm.OUTPUT_TOKENS, "action-v1": 128, "thought-action-v1": 256,
+POLICY_SUFFIXES[wm.DESKTOP_FORMAT] = (
+    'Coordinates are normalized integers 0..999 over the screenshot. Return exactly one JSON object, '
+    'starting with "thought" (at most 64 words describing observations and intended action), '
+    'then "memory", then one flat desktop action. Actions: tap(x,y), double_click(x,y), right_click(x,y), '
+    'swipe(x1,y1,x2,y2,duration_ms), scroll(x,y,dy), hotkey(keys), text(text), enter, wait(duration_ms), '
+    'infeasible, terminate(reason). Use a list of key names for hotkey. Positive dy scrolls down. '
+    'Use infeasible only if impossible, not when finished or unsure. '
+)
+POLICY_SUFFIXES[tr.ANDROID] = POLICY_SUFFIXES[wm.FORMAT]
+POLICY_SUFFIXES[tr.DESKTOP] = POLICY_SUFFIXES[wm.DESKTOP_FORMAT]
+POLICY_SUFFIXES.update(dict.fromkeys(nt.SPACES, nt.RULES))
+MAX_TOKENS = {**dict.fromkeys(nt.VISUAL, tr.OUTPUT_TOKENS), wm.DESKTOP_FORMAT: wm.OUTPUT_TOKENS,
+              wm.FORMAT: wm.OUTPUT_TOKENS, "action-v1": 128, "thought-action-v1": 256,
               "desktop-action-v1": 128, "desktop-thought-action-v1": 256}
 
 
@@ -137,6 +150,8 @@ def format_history_action(action: dict[str, Any], history_outcomes: bool = False
 
 def _desktop_example(output_format: str, kind: str = 'tap') -> str:
     example: dict[str, Any] = {'thought': 'Select the target.'} if output_format in THOUGHT_FORMATS else {}
+    if output_format == wm.DESKTOP_FORMAT:
+        example['memory'] = {}
     example['type'] = kind
     if kind == 'swipe':
         example.update(x1=320, y1=640, x2=520, y2=400, duration_ms=500)
@@ -156,12 +171,14 @@ def retry_hint(raw_output: str, output_format: str = "action-v1") -> str:
     was already present. The tail is quoted rather than the head: a thought-action-v1 reply leads with
     its thought, so the first 160 characters never reach the coordinates that were actually rejected.
     """
+    if output_format in nt.SPACES:
+        return "\nRejected. Return observation, memory, thought and the required intent/recovery or verification. Then make exactly one valid native tool call."
     fault = ""
     try:
         # Consumers lack checkpoint metadata. Diagnose flat v3 action errors without
         # treating the write itself as the fault. This never authorizes a retry action.
         profile = None
-        if output_format == wm.FORMAT:
+        if output_format in wm.FORMATS:
             value = json.loads(raw_output or "")
             delta = value.get('memory_update') if isinstance(value, dict) else None
             if isinstance(value, dict) and 'memory' in value:
@@ -200,31 +217,50 @@ def policy_instruction(instruction: str, output_format: str = "action-v1",
     wm.validate_profile(output_format, memory_profile)
     if allow_open_app and FORMAT_ACTION_SPACES[output_format] != 'android':
         raise ValueError('open_app requires Android')
+    if output_format in nt.SPACES:
+        instruction = nt.goal(instruction, output_format)
     if history:
         history = wm.compact_history(history, memory_profile)
     past = ""
     if history:
-        past = "Previous actions in this task, oldest first:\n" + "".join(
-            f"{format_history_action(action, history_outcomes, FORMAT_ACTION_SPACES[output_format], allow_open_app=allow_open_app)}\n"
-            for action in history)
-    if output_format == wm.FORMAT:
+        lines = []
+        for item in history:
+            action = {k: v for k, v in item.items() if k != 'transition'} if output_format in nt.VISUAL else item
+            rendered = format_history_action(action, history_outcomes, FORMAT_ACTION_SPACES[output_format],
+                                             allow_open_app=allow_open_app)
+            lines.append(tr.history_line(item, rendered) if output_format in nt.VISUAL else rendered)
+        past = 'Previous actions in this task, oldest first:\n' + '\n'.join(lines) + '\n'
+    if output_format in wm.FORMATS:
         past += wm.rendered({} if memory is None else memory)
     suffix = POLICY_SUFFIXES[output_format]
     if memory_profile in wm.SLOTTED:
-        wm.apply({} if memory is None else memory, {}, profile=memory_profile)
+        wm.apply({} if memory is None else memory, {}, profile=memory_profile, fmt=output_format)
         suffix = suffix.removesuffix(wm.RULES)
-        if memory_profile in wm.V4:
+        if output_format in nt.SPACES:
+            suffix += nt.MEMORY_RULES
+            if output_format == nt.DESKTOP:
+                suffix += ' For infeasible use verification {blocked_by:visible evidence of impossibility} instead.'
+            elif nt.needs_answer(output_format, instruction):
+                suffix += ' This question requires a nonempty answer argument to finish.'
+        elif memory_profile in wm.V4:
             suffix = suffix.replace('"memory_update"', '"memory"') + wm.V4_RULES[memory_profile]
         else:
             suffix += wm.GATED_RULES
     elif memory_profile == wm.COMPACT:
         suffix += (' Keep exact cross-screen facts in source_1, source_2, etc. Replace progress or blocker '
                    'when the screen confirms a change. Delete resolved blockers. Do not log navigation.')
-    if allow_open_app:
+    if allow_open_app and output_format in nt.SPACES:
+        suffix += ' Prefer open_app for launching installed apps.'
+    elif allow_open_app:
         suffix = suffix.replace('Actions: tap(x,y)', 'Actions: open_app(app_name), tap(x,y)')
         suffix += ('\nTo open an app, prefer the additional flat action {"type":"open_app","app_name":"<app name>"} '
                    'with the same required fields as other actions. Choose the app yourself. Each attempt costs '
                    'one step. If the app is not installed, nothing happens. Use the drawer only if necessary.')
+    if output_format in nt.VISUAL:
+        if history_outcomes:
+            raise ValueError('V6 must not use system foreground metadata')
+        count = min(len(history or []), tr.FRAMES)
+        suffix += f'\nPrior screenshots: {count}. ' + (nt.FEEDBACK if output_format in nt.SPACES else tr.RULES)
     return f"{instruction}\n{past}{suffix}{hint or ''}"
 
 
@@ -243,8 +279,9 @@ def policy_history_outcomes(policy: dict[str, Any]) -> bool:
 def history_steps(policy: dict[str, Any]) -> int:
     """How many previous actions a checkpoint was trained to see (0 for checkpoints that predate history)."""
     wm.validate_profile(policy.get('output_format'), policy.get('memory_profile'))
-    if policy.get('output_format') == wm.FORMAT:
-        if (policy.get('history_steps') != wm.WINDOW or policy.get('max_tokens', wm.OUTPUT_TOKENS) != wm.OUTPUT_TOKENS
+    if policy.get('output_format') in wm.FORMATS:
+        budget = MAX_TOKENS[policy['output_format']]
+        if (policy.get('history_steps') != wm.WINDOW or policy.get('max_tokens', budget) != budget
                 or policy.get('memory_tokens', wm.MEMORY_TOKENS) != wm.MEMORY_TOKENS
                 or policy.get('thought_max_words', wm.WORDS) != wm.WORDS or policy.get('history_outcomes')):
             raise ValueError('incompatible memory policy configuration')
@@ -273,12 +310,17 @@ def _reject_constant(value: str) -> None:
 
 def parse_policy_output(raw_output: str, output_format: str = "action-v1", *,
                         memory_profile: str | None = None, allow_open_app: bool = False) -> dict[str, Any]:
-    """Validate a complete JSON prediction and return its executable action."""
+    """Validate a complete policy prediction and return its executable action."""
     if output_format not in OUTPUT_FORMATS:
         raise ValueError(f"unsupported output format: {output_format!r}")
+    if output_format == wm.DESKTOP_FORMAT or output_format in nt.VISUAL:
+        wm.validate_profile(output_format, memory_profile)
+        if allow_open_app and output_format not in (tr.ANDROID, nt.ANDROID):
+            raise ValueError('open_app requires Android')
     if not isinstance(raw_output, str):
-        raise ValueError("policy output must be a JSON string")
-    value = json.loads(raw_output, object_pairs_hook=_object, parse_constant=_reject_constant)
+        raise ValueError("policy output must be a string")
+    value = (nt.parse(raw_output, output_format, allow_open_app) if output_format in nt.SPACES else
+             json.loads(raw_output, object_pairs_hook=_object, parse_constant=_reject_constant))
     action_value = value
     if not isinstance(action_value, dict) or not isinstance(action_value.get("type"), str):
         raise ValueError("action must be an object with a string type")
@@ -290,11 +332,18 @@ def parse_policy_output(raw_output: str, output_format: str = "action-v1", *,
         action_value = {key: item for key, item in action_value.items() if key != "thought"}
     elif "thought" in action_value:
         raise ValueError(f"{output_format} does not allow a thought key")
-    if output_format == wm.FORMAT:
+    if output_format in wm.FORMATS:
         if len(thought.split()) > wm.WORDS:
             raise ValueError('thought exceeds 64 words')
         update = action_value.pop(wm.output_key(memory_profile), None)
-        wm.decode_update({}, update, memory_profile)
+        wm.decode_update({}, update, memory_profile, fmt=output_format)
+    transition = {}
+    if output_format in nt.VISUAL:
+        transition['transition'] = tr.validate(action_value.pop('transition', None))
+        if output_format in nt.SPACES:
+            for key in nt.EXTRA:
+                if key in action_value:
+                    transition[key] = action_value.pop(key)
     action = validate_action(action_value, FORMAT_ACTION_SPACES[output_format], allow_open_app=allow_open_app)
     for key in ("x", "y", "x1", "y1", "x2", "y2", "duration_ms"):
         if key in action_value and type(action_value[key]) is not int:
@@ -303,6 +352,6 @@ def parse_policy_output(raw_output: str, output_format: str = "action-v1", *,
             if not 0 <= action[key] < COORDINATE_SCALE:
                 raise ValueError(f"{key} is outside the normalized screen")
     # The thought rides along so the consumer can record it; the runtime ignores unknown keys.
-    if output_format == wm.FORMAT:
-        return {'thought': thought, 'memory_update': update, **action}
+    if output_format in wm.FORMATS:
+        return {'thought': thought, 'memory_update': update, **action, **transition}
     return {**action, "thought": thought} if thought else action

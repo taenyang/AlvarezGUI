@@ -1,4 +1,4 @@
-"""Host-local teacher leases. Only the Emulator worker owns the elastic pool.
+"""Host-local teacher leases. Only the Emulator worker owns the shared teacher pool.
 
 One Unix stream owns one sandbox. Neither paths nor sandbox IDs are supplied by
 clients. An EOF, idle timeout, or transport failure terminates the attempt.
@@ -16,6 +16,7 @@ import stat
 import threading
 import uuid
 
+from alvarezgui.config import canonical_backend
 from alvarezgui.node_agent.android_world_tasks import (DOCKER_TASKS, TRAIN_SEEDS, official_max_steps,
                                                       validate_teacher_action)
 from alvarezgui.node_agent.runtime import RuntimeOperationError
@@ -61,7 +62,7 @@ class _Session(socketserver.StreamRequestHandler):
             goal = init['instruction']
             if not goal:
                 raise RuntimeOperationError('empty Emulator goal')
-            _send(self.request, dict(sandbox=sandbox, runtime_backend='docker_emulator', instruction=goal))
+            _send(self.request, dict(sandbox=sandbox, runtime_backend='emulator', instruction=goal))
             paused = done = False
             count = 0
             while True:
@@ -167,7 +168,7 @@ class TeacherLease:
             self.sock.connect(str(root / NAME))
             self.stream = self.sock.makefile('rb')
             self.init = self._call('start', task=task, seed=seed)
-            if self.init.get('runtime_backend') != 'docker_emulator':
+            if canonical_backend(self.init.get('runtime_backend')) != 'emulator':
                 raise RuntimeOperationError('unexpected teacher runtime')
             self.sandbox = self.init['sandbox']
         except BaseException:

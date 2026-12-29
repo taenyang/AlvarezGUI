@@ -60,7 +60,7 @@ def node_resources(settings: Settings) -> dict[str, object]:
 
 def sandbox_ceiling(settings: Settings, runtime_config: Any, resources: dict[str, Any]) -> dict[str, int | None]:
     """Sandboxes each host resource allows (None: not a limit); the console limit is the smallest."""
-    if settings.runtime_backend == "docker_emulator":
+    if settings.runtime_backend == "emulator":
         if runtime_config.elastic:
             cpus, memory_mib, network = 4, 4608, runtime_config.max_instances
         else:
@@ -89,7 +89,7 @@ def heartbeat(settings: Settings, consumer: Consumer) -> None:
         resources['osworld_images'] = consumer.osworld_images
     bounds = sandbox_ceiling(settings, consumer.runtime.config, resources)
     resources["sandbox_ceiling"] = bounds
-    pool = consumer.runtime.pool if settings.runtime_backend == "docker_emulator" else None
+    pool = consumer.runtime.pool if settings.runtime_backend == "emulator" else None
     if pool:
         resources["emulator_pool"] = pool.stats()
     # An explicit SANDBOX_CAPACITY above the estimate is the operator's call; keep it reachable.
@@ -98,7 +98,7 @@ def heartbeat(settings: Settings, consumer: Consumer) -> None:
         capacity = ConsoleStore(connection).heartbeat_node(
             settings.node_id,
             NodeHeartbeat(
-                role="docker" if settings.runtime_backend in {"docker_emulator", "osworld"} else "microvm",
+                role="docker" if settings.runtime_backend in {"emulator", "osworld"} else "microvm",
                 address=settings.node_address,
                 capacity={"sandboxes": settings.sandbox_capacity, "max_sandboxes": ceiling},
                 resources=resources,
@@ -221,11 +221,11 @@ def main() -> None:
     try:
         if settings.server_mode != "control_plane":
             consumer = consumer_for_settings(settings, redis_client, None)
-            if settings.runtime_backend == "docker_emulator":
+            if settings.runtime_backend == "emulator":
                 pool = consumer.runtime.pool
                 if pool:
                     pool.start(settings.node_id)
-                    if settings.docker_emulator_elastic:
+                    if settings.emulator_elastic:
                         from alvarezgui.node_agent.teacher_broker import TeacherBroker
                         teacher_broker = TeacherBroker(consumer.runtime, settings.data_dir)
             elif settings.runtime_backend == "osworld":
