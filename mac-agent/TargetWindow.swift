@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import ScreenCaptureKit
 
 struct FocusChanged: LocalizedError {
@@ -13,11 +14,16 @@ struct TargetWindow {
     let scope: CaptureScope
     let app: NSRunningApplication
     let focus: FocusStamp
-    let frame: CGRect
-    private let displayID: CGDirectDisplayID
-    private let displayBounds: CGRect
+    private let frame: CGRect
+    let displayID: CGDirectDisplayID
+    private let layout: DisplayLayout
     private let filter: SCContentFilter
-    var name: String { scope == .desktop ? "主屏全桌面" : app.localizedName ?? "目标应用" }
+    var hasMultipleDisplays: Bool { layout.frames.count > 1 }
+    var name: String {
+        let target = scope == .desktop ? "全桌面" : app.localizedName ?? "目标应用"
+        let screen = displayID == layout.primary ? "主屏" : "副屏"
+        return "\(target) · \(screen) \(Int(frame.width))×\(Int(frame.height))"
+    }
 
     private static let blocked: Set<String> = [
         "com.apple.terminal", "com.googlecode.iterm2", "com.apple.systempreferences",
@@ -31,6 +37,15 @@ struct TargetWindow {
         return app.processIdentifier == getpid() || blocked.contains(bundle)
     }
     var isRestricted: Bool { Self.restricted(app) }
+
+    func prepareAction(_ action: DesktopAction, for run: LiveGoal) throws -> DesktopAction {
+        guard action.switchesApp else { return action }
+        try action.validate(scope: scope)
+        let candidates = NSWorkspace.shared.runningApplications.filter {
+            !$0.isTerminated && $0.activationPolicy == .regular && !Self.restricted($0)
+        }
+        return try run.planSwitch(action, from: focus.pid, candidates: Set(candidates.map(\.processIdentifier)))
+    }
 
     private static func visibleWindows() -> [[String: Any]] {
         CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -57,130 +72,135 @@ struct TargetWindow {
     }
 
     private static func stableFront(scope: CaptureScope, original: FocusStamp?,
-                                    expected: FocusStamp? = nil, returning: Bool = false) async throws -> (NSRunningApplication, FocusStamp) {
+                                    returning: Bool = false, afterSwitch: Bool = false) async throws -> (NSRunningApplication, FocusStamp) {
         var previous: FocusStamp?
         for _ in 0..<25 {
             try Task.checkCancellation()
             if let (app, current) = front(),
                current.windowID != nil || scope == .desktop,
-               original.map({ scope.accepts(original: $0, current: current) }) ?? true,
-               !returning || current.pid == original?.pid,
-               expected == nil || expected == current {
+               original.map({ scope.accepts(original: $0, current: current, afterSwitch: afterSwitch) }) ?? true,
+               !returning || current.pid == original?.pid {
                 if previous == current { return (app, current) }
                 previous = current
             } else { previous = nil }
             try await Task.sleep(nanoseconds: 80_000_000)
         }
-        if expected != nil { throw FocusChanged() }
+        if afterSwitch { throw AgentError("已发送切换快捷键，但未确认新应用到达前台。请从 Dock 选择目标应用后继续。") }
         switch scope {
-        case .window: throw AgentError("未能定位原窗口。请选中目标窗口，或改用「应用」范围处理弹窗。")
         case .application: throw AgentError("目标应用不在前台。跨应用操作请选择「全桌面」。")
-        case .desktop: throw AgentError("主屏焦点未稳定，请退出切换动画后再试。")
+        case .desktop: throw AgentError("前台窗口未稳定，请等待切换动画结束后再试。")
         }
     }
 
-    func activate(requireSameFrame: Bool) async throws {
+    @discardableResult
+    func requestActivation() throws -> Bool {
         let returning = NSApp.isActive
-        if returning || requireSameFrame {
+        if returning {
             guard !app.isTerminated else { throw AgentError("目标应用已关闭，请重新选择。") }
             // Activation is asynchronous and can report false even during a successful handoff.
             if NSWorkspace.shared.frontmostApplication?.processIdentifier != focus.pid {
                 _ = app.activate(options: [])
             }
         }
-        _ = try await Self.stableFront(scope: scope, original: focus,
-                                       expected: requireSameFrame ? focus : nil, returning: returning)
+        return returning
     }
 
-    static func capture(scope: CaptureScope, following previous: TargetWindow? = nil) async throws -> (TargetWindow, NSImage, Data) {
-        let displayID = CGMainDisplayID()
-        let screen = CGDisplayBounds(displayID)
-        if let previous {
-            guard previous.scope == scope, previous.displayID == displayID, previous.displayBounds == screen else {
-                throw AgentError("主屏或操作范围已变化，请停止并重新选择。")
-            }
+    func activate() async throws {
+        let returning = try requestActivation()
+        _ = try await Self.stableFront(scope: scope, original: focus, returning: returning)
+    }
+
+    func verifyResume(original: Data) async throws {
+        _ = try await Self.stableFront(scope: scope, original: focus, returning: true)
+        guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else {
+            throw AgentError("屏幕录制或辅助功能权限已关闭。")
         }
+        let (_, latest) = try await snapshot(settlePage: false)
+        guard latest == original else { throw FocusChanged() }
+    }
+
+    static func capture(scope: CaptureScope, following previous: TargetWindow? = nil,
+                        followDisplays: Bool = false, settlePage: Bool = false) async throws -> (TargetWindow, NSImage, Data) {
         let (app, stamp) = try await stableFront(scope: scope, original: previous?.focus)
         if scope != .desktop, let previous, previous.app.isTerminated { throw AgentError("目标应用已退出。") }
-        if scope != .window && restricted(app) { throw AgentError("当前是受保护应用，不捕获该画面。") }
-        if let bounds = stamp.bounds, !screen.intersects(bounds) { throw AgentError("请将前台窗口移到主屏。") }
-        let filter: SCContentFilter
-        let frame: CGRect
-        if scope == .window, let previous, previous.focus == stamp {
-            filter = previous.filter
-            frame = previous.frame
-        } else {
-            let list = try await SCShareableContent.excludingDesktopWindows(scope != .desktop, onScreenWindowsOnly: true)
-            guard let display = list.displays.first(where: { $0.displayID == displayID }) else {
-                throw AgentError("无法获取主显示器。")
-            }
-            switch scope {
-            case .window:
-                guard let window = list.windows.first(where: { $0.windowID == stamp.windowID && $0.owningApplication?.processID == stamp.pid }),
-                      let bounds = stamp.bounds, bounds.width >= 100, bounds.height >= 80, screen.contains(bounds) else {
-                    throw AgentError("请使用完全位于主屏内的普通窗口。")
-                }
-                frame = bounds
-                filter = SCContentFilter(desktopIndependentWindow: window)
-            case .application:
-                guard let selected = list.applications.first(where: { $0.processID == stamp.pid }) else {
-                    throw AgentError("目标应用不在可捕获列表中。")
-                }
-                frame = screen
-                filter = SCContentFilter(display: display, including: [selected], exceptingWindows: [])
-            case .desktop:
-                let excluded = list.applications.filter {
-                    $0.processID == getpid() || blocked.contains($0.bundleIdentifier.lowercased())
-                }
-                frame = screen
-                filter = SCContentFilter(display: display, excludingApplications: excluded, exceptingWindows: [])
-                if #available(macOS 14.2, *) { filter.includeMenuBar = true }
-            }
+        guard !restricted(app) else { throw AgentError("当前是受保护应用，不捕获该画面。") }
+        let layout = try DisplayLayout.current()
+        if let previous, previous.scope != scope || previous.layout != layout {
+            throw AgentError("显示器布局或操作范围已变化，请停止并重新预览。")
         }
-        let target = TargetWindow(scope: scope, app: app, focus: stamp, frame: frame,
-                                  displayID: displayID, displayBounds: screen, filter: filter)
-        if previous != nil || scope != .window { try target.checkAutomaticTarget() }
-        let (preview, data) = try await target.snapshot()
-        if previous != nil || scope != .window { try target.checkAutomaticTarget() }
+        let pointer = stamp.bounds == nil && previous == nil ? CGEvent(source: nil)?.location : nil
+        let displayID = try layout.select(window: stamp.bounds, previous: previous?.displayID,
+                                          followDisplays: followDisplays, pointer: pointer)
+        let list = try await SCShareableContent.excludingDesktopWindows(scope != .desktop, onScreenWindowsOnly: true)
+        guard let screen = layout.frames[displayID], let display = list.displays.first(where: { $0.displayID == displayID }) else {
+            throw AgentError("无法捕获目标显示器，请检查连接后重新预览。")
+        }
+        let filter: SCContentFilter
+        switch scope {
+        case .application:
+            guard let selected = list.applications.first(where: { $0.processID == stamp.pid }) else {
+                throw AgentError("目标应用不在可捕获列表中。")
+            }
+            filter = SCContentFilter(display: display, including: [selected], exceptingWindows: [])
+        case .desktop:
+            let excluded = list.applications.filter {
+                $0.processID == getpid() || blocked.contains($0.bundleIdentifier.lowercased())
+            }
+            filter = SCContentFilter(display: display, excludingApplications: excluded, exceptingWindows: [])
+            if #available(macOS 14.2, *) { filter.includeMenuBar = true }
+        }
+        let target = TargetWindow(scope: scope, app: app, focus: stamp, frame: screen, displayID: displayID,
+                                  layout: layout, filter: filter)
+        let (preview, data) = try await target.snapshot(settlePage: settlePage)
         return (target, preview, data)
     }
 
-    private func snapshot() async throws -> (NSImage, Data) {
-        try Task.checkCancellation()
-        try checkFocus()
+    private func snapshot(settlePage: Bool) async throws -> (NSImage, Data) {
         let config = SCStreamConfiguration()
         let scale = min(1.0, 1600 / max(frame.width, frame.height))
         config.width = Int(frame.width * scale)
         config.height = Int(frame.height * scale)
         config.showsCursor = false
-        if scope == .window { config.ignoreShadowsSingleWindow = true }
-        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        try Task.checkCancellation()
-        try checkFocus()
+        func nextFrame() async throws -> CGImage {
+            try Task.checkCancellation()
+            try checkAutomaticTarget()
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            try Task.checkCancellation()
+            try checkAutomaticTarget()
+            return image
+        }
+        var image = try await nextFrame()
+        if settlePage {
+            var stability = PageStability()
+            for _ in 0..<6 {
+                if stability.observe(image) { break }
+                try await Task.sleep(nanoseconds: 250_000_000)
+                image = try await nextFrame()
+            }
+        }
         guard let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]),
-              data.count < 8 * 1024 * 1024 else { throw AgentError("截图过大，请降低主屏分辨率。") }
+              data.count < 8 * 1024 * 1024 else { throw AgentError("截图过大，请降低目标屏幕分辨率。") }
         return (NSImage(cgImage: image, size: frame.size), data)
     }
 
     private func checkFocus(at point: CGPoint? = nil) throws {
-        guard CGMainDisplayID() == displayID, CGDisplayBounds(displayID) == displayBounds,
-              !app.isTerminated, Self.front()?.1 == focus else { throw FocusChanged() }
+        guard try DisplayLayout.current() == layout else {
+            throw AgentError("显示器布局已变化，已丢弃旧动作。请停止并重新预览。")
+        }
+        guard !app.isTerminated, Self.front()?.1 == focus else { throw FocusChanged() }
         guard let point else { return }
-        guard frame.contains(point), displayBounds.contains(point) else { throw AgentError("动作超出所选范围。") }
+        guard frame.contains(point) else { throw AgentError("动作超出所选范围。") }
         for row in Self.visibleWindows() {
             guard let rect = Self.rect(row), rect.contains(point),
                   (row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue != 0 else { continue }
             let owner = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
-            let window = (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value
             switch scope {
-            case .window:
-                guard window == focus.windowID else { throw AgentError("点击位置被遮挡，未执行。") }
             case .application:
                 guard owner == focus.pid else { throw AgentError("点击位置不属于选定应用。") }
             case .desktop:
                 // macOS draws the menu bar in a WindowServer-owned layer.
                 if (row[kCGWindowLayer as String] as? Int) == Int(CGWindowLevelForKey(.mainMenuWindow)),
-                   (row[kCGWindowOwnerName as String]) == "Window Server", rect.height <= 64 { return }
+                   (row[kCGWindowOwnerName as String] as? String) == "Window Server", rect.height <= 64 { return }
                 guard let owner, let process = NSRunningApplication(processIdentifier: owner),
                       !Self.restricted(process) else { throw AgentError("点击位置属于受保护或未知的应用。") }
             }
@@ -189,38 +209,140 @@ struct TargetWindow {
         if scope != .desktop { throw AgentError("未能确认点击位置属于选定范围。") }
     }
 
-    func checkAutomaticTarget() throws {
+    func prepareBrowserFocus(_ browser: BrowserFocus) throws {
         try checkFocus()
-        guard !isRestricted else { throw AgentError("此应用不支持连续操作。") }
-        try checkInput(requireFocus: false)
+        guard !isRestricted, AXIsProcessTrusted() else { throw AgentError("无法确认目标应用或辅助功能权限。") }
+        try browser.prepare(for: focus, in: app.bundleIdentifier) { [app] enabled in
+            guard !app.isTerminated else { return .invalidUIElement }
+            let element = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(element, 0.4)
+            return AXUIElementSetAttributeValue(element, "AXEnhancedUserInterface" as CFString,
+                                                enabled ? kCFBooleanTrue : kCFBooleanFalse)
+        }
     }
 
-    private func checkInput(requireFocus: Bool) throws {
+    private func inspect(_ element: AXUIElement, requireInput: Bool) throws -> AXError {
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(element, &owner) == .success, owner == focus.pid else { throw FocusChanged() }
+        var subrole: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
+        try BrowserFocus.checkSubrole(subrole as? String)
+        guard [.success, .attributeUnsupported, .noValue].contains(result) else { return result }
+        if requireInput {
+            guard let role = Self.attribute(element, kAXRoleAttribute) as? String,
+                  BrowserFocus.isInput(role) else { return .noValue }
+        }
+        return .success
+    }
+
+    private static func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+        return value
+    }
+
+    private func checkClickedInput(at point: CGPoint, onVerified: (AXUIElement) -> Void) throws -> AXError {
+        try checkFocus(at: point)
+        var hit: AXUIElement?
+        let result = AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit)
+        guard result == .success, let hit else { return result == .success ? .noValue : result }
+        return try BrowserFocus.verifyClick(hit, role: { node in
+            guard try inspect(node, requireInput: false) == .success else { return nil }
+            return Self.attribute(node, kAXRoleAttribute) as? String
+        }, parent: { node in
+            guard let parent = Self.attribute(node, kAXParentAttribute),
+                  CFGetTypeID(parent) == AXUIElementGetTypeID() else { return nil }
+            return (parent as! AXUIElement)
+        }, isFocused: { node in
+            (Self.attribute(node, kAXFocusedAttribute) as? Bool) == true
+        }, inActiveWindow: { node in
+            let application = AXUIElementCreateApplication(focus.pid)
+            guard let active = Self.attribute(application, kAXFocusedWindowAttribute),
+                  let window = Self.attribute(node, kAXWindowAttribute),
+                  CFGetTypeID(active) == AXUIElementGetTypeID(), CFGetTypeID(window) == AXUIElementGetTypeID() else { return false }
+            return CFEqual(window, active)
+        }, onVerified: onVerified)
+    }
+
+    @discardableResult
+    func checkAutomaticTarget(requireInput: Bool = false, onVerified: (AXUIElement) -> Void = { _ in }) throws -> AXError {
+        try checkFocus()
+        guard !isRestricted else { throw AgentError("此应用受保护，无法操作。") }
         let element = AXUIElementCreateApplication(focus.pid)
         var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
-              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else {
-            if requireFocus { throw AgentError("无法核对输入焦点，请先手动选中目标控件。") }
-            return
+        var result = AXUIElementCopyAttributeValue(element, kAXFocusedUIElementAttribute as CFString, &focused)
+        if result == .noValue || result == .attributeUnsupported || result == .invalidUIElement {
+            focused = nil
+            result = AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as CFString, &focused)
         }
-        var role: CFTypeRef?
-        AXUIElementCopyAttributeValue(focused as! AXUIElement, kAXSubroleAttribute as CFString, &role)
-        if role as? String == "AXSecureTextField" { throw AgentError("不操作密码输入框。") }
+        guard result == .success else { return result }
+        guard let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else {
+            return .invalidUIElement
+        }
+        let field = focused as! AXUIElement
+        let status = try inspect(field, requireInput: requireInput)
+        if status == .success { onVerified(field) }
+        return status
     }
 
-    func perform(_ action: DesktopAction) async throws {
-        try action.validate()
-        guard AXIsProcessTrusted() else { throw AgentError("需要在隐私与安全性中授予辅助功能权限。") }
-        guard !action.terminal else { return }
-        try Task.checkCancellation()
-        try checkFocus()
-        if scope != .window { try checkAutomaticTarget() }
-        if ["text", "hotkey", "enter"].contains(action.type) {
-            guard let bounds = focus.bounds, displayBounds.contains(bounds) else {
-                throw AgentError("输入前请将目标窗口完整移至主屏。")
-            }
-            try checkInput(requireFocus: true)
+    private func keyboardFocus(for action: DesktopAction, browser: BrowserFocus, binding: inout TextInputFocus) throws -> AXError {
+        guard AXIsProcessTrusted() else { throw AgentError("辅助功能权限已关闭。") }
+        let requireInput = action.type == "text" && DesktopAction.chromiumIDs.contains(app.bundleIdentifier?.lowercased() ?? "")
+        var field: AXUIElement?
+        var result = try checkAutomaticTarget(requireInput: requireInput) { field = $0 }
+        if [.noValue, .attributeUnsupported, .invalidUIElement].contains(result),
+           let point = browser.inputPoint(for: action, window: focus) {
+            result = try checkClickedInput(at: point) { field = $0 }
         }
+        guard !IsSecureEventInputEnabled() else { throw AgentError("系统正在保护键盘输入，未继续操作。") }
+        try checkFocus()
+        if action.type == "text" && result == .success { return try binding.verify(field) }
+        return result
+    }
+
+    private func hitRole(at point: CGPoint) -> String? {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.15)
+        defer { AXUIElementSetMessagingTimeout(system, 0) }
+        var element: AXUIElement?, owner: pid_t = 0
+        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &element) == .success,
+              let element, AXUIElementGetPid(element, &owner) == .success, owner == focus.pid else { return nil }
+        AXUIElementSetMessagingTimeout(element, 0.15)
+        let roles = ["AXButton", "AXTextField", "AXTextArea", "AXComboBox", "AXMenuItem", "AXMenuButton", "AXLink",
+                     "AXRadioButton", "AXCheckBox", "AXPopUpButton", "AXTabGroup", "AXScrollBar", "AXImage", "AXStaticText", "AXWindow"]
+        guard let role = Self.attribute(element, kAXRoleAttribute) as? String, roles.contains(role) else { return nil }
+        return role
+    }
+
+    func perform(_ action: DesktopAction, browser: BrowserFocus, willDispatch: () -> Void) async throws -> DispatchEvidence {
+        try action.validate(scope: scope)
+        guard AXIsProcessTrusted() else { throw AgentError("需要在隐私与安全性中授予辅助功能权限。") }
+        guard !action.terminal else { throw AgentError("结束信号不能下发到桌面。") }
+        var evidence = DispatchEvidence()
+        var binding = TextInputFocus()
+        func readFocus() throws -> AXError {
+            try keyboardFocus(for: action, browser: browser, binding: &binding)
+        }
+        try Task.checkCancellation()
+        let hideFromSwitcher = action.switchesApp && NSApp.activationPolicy() == .regular && NSApp.setActivationPolicy(.accessory)
+        defer { if hideFromSwitcher { NSApp.setActivationPolicy(.regular) } }
+        if hideFromSwitcher { try await Task.sleep(for: .milliseconds(100)) }
+        if action.isKeyboardAction {
+            guard focus.bounds.map({ frame.contains($0) }) ?? (scope == .desktop && action.switchesApp && focus.windowID == nil) else {
+                throw AgentError("输入前请把目标窗口完整放在当前预览的屏幕内，不要横跨两块屏幕。")
+            }
+            try await action.waitForKeyboardFocus(in: app.bundleIdentifier, scope: scope, readyBy: browser.readyBy, readFocus: readFocus)
+        } else {
+            try checkAutomaticTarget()
+            if ["tap", "right_click", "double_click"].contains(action.type) {
+                let point = try action.point(action.x, action.y, in: frame)
+                try checkFocus(at: point)
+                evidence.hitRole = hitRole(at: point)
+                try checkAutomaticTarget()
+            }
+        }
+        try Task.checkCancellation()
+        willDispatch()
         switch action.type {
         case "tap", "double_click", "right_click":
             let pt = try action.point(action.x, action.y, in: frame)
@@ -259,22 +381,35 @@ struct TargetWindow {
             }
             event.location = pt; event.post(tap: .cghidEventTap)
         case "text":
-            for (index, char) in (action.text ?? "").enumerated() {
-                if index % 8 == 0 {
-                    try await Task.sleep(nanoseconds: 15_000_000)
-                    try checkFocus()
-                    try checkInput(requireFocus: true)
-                }
-                let units = Array(String(char).utf16)
-                guard units.count <= 20 else { throw AgentError("暂不支持此复合字符。") }
+            try await action.sendText(recheck: {
+                let system = AXUIElementCreateSystemWide()
+                AXUIElementSetMessagingTimeout(system, 0.2)
+                defer { AXUIElementSetMessagingTimeout(system, 0) }
+                return try readFocus()
+            }) { units in
                 try key(0, flags: [], text: units)
             }
         case "hotkey", "enter":
-            let (code, flags) = try action.keyPress()
-            try key(code, flags: flags)
+            if action.switchesApp {
+                try await action.sendSwitch(scope: scope, recheck: {
+                    guard AXIsProcessTrusted(), !IsSecureEventInputEnabled() else {
+                        throw AgentError("键盘权限或安全输入状态已变化，已中断切换。请核对前台应用。")
+                    }
+                    try checkFocus()
+                }, post: { $0.post(tap: .cghidEventTap) })
+                let (next, _) = try await Self.stableFront(scope: scope, original: focus, afterSwitch: true)
+                guard !Self.restricted(next) else { throw AgentError("已切换到受保护应用，已停止截图和操作。") }
+                evidence.switchedTo = String((next.localizedName ?? next.bundleIdentifier ?? "unknown").prefix(80))
+                browser.end()
+            } else {
+                let (code, flags) = try action.keyPress(scope: scope)
+                try key(code, flags: flags)
+            }
         case "wait": try await Task.sleep(nanoseconds: UInt64(action.duration_ms ?? 0) * 1_000_000)
         default: throw AgentError("不支持的动作。")
         }
+        browser.completed(action, window: focus, screen: frame)
+        return evidence
     }
 
     private func mouse(_ type: CGEventType, _ point: CGPoint, right: Bool = false) throws -> CGEvent {

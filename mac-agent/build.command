@@ -17,14 +17,14 @@ cp Info.plist "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 for arch in arm64 x86_64; do
   xcrun --sdk macosx swiftc -swift-version 5 -target "${arch}-apple-macos14.0" -parse-as-library -O \
-    AlvarezMac.swift DesktopAction.swift TargetWindow.swift MacPreferences.swift VoiceInput.swift \
+    AlvarezMac.swift DesktopAction.swift ToolProtocol.swift ActionMemory.swift TargetWindow.swift MacPreferences.swift VoiceInput.swift \
     -framework SwiftUI -framework AppKit -framework ScreenCaptureKit -framework ApplicationServices \
-    -framework AVFoundation -framework Speech -framework Security \
+    -framework AVFoundation -framework Speech \
     -o "$out/AlvarezMac-$arch"
 done
 xcrun lipo -create "$out/AlvarezMac-arm64" "$out/AlvarezMac-x86_64" -output "$app/Contents/MacOS/AlvarezMac"
 xcrun lipo "$app/Contents/MacOS/AlvarezMac" -verify_arch arm64 x86_64
-xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library DesktopAction.swift MacPreferences.swift Checks.swift -framework Security -o "$out/Checks"
+xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library DesktopAction.swift ToolProtocol.swift ActionMemory.swift MacPreferences.swift Checks.swift -o "$out/Checks"
 "$out/Checks"
 if [[ -n ${SIGN_IDENTITY:-} ]]; then
   codesign --force --entitlements AlvarezMac.entitlements --options runtime --timestamp --sign "$SIGN_IDENTITY" "$app"
