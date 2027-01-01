@@ -104,6 +104,36 @@ def test_v6_requests_raw_frames_and_never_executes_predictions(fmt,index):
     assert worker.runtime.pause.call_count == int(fmt in (tr.ANDROID,nt.ANDROID))
 
 
+def test_v21_desktop_does_not_send_grader_or_probe_data_to_model():
+    from alvarezgui.model_service import serving_input
+    from alvarezgui.node_agent.osworld_v2 import OsworldV21Runtime
+    from alvarezgui.working_memory import PATCH
+
+    worker, context = worker_for(nt.DESKTOP, 0)
+    worker.runtime = Mock(spec=OsworldV21Runtime)
+    context.update(status='RUNNING_ENV', max_steps=2, app_image='osworld:v2_1/054',
+                   instruction='PRIVATE_PREVIOUS_PHASE', memory={'progress': 'PRIVATE_OLD_MEMORY'},
+                   hint='PRIVATE_HINT', evaluator='PRIVATE_RULE')
+    worker.runtime.observe.return_value = dict(
+        image_uri='memory://current', phase_start=0, phase_instruction='Choose a file.',
+        user_dialogue=[], ui_tree_uri='PRIVATE_DOM', reward='PRIVATE_GRADE',
+        checks={'solution': 'PRIVATE_PROBE'}, foreground_package='PRIVATE_PACKAGE')
+    worker.runtime.execute.return_value = {'done': True, 'reward': {'total': 0.75, 'details': 'PRIVATE_SCORE'}}
+    calls = worker._store_call.side_effect
+    worker._store_call.side_effect = lambda name, *args: context if name == 'get_execution_context' else calls(name, *args)
+    worker._run_episode('t', 'ep', 's', 'l')
+    worker.model_service.infer.assert_called_once()
+    request = worker.model_service.infer.call_args.args[0]
+    assert request.instruction == 'Choose a file.' and not request.history and not request.memory
+    assert request.allow_ask_user and not request.allow_open_app and request.ui_tree_uri is None
+    assert 'PRIVATE_' not in request.model_dump_json() and 'osworld:v2_1' not in request.model_dump_json()
+    request.hint = 'PRIVATE_HINT'
+    prompt, _ = serving_input(request, nt.DESKTOP, evaluation=True, history_steps=16,
+                              history_outcomes=True, memory_profile=PATCH, max_tokens=None)
+    assert 'PRIVATE_' not in prompt and 'ask_user' in prompt
+    worker.runtime.execute.assert_called_once_with('s', {'type': 'enter', 'thought': 'Commit.'})
+
+
 def test_v6_mismatch_fails_closed():
     worker,ctx = worker_for(tr.DESKTOP,0)
     with pytest.raises(RuntimeOperationError):

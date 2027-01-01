@@ -70,6 +70,7 @@ _DESCRIPTIONS = {
     'tap': 'Tap or left click.', 'swipe': 'Swipe or drag with the left button.',
     'text': 'Type literal text.', 'enter': 'Press Enter.', 'wait': 'Wait for the UI.',
     'back': 'Go back.', 'home': 'Go to home screen.', 'long_press': 'Touch and hold.',
+    'ask_user': 'Ask the user one clarification question. Costs one step.',
     'open_app': 'Open an installed app by name. Costs one step.',
     'double_click': 'Double-click.', 'right_click': 'Right-click.',
     'scroll': 'Scroll wheel notches; positive dy scrolls down.',
@@ -105,15 +106,19 @@ def check_family(family):
 
 
 @lru_cache(maxsize=6)
-def definitions(fmt, allow_open_app=False, answer_required=False):
+def definitions(fmt, allow_open_app=False, answer_required=False, allow_ask_user=False):
     """Project the device validators, not a second permissive action space."""
-    from alvarezgui.action import ACTION_SPACES, OpenAppAction
+    from alvarezgui.action import ACTION_SPACES, AskUserAction, OpenAppAction
 
     if fmt not in SPACES or ((allow_open_app or answer_required) and fmt != ANDROID):
         raise ValueError('invalid tool action space')
     models = dict(ACTION_SPACES[SPACES[fmt]])
     if allow_open_app:
         models['open_app'] = OpenAppAction
+    if allow_ask_user:
+        if fmt != DESKTOP:
+            raise ValueError('ask_user requires the OSWorld 2.1 desktop')
+        models['ask_user'] = AskUserAction
     tools = []
     for name, model in models.items():
         props = model.model_json_schema()['properties']
@@ -139,8 +144,8 @@ def definitions(fmt, allow_open_app=False, answer_required=False):
     return tools
 
 
-def _schema(fmt, allow, name):
-    for tool in definitions(fmt, allow):
+def _schema(fmt, allow, name, allow_ask_user):
+    for tool in definitions(fmt, allow, allow_ask_user=allow_ask_user):
         if tool['function']['name'] == name:
             return tool['function']['parameters']
     raise ValueError('unavailable GUI tool')
@@ -167,11 +172,13 @@ def _evidence(value):
             and value.isprintable() and len(value) <= 240)
 
 
-def _decision(meta, name):
+def _decision(meta, name, audit=None):
     observation = meta['observation']
     if not isinstance(observation, dict) or tuple(observation) != ('app', 'previous_outcome', 'observed_target'):
         raise ValueError('invalid observation')
     if name in ('finish', 'infeasible'):
+        if audit:
+            audit.start('terminal')
         check = meta.get('verification')
         if tuple(meta) != (*CORE, 'verification') or not isinstance(check, dict):
             raise ValueError('terminal action requires verification instead of intent')
@@ -198,11 +205,13 @@ def _decision(meta, name):
         intent = meta['intent']
         if not isinstance(intent, dict) or tuple(intent) != ('target', 'expected_effect'):
             raise ValueError('invalid intent')
-    return tr.validate({**observation, **intent})
+    if audit:
+        audit.start('decision')
+    return tr.validate({**observation, **intent}, warnings=audit.warnings if audit else None)
 
 
-def assistant(target):
-    fields = tr.validate(target['transition'])
+def assistant(target, *, audit=None):
+    fields = tr.validate(target['transition'], warnings=[] if audit else None)
     observation = {k: fields[k] for k in ('app', 'previous_outcome', 'observed_target')}
     meta = dict(observation=observation, memory=target['memory'], thought=target['thought'])
     meta.update({k: target[k] for k in EXTRA if k in target})
@@ -215,7 +224,7 @@ def assistant(target):
         if args.pop('reason', None) != 'done':
             raise ValueError('only a completed task maps to finish')
         name = 'finish'
-    _decision(meta, name)
+    _decision(meta, name, audit)
     content = json.dumps(meta, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
     return dict(role='assistant', content=content,
                 tool_calls=[dict(type='function', function=dict(name=name, arguments=args))])
@@ -252,7 +261,7 @@ def render(turn):
     return result + _END
 
 
-def response_text(choice, tokenizer, fmt, allow_open_app):
+def response_text(choice, tokenizer, fmt, allow_open_app, allow_ask_user=False, *, audit=None):
     """A server parser may move the call out of content. Never execute reconstructed text."""
     message = choice['message']
     content = message.get('content') or ''
@@ -265,7 +274,11 @@ def response_text(choice, tokenizer, fmt, allow_open_app):
     if not ids or not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
         raise ValueError('expected one auditable native tool call')
     raw = tokenizer.decode(ids, skip_special_tokens=False).removesuffix('<|im_end|>')
-    expected = assistant(parse(raw, fmt, allow_open_app))['tool_calls'][0]
+    # The server-parsed path must round-trip without rewriting generated text.
+    target = parse(raw, fmt, allow_open_app, allow_ask_user, audit=audit)
+    expected = assistant(target, audit=audit)['tool_calls'][0]
+    if audit:
+        audit.start('tool')
     fn = calls[0].get('function')
     if not isinstance(fn, dict) or calls[0].get('type') != 'function':
         raise ValueError('unexpected tool response')
@@ -289,16 +302,22 @@ def target(row):
     return json.loads(row['conversations'][-1]['content'])
 
 
-def parse(raw, fmt, allow_open_app):
+def parse(raw, fmt, allow_open_app, allow_ask_user=False, *, audit=None):
     """Consume the complete native template. Never strip literal text or repair a malformed call."""
+    if audit:
+        audit.start('tool')
     prefix, sep, body = raw.strip().partition(_START)
     if not sep or not prefix.endswith('\n') or not body.endswith(_END):
         raise ValueError('expected metadata then one native function call')
-    meta = _metadata(prefix)
+    if raw.count('<tool_call>') != 1:
+        raise ValueError('expected exactly one native call')
     name, sep, params = body.removesuffix(_END).partition('>\n')
     if not sep:
         raise ValueError('missing function name')
-    schema = _schema(fmt, allow_open_app, name)
+    schema = _schema(fmt, allow_open_app, name, allow_ask_user)
+    if audit:
+        audit.passed()
+        audit.start('arguments')
     args = {}
     while params:
         match = _PARAM.match(params)
@@ -322,10 +341,13 @@ def parse(raw, fmt, allow_open_app):
         raise ValueError('missing required tool parameter')
     if list(args) != [key for key in schema['properties'] if key in args]:
         raise ValueError('noncanonical tool parameter order')
-    fields = _decision(meta, name)
     if name == 'finish':
         if 'answer' in args and not args['answer'].strip():
             raise ValueError('empty finish answer')
         name, args = 'terminate', dict(reason='done', **args)
+    if audit:
+        audit.start('decision')
+    meta = _metadata(prefix)
+    fields = _decision(meta, 'finish' if name == 'terminate' else name, audit)
     extras = {k: meta[k] for k in EXTRA if k in meta}
     return dict(thought=meta['thought'], memory=meta['memory'], type=name, **args, transition=fields, **extras)

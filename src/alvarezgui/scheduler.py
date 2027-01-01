@@ -11,6 +11,7 @@ import redis
 from alvarezgui.config import Settings
 from alvarezgui.console_store import ConsoleStore
 from alvarezgui.db import connect
+from alvarezgui.node_agent import osworld_v2_tasks as v21
 from alvarezgui.queue import TASK_CONSUMER_GROUP, client, ensure_group, osworld_node_stream, publish, stream_for_backend
 from alvarezgui.task_store import TaskStore
 
@@ -76,9 +77,16 @@ class Scheduler:
             if type(slots) is not int or slots <= 0:
                 continue
             images = node['resources'].get('osworld_images')
-            if images is None:
+            if 'osworld_release' in node['resources'] or 'osworld_v21_lane' in node['resources']:
+                verified = v21.node_images(node)
+                if verified:
+                    lanes.append((osworld_node_stream(node['node_id']), slots, verified))
+            elif images is None:
                 unrestricted += slots
             elif isinstance(images, list) and images and all(isinstance(x, str) for x in images):
+                images = [i for i in images if not i.startswith(v21.PREFIX)]
+                if not images:
+                    continue
                 if self._offline_images is not None:
                     images = sorted(set(images).intersection(self._offline_images))
                     if not images:

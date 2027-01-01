@@ -376,6 +376,154 @@ class SchedulerTest(unittest.TestCase):
             with connect(self.settings) as db:
                 db.execute('TRUNCATE nodes')
 
+    def test_v21_paired_admission_and_retries_stay_on_private_streams(self):
+        from alvarezgui.console_store import EvaluationNotReadyError, EvaluationRequest
+        from alvarezgui.node_agent import osworld_v2_tasks as v21
+        from alvarezgui.queue import osworld_node_stream
+        from alvarezgui.registry import ModelVersionRequest, RegistryStore
+
+        key = uuid.uuid4().hex
+        versions = [f'fixture-{key}-{i}' for i in range(2)]
+        request = EvaluationRequest(model_versions=versions, tasks=v21.TASK_SET['tasks'],
+                                    output_format='desktop-tool-v7', seed=1000000)
+        public = stream_for_backend('osworld')
+        streams = {lane: osworld_node_stream(f'{key}-{lane}') for lane in v21.LANES}
+        self.addCleanup(self.redis.delete, *streams.values())
+        public_length = self.redis.xlen(public)
+
+        def cleanup():
+            with connect(self.settings) as db:
+                db.execute('DELETE FROM tasks WHERE policy_version = ANY(%s)', (versions,))
+                db.execute('DELETE FROM evaluations WHERE idempotency_key = %s', (key,))
+                db.execute('DELETE FROM model_versions WHERE version = ANY(%s)', (versions,))
+                db.execute('DELETE FROM nodes WHERE node_id LIKE %s', (key + '-%',))
+
+        self.addCleanup(cleanup)
+
+        def beat(lane, capacity, images=None):
+            resources = {'runtime_backend': 'osworld'}
+            if lane in v21.LANES:
+                resources.update(osworld_release=v21.COMMIT, osworld_v21_lane=lane,
+                                 osworld_images=sorted(v21.LANES[lane] if images is None else images))
+            with connect(self.settings) as db:
+                ConsoleStore(db).heartbeat_node(f'{key}-{lane}', NodeHeartbeat(
+                    role='docker', capacity={'sandboxes': capacity}, resources=resources))
+
+        with connect(self.settings) as db:
+            db.execute('TRUNCATE nodes')
+            for version in versions:
+                RegistryStore(db).register_model(ModelVersionRequest(version=version, base_model='fixture', status='READY'))
+        beat('legacy', 4)
+        beat('offline', 1)
+        beat('online', 1, v21.ONLINE - {v21.PREFIX + '011', v21.PREFIX + '075'})
+        with connect(self.settings) as db:
+            with self.assertRaisesRegex(EvaluationNotReadyError, '2 题'):
+                ConsoleStore(db).create_evaluation(request, key)
+            self.assertEqual(db.execute('SELECT count(*) AS n FROM tasks').fetchone()['n'], 0)
+        beat('online', 1)
+        scheduler = Scheduler(self.settings, self.redis, group=self.group,
+                              runtime_backends=('osworld',), use_node_capacity=True)
+        with connect(self.settings) as db:
+            store = ConsoleStore(db)
+            evaluation, created = store.create_evaluation(request, key)
+            self.assertTrue(created)
+            self.assertFalse(store.create_evaluation(request, key)[1])
+            eid = evaluation['eval_id']
+            slots = db.execute('SELECT policy_version, app_image, max_steps, seed FROM tasks WHERE eval_id = %s',
+                               (eid,)).fetchall()
+            self.assertCountEqual([(r['policy_version'], r['app_image'], r['max_steps'], r['seed']) for r in slots],
+                                  [(v, image, 200, 1000000) for v in versions for image in v21.IMAGES])
+        self.assertIsNone(scheduler.run_once())  # no model endpoint yet
+        with connect(self.settings) as db:
+            ConsoleStore(db).set_version_endpoint(eid, versions[0], 'http://127.0.0.1:1', 'fixture-only')
+        # Narrow advertised coverage after admission. A legacy node cannot fill the gaps.
+        beat('offline', 1, [v21.PREFIX + '076'])
+        beat('online', 0)
+        initial = scheduler.run_once()
+        self.assertIsNone(scheduler.run_once())
+        self.assertEqual(self.redis.xlen(streams['online']), 0)
+        with connect(self.settings) as db:
+            context = TaskStore(db).get_execution_context(initial['task_id'], initial['episode_id'])
+            self.assertEqual(context['app_image'], v21.PREFIX + '076')
+            self.assertTrue(TaskStore(db).mark_failed_allocation(initial['task_id'], initial['episode_id'], 'fixture'))
+            self.assertEqual(len(ConsoleStore(db).retry_errored_trials(eid)), 1)
+            self.assertFalse(ConsoleStore(db).retry_errored_trials(eid))
+        beat('offline', 0)
+        beat('online', 1, [v21.PREFIX + '009'])
+        online = scheduler.run_once()
+        self.assertIsNone(scheduler.run_once())
+        with connect(self.settings) as db:
+            self.assertEqual(TaskStore(db).get_dispatch(online['task_id'])['app_image'], v21.PREFIX + '009')
+        beat('offline', 2, [v21.PREFIX + '076'])
+        retry = scheduler.run_once()
+        self.assertNotEqual(retry['task_id'], initial['task_id'])
+        with connect(self.settings) as db:
+            retried = TaskStore(db).get_execution_context(retry['task_id'], retry['episode_id'])
+            for field in ('app_image', 'policy_version', 'max_steps', 'seed', 'output_format'):
+                self.assertEqual(retried[field], context[field])
+            result = ConsoleStore(db).get_evaluation(eid)
+            self.assertEqual(len(result['trials']), 216)
+            self.assertTrue(all(s['mean_score'] is None and s['graded'] == 0 for s in result['summary']))
+        self.assertEqual(self.redis.xlen(public), public_length)
+        for lane, expected in [('offline', [initial, retry]), ('online', [online])]:
+            self.assertEqual([fields[TASK_ID_FIELD] for _, fields in self.redis.xrange(streams[lane])],
+                             [d['task_id'] for d in expected])
+
+    def test_expired_non_v21_lease_still_requeues_same_episode(self):
+        task = self.create()['task_id']
+        with connect(self.settings) as db:
+            store = TaskStore(db)
+            episode = store.claim_next_queued('firecracker')['episode_id']
+            self.assertTrue(store.mark_running_env(task, episode, 'sandbox'))
+            store.create_lease(task, episode, 'sandbox', 'test', timedelta(seconds=-1))
+            self.assertEqual(store.requeue_expired_leases(), 1)
+            self.assertEqual(store.claim_next_queued('firecracker')['episode_id'], episode)
+
+    def test_v21_expired_lease_preserves_attempt_but_restarts_from_step_zero(self):
+        from alvarezgui.console_store import EvaluationRequest
+        from alvarezgui.node_agent import osworld_v2_tasks as v21
+        from alvarezgui.registry import ModelVersionRequest, RegistryStore
+
+        key = uuid.uuid4().hex
+        image = v21.PREFIX + '076'
+        with connect(self.settings) as db:
+            # Roll back the entire scenario, including the heartbeat and registry row.
+            with db.transaction(force_rollback=True):
+                store, console = TaskStore(db), ConsoleStore(db)
+                RegistryStore(db).register_model(ModelVersionRequest(version=key, base_model='fixture', status='READY'))
+                console.heartbeat_node(key, NodeHeartbeat(role='docker', capacity={'sandboxes': 1}, resources={
+                    'runtime_backend': 'osworld', 'osworld_release': v21.COMMIT,
+                    'osworld_v21_lane': 'offline', 'osworld_images': [image]}))
+                req = EvaluationRequest(model_versions=[key], tasks=[dict(task_type='osworld', app_image=image)],
+                                        seed=1000000, output_format='desktop-tool-v7')
+                eid = console.create_evaluation(req, key)[0]['eval_id']
+                console.set_version_endpoint(eid, key, 'http://127.0.0.1:1', 'fixture-only')
+                first = store.claim_next_queued('osworld', allowed_images=[image])
+                task, episode = first['task_id'], first['episode_id']
+                self.assertTrue(store.mark_running_env(task, episode, 'sandbox', 'osworld'))
+                lease = store.create_lease(task, episode, 'sandbox', key, timedelta(minutes=2))['lease_id']
+                self.assertTrue(store.record_step(task, episode, 0, {'image_uri': 'memory://prior'},
+                                {'type': 'wait', 'duration_ms': 1000}, {'total': 0}, False, lease,
+                                {'output_format': 'desktop-tool-v7', 'memory_after': {'progress': 'prior'}}))
+                self.assertTrue(store.mark_waiting_model(task, episode, lease))
+                db.execute("UPDATE sandbox_leases SET expires_at = now() - interval '1 second' WHERE lease_id = %s",
+                           (lease,))
+                self.assertEqual(store.requeue_expired_leases(), 1)
+                self.assertEqual(store.requeue_expired_leases(), 0)
+                self.assertIsNone(store.claim_next_queued('osworld', allowed_images=[image]))
+                self.assertEqual(store.get_dispatch(task, episode)['status'], 'FAILED')
+                self.assertEqual(store.get_execution_context(task, episode)['memory'], {'progress': 'prior'})
+                trial, = console.get_evaluation(eid)['trials']
+                self.assertEqual(trial['outcome'], 'error')
+                self.assertFalse(trial['graded'])
+                self.assertEqual(len(console.retry_errored_trials(eid)), 1)
+                retry = store.claim_next_queued('osworld', allowed_images=[image])
+                self.assertNotEqual(retry['episode_id'], episode)
+                ctx = store.get_execution_context(retry['task_id'], retry['episode_id'])
+                self.assertEqual((ctx['current_step'], ctx['memory'], ctx['seed'], ctx['max_steps']),
+                                 (0, None, 1000000, 200))
+                self.assertEqual(store.recent_actions(retry['episode_id'], 16), [])
+
     def test_strict_osworld_partition_survives_capacity_loss_and_requeue(self):
         from alvarezgui.node_agent.osworld_tasks import TASK_SETS
         from alvarezgui.queue import osworld_node_stream

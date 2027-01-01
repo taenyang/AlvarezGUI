@@ -48,6 +48,7 @@ from alvarezgui.console_store import (
     NodeHeartbeat,
     RolloutRequest,
     RolloutRetryRequest,
+    EvaluationNotReadyError,
     RuntimeBackendRetiredError,
     ServingFailure,
     screenshot_path,
@@ -1151,7 +1152,7 @@ def create_app(
         from alvarezgui.node_agent import osworld_tasks
 
         parsed = osworld_tasks.parse_app_image(task.get("app_image", "")) if task.get("task_type") == "osworld" else None
-        if parsed is None:
+        if parsed is None or parsed[0] == "v2_1":
             return []
         try:
             return osworld_tasks.image_urls(osworld_tasks.load_task(str(osworld_tasks.tasks_dir()), *parsed))
@@ -1499,7 +1500,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from None
         except IdempotencyConflictError:
             raise HTTPException(status_code=409, detail="idempotency key conflict") from None
-        except RuntimeBackendRetiredError as exc:
+        except (RuntimeBackendRetiredError, EvaluationNotReadyError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
         response.status_code = 201 if created else 200
         return result
@@ -1617,67 +1618,71 @@ def create_app(
         return {"round_id": round_id, "step": step, "pid": process.pid, "log": str(log.name)}
 
     @app.get('/api/v1/rsi/osworld')
+    @app.get('/api/v1/rsi/osworld/v7')
     def desktop_rsi_status() -> dict:
-        from alvarezgui.osworld_rsi import status
-        return status(current_settings.data_dir)
+        from alvarezgui import osworld_rsi as desktop
+        state = desktop.status(current_settings.data_dir)
+        state['actions'] = desktop.allowed_stages(state)
+        return state
 
-    @app.get('/api/v1/rsi/osworld/v5')
-    def desktop_v5_status() -> dict:
-        from alvarezgui.osworld_v5_rsi import status
-        return status(current_settings.data_dir)
-
-    @app.post('/api/v1/rsi/osworld/v5/{stage}')
-    def desktop_v5_stage(stage: str, wave: str | None = None, jobs: int = Query(3, ge=1, le=6),
-                         attempts: int = Query(12, ge=1, le=40), eval_id: str | None = None,
-                         base: str | None = None) -> dict:
+    @app.post('/api/v1/rsi/osworld/v7/{stage}')
+    def desktop_v7_stage(stage: str, eval_id: str | None = None, base: str | None = None,
+                         preview_digest: str | None = None, number: int | None = None,
+                         confirm: str | None = None) -> dict:
         import fcntl
-        from alvarezgui import osworld_v5_rsi as v5
+        from alvarezgui import osworld_rsi as desktop
+        if stage not in {'diagnose', 'review', 'record', 'resume', 'pause', 'preview', 'publish',
+                         'train', 'evaluate', 'verdict', 'adopt', 'retain'}:
+            raise HTTPException(422, '未知桌面阶段')
+        if stage == 'diagnose' and (not eval_id or not base or not re.fullmatch('[a-f0-9]{64}', preview_digest or '')):
+            raise HTTPException(422, '请选择同场评测，完成 audit-v2 预览后再建轮')
+        if stage in {'review', 'publish', 'train', 'evaluate', 'verdict', 'adopt', 'retain'} and confirm != stage:
+            raise HTTPException(422, '请单独确认本次操作')
         data = current_settings.data_dir.resolve()
-        if stage not in {'diagnose', 'record', 'resume', 'pause', 'preview'}:
-            raise HTTPException(422, '该阶段不允许从录制面板启动')
-        if wave is not None and (stage not in ('record', 'resume') or wave not in v5.QUOTAS or wave == 'pilot'):
-            raise HTTPException(422, '请选择有效的 V5 专项')
-        if stage == 'pause':
-            v5.pause(data)
-            return {'paused': True}
-        if stage == 'diagnose' and not (eval_id and base):
-            raise HTTPException(422, '请选择同场评测和 V4 模型')
-        work = v5.work(data)
+        work = desktop.work(data)
         work.mkdir(mode=0o700, parents=True, exist_ok=True)
+        def check(state):
+            if number != state['number'] and not (number is None and state['number'] == 1):
+                raise HTTPException(409, '轮次已变化，请刷新')
+            allowed = desktop.allowed_stages(state)
+            if stage not in allowed and not (stage == 'pause' and 'record' in allowed):
+                raise HTTPException(409, '当前轮次或执行状态不允许该操作')
         with (work/'lock').open('a') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                state = desktop.status(data, holding_lock=True)
             except BlockingIOError:
-                raise HTTPException(409, 'V5 阶段正在运行') from None
-            state = v5.status(data)
-            if (stage == 'diagnose') == bool(state['round']):
-                raise HTTPException(409, '请先建轮，已有轮次不能重复绑定')
-            if stage in ('record', 'resume'):
-                if state['round']['status'] != 'DIAGNOSED' or (stage == 'record' and state['paused']):
-                    raise HTTPException(409, '当前阶段不能录制，请检查暂停或组装状态')
-                if not any(w['key'] != 'pilot' and (not wave or w['key'] == wave)
-                           and (w['accepted'] < w['target'] or w['pending']) for w in state['waves']):
-                    raise HTTPException(409, '无待补录或待审名额')
-            cmd = [sys.executable, str(REPO_DIR/'scripts/osworld_rsi.py'), stage, '--release=v5',
-                   f'--jobs={jobs}', f'--attempts={attempts}']
-            if wave:
-                cmd.append('--wave=' + wave)
+                if stage != 'pause':
+                    raise HTTPException(409, 'V7 阶段正在运行') from None
+                state = desktop.status(data)
+            check(state)
+            if stage == 'pause':
+                _, _, active = desktop.campaign(work)
+                (active/'STOP').touch()
+                return {'paused': True}
+            cmd = [sys.executable, str(REPO_DIR/'scripts/osworld_rsi.py'), stage]
             if stage == 'diagnose':
-                cmd.extend(['--eval-id=' + eval_id, '--base=' + base])
-            # Pass the same locked file description across exec; no check-then-spawn race.
+                if base != state['base']:
+                    raise HTTPException(422, '请选择当前桌面基座')
+                cmd.extend(['--eval-id=' + eval_id, '--base=' + base, '--preview-digest=' + preview_digest])
+            desktop.save(work/'stage.json', stage)
+            # Inherit the locked descriptor so validation and launch cannot race.
             with (work/'controller.log').open('a') as log:
                 process = subprocess.Popen(cmd, cwd=REPO_DIR, stdout=log, stderr=subprocess.STDOUT,
                     start_new_session=True, pass_fds=(lock.fileno(),), env={**os.environ,
-                        'ALVAREZ_DATA_DIR': str(data), 'ALVAREZ_V5_LOCK_FD': str(lock.fileno())})
+                        'ALVAREZ_DATA_DIR': str(data), 'ALVAREZ_V7_DESKTOP_LOCK_FD': str(lock.fileno())})
             threading.Thread(target=process.wait, daemon=True).start()
             return {'stage': stage, 'pid': process.pid}
 
     @app.get('/api/v1/rsi/osworld/diagnosis')
     def desktop_rsi_diagnosis(eval_id: str, version: str, connection: psycopg.Connection = Depends(database)) -> dict:
-        from alvarezgui.osworld_rsi import diagnose, trials
+        from alvarezgui import osworld_rsi as desktop
+        _, parent, _ = desktop.campaign(desktop.work(current_settings.data_dir))
+        if version != parent['base']:
+            raise HTTPException(422, '请选择当前桌面 V7 权重')
         try:
-            rows = trials(connection, eval_id, current_settings.osworld_tasks_dir)
-            return diagnose(rows, version)
+            rows = desktop.source_trials(connection, eval_id, current_settings.osworld_tasks_dir, parent)
+            return desktop.preview(rows, eval_id, parent)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
 
@@ -1807,6 +1812,8 @@ def create_app(
                 raise HTTPException(status_code=409, detail="targets are fixed once recording starts")
             if not {t["task"] for t in clean} <= {t["task"] for t in row["targets"]}:
                 raise HTTPException(status_code=422, detail="只允许修改已诊断的靶题")
+            if row['diagnosis'].get('output_format') == nt.ANDROID and any(t['recovery_count'] for t in clean):
+                raise HTTPException(422, 'V7 仅允许自然恢复，不能设置人为错误配额')
             existing = {t["task"]: t for t in row["targets"]}
             for target in clean:
                 original = existing[target["task"]]
@@ -1814,7 +1821,7 @@ def create_app(
                     for key in ("rules", "rules_for", "rules_by"):
                         original.pop(key, None)
                 if target["gap"] != original.get("gap", ""):
-                    for key in ("evidence", "gap_from", "rules", "rules_for", "rules_by"):
+                    for key in ("evidence", "gap_from", "rules", "rules_for", "rules_by", "skills"):
                         original.pop(key, None)
                     original["gap_by"] = "人工" if target["gap"] else None
                 original.update(target, quota_manual=True)

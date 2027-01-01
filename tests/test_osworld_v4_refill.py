@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 from PIL import Image
 
-from alvarezgui import osworld_rsi as ow, osworld_v4_release as release
+from alvarezgui import osworld_v4_release as release
 from scripts import refill_osworld_v4 as refill
 
 
@@ -73,18 +73,6 @@ def test_refill_plan_pin_and_no_holdout_overlap(monkeypatch):
     assert len(plan["cases"]) == 126
 
 
-def test_dashboard_keeps_target_100_and_requires_export(tmp_path):
-    for name, n in [(ow.WAVES["office"][0], 50), (ow.WAVES["long"][0], 25), (ow.REFILL, 25)]:
-        ow.save(tmp_path / name / "progress.json", dict(accepted=n, complete=name == ow.REFILL))
-        ow.save(tmp_path / name / "latest-preview.json", dict(accepted=n if name != ow.REFILL else 24))
-    s = ow.status(tmp_path)
-    assert not s["ready"] and sum(w["target"] for w in s["waves"]) == 100
-    ow.save(tmp_path / ow.REFILL / "latest-preview.json", dict(accepted=25))
-    assert ow.status(tmp_path)["ready"]
-    ow.save(tmp_path / ow.REFILL / "recording" / "attempt-x" / "case.json", {})
-    assert not ow.status(tmp_path)["ready"]
-
-
 def test_outline_requires_exact_difference_and_preserves_validation(monkeypatch):
     from scripts import outline_osworld_v4 as outline
     from PIL import ImageChops
@@ -112,14 +100,3 @@ def test_outline_requires_exact_difference_and_preserves_validation(monkeypatch)
         outline.Case("libreoffice_impress", "trim-briefing", 11)
     with pytest.raises(ValueError):
         outline.Case("libreoffice_impress", "agenda-refresh", 14)
-
-
-def test_outline_freezes_first_refill_without_overcounting(tmp_path):
-    for name, n in [(ow.WAVES["office"][0], 50), (ow.WAVES["long"][0], 25), (ow.REFILL, 15), (ow.OUTLINE, 10)]:
-        ow.save(tmp_path / name / "progress.json", dict(accepted=n, complete=name == ow.OUTLINE))
-        ow.save(tmp_path / name / "latest-preview.json", dict(accepted=n))
-    (tmp_path / ow.REFILL / "STOP").touch()
-    s = ow.status(tmp_path)
-    assert s["ready"] and sum(w["target"] for w in s["waves"]) == 100
-    assert not any(w["stopped"] for w in s["waves"])
-    assert [w["frozen"] for w in s["waves"]] == [True, True, True, False]

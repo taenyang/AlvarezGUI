@@ -740,27 +740,47 @@ class H800Launcher:
     def advance(self, run_dir: Path) -> None:
         run = json.loads((run_dir / "run.json").read_text())
         run_id = run["run_id"]
+        if 'external_deployment' in run:
+            if run_id != run_dir.name or run.get('algorithm') != 'sft' or not isinstance(run['external_deployment'], dict):
+                raise ValueError('invalid external SFT binding')
         try:
             status = self.cp.call("GET", f"/api/v1/training/runs/{run_id}")["status"]
         except HTTPError as exc:
             if exc.code != 404:
                 raise
             status = "DELETED"  # Cancel + delete can happen between two ticks; the CFS run is still terminal.
+        external = 'external_deployment' in run
         if status != "RUNNING":
-            self.delete_deployment(run_id)
+            if external:
+                (run_dir / 'CANCEL').touch()  # The UID-bound owner releases its own deployment.
+            else:
+                self.delete_deployment(run_id)
             (run_dir / "DONE").write_text(f"control plane status {status}\n")
-            log.info("run %s: %s; deployment deleted", run_id, status)
+            log.info("run %s: %s; cleanup requested", run_id, status)
             return
-        if (run_dir / "online.json").exists():
+        if external:
+            # The external controller may be on another cluster. Never allocate a pool slot,
+            # reschedule a missing deployment, or delete by label on the selected cluster.
+            self.relay(run_id, run_dir)
+            if (run_dir / 'FAILED').exists() or (run_dir / 'CANCEL').exists():
+                failure = run_dir / 'FAILED'
+                message = failure.read_text()[-1500:] if failure.exists() else 'external SFT stopped by owner'
+                self.fail(run_id, run_dir, message, external=True)
+                return
+            if not (run_dir / 'COMPLETE').exists():
+                return
+        elif (run_dir / "online.json").exists():
             # Each step that moved the state on is followed at once by the next, not a poll interval later.
             while self.advance_online(run, run_dir):
                 pass
-        elif self.trained(run_id, run_dir, run_dir):
-            output = Path(json.loads((run_dir / "spec.json").read_text())["output_dir"])
-            metrics = json.loads((output / "metrics.json").read_text())
-            self.agent.register_epochs(run, output.parent)
-            version = self.agent.register(run, output, metrics, "final")
-            self.succeed(run, run_dir, version, metrics, output, output.as_uri())
+            return
+        elif not self.trained(run_id, run_dir, run_dir):
+            return
+        output = Path(json.loads((run_dir / "spec.json").read_text())["output_dir"])
+        metrics = json.loads((output / "metrics.json").read_text())
+        self.agent.register_epochs(run, output.parent)
+        version = self.agent.register(run, output, metrics, "final")
+        self.succeed(run, run_dir, version, metrics, output, output.as_uri())
 
     def trained(self, run_id: str, run_dir: Path, work: Path) -> bool:
         """Relay one pod workload; True once it completed and its Deployment is deleted."""
@@ -1189,17 +1209,20 @@ class H800Launcher:
     def succeed(self, run: dict[str, Any], run_dir: Path, version: str, metrics: dict[str, Any],
                 output: Path, uri: str) -> None:
         run_id = run["run_id"]
-        self.delete_deployment(run_id)  # Resident pods outlive the last round; free their GPUs first.
+        if 'external_deployment' not in run:
+            self.delete_deployment(run_id)  # Resident pods outlive the last round; free their GPUs first.
         self.agent.publish(run, version)
         self.agent.finish(run_id, True, {**metrics, "model_version": version, "accelerator": "h800",
                                          "cfs_checkpoint": str(output)}, uri)
         (run_dir / "DONE").write_text("succeeded\n")
         # Resume state only matters for an unfinished run; it can be as large as the model.
         shutil.rmtree(run_dir / "resume", ignore_errors=True)
-        self.agent.log(run_id, "finished on H800; deployment deleted")
+        self.agent.log(run_id, "finished on H800; deployment cleanup delegated to owner" if 'external_deployment' in run
+                       else "finished on H800; deployment deleted")
 
-    def fail(self, run_id: str, run_dir: Path, message: str) -> None:
-        self.delete_deployment(run_id)
+    def fail(self, run_id: str, run_dir: Path, message: str, *, external: bool = False) -> None:
+        if not external:
+            self.delete_deployment(run_id)
         self.agent.log(run_id, message)
         # Keep the exception type and message at the end of long tracebacks.
         error = message if len(message) <= 500 else message[:80] + '…' + message.rstrip()[-419:]

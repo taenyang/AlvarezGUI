@@ -99,6 +99,9 @@ class Settings(BaseSettings):
         default=4, ge=1, le=MAX_SANDBOXES, validation_alias=_emulator_env("START_LIMIT")
     )
     # osworld: one desktop container per episode, driven over the guest's HTTP server.
+    # Only set on a separate 2.1 worker. The acceptance file pins its network lane and task ids.
+    osworld_v21_root: Path | None = Field(default=None, validation_alias="ALVAREZ_OSWORLD_V21_ROOT")
+    osworld_v21_acceptance: Path | None = Field(default=None, validation_alias="ALVAREZ_OSWORLD_V21_ACCEPTANCE")
     osworld_image: str = Field(default="", validation_alias="ALVAREZ_OSWORLD_IMAGE")
     # Pinned upstream checkout with evaluation_examples/examples/<domain>/<id>.json.
     osworld_tasks_dir: Path = Field(
@@ -133,15 +136,15 @@ class Settings(BaseSettings):
                                    validation_alias="ALVAREZ_OSWORLD_DISK_SIZE")
     # Task fixtures live on huggingface.co. Only those downloads use the proxy: a process-wide
     # HTTP(S)_PROXY would also capture the H800 model endpoint (a pod IP the proxy cannot reach).
-    osworld_download_proxy: str = Field(default="", validation_alias="ALVAREZ_OSWORLD_DOWNLOAD_PROXY")
+    osworld_download_proxy: str = Field(default="", repr=False, validation_alias="ALVAREZ_OSWORLD_DOWNLOAD_PROXY")
     # Optional pinned, offline source for worker-side fixture downloads only.
     osworld_fixture_dir: Path | None = Field(default=None, validation_alias="ALVAREZ_OSWORLD_FIXTURE_DIR")
     # General queue: pin known fixtures locally, without opting into offline-only routing.
     osworld_fixture_cache_dir: Path | None = Field(default=None, validation_alias="ALVAREZ_OSWORLD_FIXTURE_CACHE_DIR")
     # Optional proxy only for package installation during scoring, not for the agent's browser.
-    osworld_grading_proxy: str = Field(default="", validation_alias="ALVAREZ_OSWORLD_GRADING_PROXY")
+    osworld_grading_proxy: str = Field(default="", repr=False, validation_alias="ALVAREZ_OSWORLD_GRADING_PROXY")
     # Passed to selected processes inside the disposable desktop, never to the worker itself.
-    osworld_guest_proxy: str = Field(default="", validation_alias="ALVAREZ_OSWORLD_GUEST_PROXY")
+    osworld_guest_proxy: str = Field(default="", repr=False, validation_alias="ALVAREZ_OSWORLD_GUEST_PROXY")
     osworld_desktop_proxy: bool = Field(default=False, validation_alias="ALVAREZ_OSWORLD_DESKTOP_PROXY")
     osworld_offline_vscode: bool = Field(default=False, validation_alias="ALVAREZ_OSWORLD_OFFLINE_VSCODE")
     docker_startup_timeout_seconds: float = Field(

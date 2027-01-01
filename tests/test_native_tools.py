@@ -15,8 +15,8 @@ from alvarezgui.model_service import parse_served_action
 from alvarezgui.policy_output import parse_policy_output, policy_instruction, retry_hint
 from alvarezgui.registry import TrainingRunRequest
 from alvarezgui.tool_grammar import grammar
-from scripts import build_v6_dataset as v6, build_v7_dataset as v7
-from tests.test_build_v6_dataset import episode, Tokens
+from tests import transition_fixture as v6, native_fixture as v7
+from tests.test_transition_fixture import episode, Tokens
 
 
 def turn(name='tap', **params):

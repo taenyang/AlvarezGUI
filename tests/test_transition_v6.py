@@ -13,7 +13,7 @@ from alvarezgui.model import InferenceRequest
 from alvarezgui.model_service import PolicyModelService, parse_served_action
 from alvarezgui.policy_output import policy_instruction, parse_policy_output
 from alvarezgui.sglang_adapter import SglangService
-from scripts.v6_baseline import evaluation
+from scripts.v7_baseline import evaluation
 
 
 def label():
@@ -95,11 +95,11 @@ def test_v6_evidence_is_causal_and_typed():
         tr.validate_views(wm.FORMAT,tr.VIEWS)
 
 
-def test_v6_baseline_is_one_pair_per_platform():
+def test_v7_baseline_is_one_pair_per_platform():
     for platform in ('android','desktop'):
-        q=evaluation(platform,'control','full')
-        assert q['output_format'] is None and q['temperature']==q['seed']==0
-        assert q['model_versions']==['control','full']
+        q=evaluation(platform)
+        assert q['output_format'] == platform+'-tool-v7' and q['temperature']==q['seed']==0
+        assert q['model_versions']==['qwen3.6-35b-a3b',f'sft-qwen36-v7-{platform}-1230-final-merged']
         if platform=='android':
             assert q['step_budget']=='official' and len(q['tasks'])==116 and q['trials_per_task']==4
             assert q['home_open_app_versions']==q['model_versions']

@@ -25,6 +25,7 @@ from alvarezgui.model_http import HttpModelService
 from alvarezgui.policy_output import MAX_HISTORY, FORMAT_ACTION_SPACES, action_space_for
 from alvarezgui.node_agent.factory import runtime_from_settings
 from alvarezgui.node_agent.osworld import OsworldRuntime
+from alvarezgui.node_agent.osworld_v2 import OsworldV21Runtime
 from alvarezgui.node_agent.runtime import (
     InvalidStateError,
     Runtime,
@@ -176,7 +177,7 @@ class Consumer:
             return max(0, self.worker_count - len(self._in_flight))
 
     def _submit_batch(self, entries: list[tuple[str, dict[str, Any]]]) -> int:
-        if self.worker_count == 1:
+        if self.worker_count == 1 and not isinstance(self.runtime, OsworldV21Runtime):
             for message_id, fields in entries:
                 self._process_and_ack(message_id, fields)
             return len(entries)
@@ -383,7 +384,10 @@ class Consumer:
                 health = None
             if health is None or health.state is SandboxState.STOPPED:
                 # The QEMU port map is fixed at creation, before task setup.
-                if self._reference_timing(dispatch) and isinstance(self.runtime, OsworldRuntime):
+                if isinstance(self.runtime, OsworldV21Runtime):
+                    self.runtime.create(sandbox_id, reference_timing=self._reference_timing(dispatch),
+                                        app_image=dispatch['app_image'])
+                elif self._reference_timing(dispatch) and isinstance(self.runtime, OsworldRuntime):
                     self.runtime.create(sandbox_id, reference_timing=True)
                 else:
                     self.runtime.create(sandbox_id)
@@ -467,6 +471,15 @@ class Consumer:
             invalid: str | None = None
             try:
                 observation = self.runtime.observe(sandbox_id)
+                if isinstance(self.runtime, OsworldV21Runtime):
+                    # Keep globally unique step ids, but reset the model and budget for every phase.
+                    context['instruction'] = observation['phase_instruction']
+                    if observation['user_dialogue']:
+                        context['instruction'] += '\nUser dialogue: ' + json.dumps(observation['user_dialogue'], ensure_ascii=False)
+                    context['phase_start'] = observation['phase_start']
+                    context['max_steps'] += context['phase_start']
+                    if context['current_step'] == context['phase_start']:
+                        context['memory'] = {}
                 action, model_output = self._next_action(context, observation, sandbox_id, lease_id)
             except InvalidActionOutputError as exc:
                 # Record the first rejected output for audit. No device action or memory commit.
@@ -474,6 +487,8 @@ class Consumer:
                 action = {"type": "terminate", "reason": "invalid_output"}
                 model_output = {"raw_output": exc.raw_output, "model_version": context["policy_version"],
                                 "output_format": exc.output_format, "invalid": True}
+                if exc.v7_audit and exc.output_format in nt.SPACES:
+                    model_output['v7_audit'] = exc.v7_audit
                 if exc.rollout_trace and context.get('run_id') and not context.get('eval_id'):
                     model_output['rollout_trace'] = exc.rollout_trace.model_dump()
             except ModelUnavailableError as exc:
@@ -493,15 +508,20 @@ class Consumer:
                     invalid = f"invalid action-v1 output: {action} is outside the task controls"
                     if model_output and model_output.get('output_format') in nt.VISUAL:
                         model_output['invalid'] = True
+                        if model_output.get('v7_audit'):
+                            model_output['v7_audit']['rejection'] = 'runtime'
                         for key in ('transition', 'app_before', 'app_after', 'memory_update', 'memory_after', *nt.EXTRA):
                             model_output.pop(key, None)
-                elif (not result['done'] and context.get('task_type') == 'osworld'
+                elif (not result['done'] and 'phase' not in result['reward'] and context.get('task_type') == 'osworld'
                       and context['current_step'] + 1 >= context['max_steps']):
                     # postconfig may mutate the guest. Grade once, before teardown,
                     # and persist the original action and reward in one transaction.
                     if not isinstance(self.runtime, OsworldRuntime):
                         raise RuntimeOperationError('OSWorld grading requires the desktop runtime')
+                    last_response = result['reward'].get('user_response')
                     result = self.runtime.finish_at_step_limit(sandbox_id)
+                    if last_response is not None:
+                        result['reward']['user_response'] = last_response
             else:
                 result = {"done": False, "reward": {"total": 0.0, "success": False}}
             if invalid is not None:
@@ -530,7 +550,7 @@ class Consumer:
                     self._destroy(sandbox_id)
                     self._store_call("clear_sandbox_if_terminal", task_id, sandbox_id)
                 return
-            if context["current_step"] + 1 >= context["max_steps"]:
+            if context["current_step"] + 1 >= context["max_steps"] and "phase" not in result["reward"]:
                 raise RuntimeOperationError("maximum task steps exceeded")
 
     def _next_action(
@@ -567,17 +587,21 @@ class Consumer:
                 self.runtime.pause(sandbox_id)
             if pause_guest and self.wait_mode == "snapshot_stop":
                 snapshot_id = self.runtime.snapshot(sandbox_id).snapshot_id
-            step = context['current_step']
+            phase_start = context.get('phase_start', 0)
+            step = context['current_step'] - phase_start
             fmt = context.get('output_format') or context.get('previous_output_format')
             space = action_space_for(context.get('task_type', ''))
             frames = []
             if fmt in nt.VISUAL:
                 if FORMAT_ACTION_SPACES[fmt] != space:
                     raise RuntimeOperationError('V6 policy does not match task action space')
-                history, uris = self._store_call('transition_history', context['episode_id'], step, fmt)
+                history, uris = self._store_call('transition_history', context['episode_id'], context['current_step'],
+                                                 fmt, phase_start)
                 frames = [_model_image_uri(uri, self.settings) for uri in uris]
             else:
                 history = self._store_call('recent_actions', context['episode_id'], MAX_HISTORY)
+                if phase_start:
+                    history = history[-step:] if step else []
             request = InferenceRequest(
                 request_id=f"{context['episode_id']}-{context['current_step']}",
                 model_version=context["policy_version"],
@@ -595,6 +619,7 @@ class Consumer:
                 seed=_step_seed(context.get("seed"), context["current_step"]),
                 action_space=space,
                 allow_open_app=home_open_app(context),
+                allow_ask_user=isinstance(self.runtime, OsworldV21Runtime),
                 trace_rollout=bool(context.get('run_id')) and not context.get('eval_id'),
             )
             # One prediction per decision. Only service unavailability is retried by _run_episode.
@@ -624,7 +649,11 @@ class Consumer:
                 if (FORMAT_ACTION_SPACES[response.output_format] != space or (step and fmt != response.output_format)
                         or response.request_id != request.request_id or response.model_version != request.model_version):
                     raise RuntimeOperationError('unexpected V6 response')
-                prediction = tr.validate(payload.pop('transition', None), first=step == 0)
+                audit = getattr(response, 'v7_audit', None) if response.output_format in nt.SPACES else None
+                if audit:
+                    model_output['v7_audit'] = audit
+                prediction = tr.validate(payload.pop('transition', None), first=step == 0,
+                                         warnings=[] if audit else None)
                 model_output['transition'] = prediction
                 if history:
                     # These describe the PREVIOUS action from model predictions, not OS state.
@@ -642,7 +671,8 @@ class Consumer:
                     after = wm.apply(request.memory, delta)
                 model_output.update(memory_update=delta, memory_after=after)
             action = validate_action({k: v for k, v in payload.items() if k != "thought"},
-                                     request.action_space, allow_open_app=request.allow_open_app)
+                                     request.action_space, allow_open_app=request.allow_open_app,
+                                     allow_ask_user=request.allow_ask_user and response.output_format == nt.DESKTOP)
             if isinstance(thought, str) and thought.strip():
                 action = {**action, "thought": thought}
             if not self._store_call("heartbeat_lease", lease_id, sandbox_id, self.lease_ttl):

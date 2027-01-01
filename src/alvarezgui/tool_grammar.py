@@ -31,7 +31,7 @@ def _literal_text_rules():
 
 
 @lru_cache(maxsize=10)
-def grammar(fmt, allow_open_app, first, answer_required=False):
+def grammar(fmt, allow_open_app, first, answer_required=False, allow_ask_user=False):
     # Keep metadata compact and ordered. Tool arguments are literal strings, NOT JSON strings.
     normal = [o for o in tr.OUTCOMES if o not in nt.FAIL_OUTCOMES]
     branch = 'normal' if first else '(normal | failed)'
@@ -66,7 +66,7 @@ def grammar(fmt, allow_open_app, first, answer_required=False):
         *_literal_text_rules(),
     ]
     calls, terminal = [], []
-    for tool in nt.definitions(fmt, allow_open_app, answer_required):
+    for tool in nt.definitions(fmt, allow_open_app, answer_required, allow_ask_user):
         fn = tool['function']
         name = fn['name']
         parts = [literal(f'<function={name}>\n')]
@@ -75,7 +75,7 @@ def grammar(fmt, allow_open_app, first, answer_required=False):
                 rule = 'coord'
             elif key == 'duration_ms':
                 rule = name + '_ms'
-            elif key in ('text', 'reason', 'answer'):
+            elif key in ('text', 'reason', 'answer', 'question'):
                 rule = 'text'
             else:
                 rule = key

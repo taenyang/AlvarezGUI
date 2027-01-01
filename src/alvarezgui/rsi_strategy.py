@@ -9,12 +9,12 @@ from typing import Literal
 from psycopg.types.json import Json
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from alvarezgui import working_memory as wm
+from alvarezgui import native_tools as nt, rsi_audit, rsi_native, working_memory as wm
 from alvarezgui.h800_launcher import CFS_ROOT
 from alvarezgui.registry import RecipeName, RecipeRef, RegistryStore, SFTRecipeConfig, VersionNotFoundError
 from alvarezgui.rsi_policy import ASSEMBLE, POLICY, STAGES
 from alvarezgui.rsi_replay import base_dataset, load_pool
-from alvarezgui.rsi_recipe import VERSION as AUTO_VERSION, DEFAULT_TRAINING, recipe_inputs
+from alvarezgui.rsi_recipe import VERSION as AUTO_VERSION, DEFAULT_TRAINING, compatible_training, recipe_inputs
 
 Teacher = Literal['gpt-6.3-astra', 'claude-opus-5-5']
 RECORD = STAGES['record']['thresholds']
@@ -65,8 +65,8 @@ class StrategyPreview(BaseModel):
 
 def training_config(connection, cfg: Strategy) -> SFTRecipeConfig:
     training = RegistryStore(connection).recipe_config(cfg.recipe) if cfg.recipe else DEFAULT_TRAINING
-    if not training.rsi_compatible:
-        raise ValueError('策略需要 LoRA + merger 的 Android thought 或 memory 配方')
+    if not compatible_training(training):
+        raise ValueError('策略需要 LoRA + merger 的 Android 原生工具配方')
     if training.sft_plan and training.sft_plan.correction_weight is not None:
         raise ValueError('请清空训练配方中的纠错步权重，由 RSI 策略统一设置')
     return training
@@ -76,7 +76,7 @@ def catalog(connection) -> dict:
     from alvarezgui.rsi import EVAL_NAMES
     versions = connection.execute('SELECT * FROM rsi_strategies ORDER BY version DESC').fetchall()
     return dict(policy_version=POLICY['version'], gate=GATE, task_count=len(EVAL_NAMES), versions=versions,
-                defaults=Strategy().model_dump(), training=DEFAULT_TRAINING.model_dump(), auto_recipe_version=AUTO_VERSION,
+                defaults=Strategy(same_state=False, memory_rebuild=False).model_dump(), training=DEFAULT_TRAINING.model_dump(), auto_recipe_version=AUTO_VERSION,
                 fields=Strategy.model_json_schema()['properties'])
 
 
@@ -150,18 +150,32 @@ def preview(connection, request: StrategyPreview) -> dict:
         # Native Patch has a teacher-only recorder and no derived v3 views.
         cfg = cfg.model_copy(update={'same_state': False, 'memory_rebuild': False})
     training = training_config(connection, cfg)
-    if policy.get('memory_profile') and training.output_format != wm.FORMAT:
+    native = policy.get('tool_revision') == nt.REVISION
+    if native or training.output_format == nt.ANDROID or version == POLICY['initial_champion']:
+        if not native or training.output_format != nt.ANDROID:
+            raise ValueError('V7 底座与录制、训练协议必须一致')
+        audits = {}
+        pair = rsi_native.check_pair(connection, eid, version, audits=audits)
+    elif policy.get('memory_profile') and training.output_format != wm.FORMAT:
         raise ValueError('结构化记忆底座不能使用 v1 训练配方')
     if cfg.same_state and (model.get('metrics') or {}).get('output_format', training.output_format) != training.output_format:
         raise ValueError('同状态纠错要求底座与训练协议一致')
-    trials = fetch_trials(connection, eid, official=True, repeats=True)
+    trials = fetch_trials(connection, eid, official=True, repeats=True, audits=audits if native else None)
     buckets, picks = complete_diagnosis(trials, version, include_flaky=cfg.include_flaky)
     if not picks:
         raise ValueError('该底座没有符合选题策略的完整计分操作题')
-    sources, persistent = evidence(connection, eid, trials)
+    if native:
+        # No cross-day inference from unrelated requests sharing the raw base.
+        sources, persistent = [dict(eval_id=eid, model_versions=pair)], set()
+    else:
+        sources, persistent = evidence(connection, eid, trials)
     root = CFS_ROOT / 'alvarez-data'
     name, rows = base_dataset(connection, version, root)
-    pool = load_pool(root, name, rows)
+    if native:
+        binding = rsi_native.source_binding(connection, version, name)
+        pool = rsi_native.load_native_pool(root, name, rows, binding)
+    else:
+        pool = load_pool(root, name, rows)
     if not pool.episodes or any(r[0].get('memory_profile') != policy.get('memory_profile') for r in pool.episodes.values()):
         raise ValueError('回放池为空或记忆模板不匹配')
     coverage = Counter(e.rsplit(':', 1)[0] for e in pool.episodes)
@@ -170,9 +184,12 @@ def preview(connection, request: StrategyPreview) -> dict:
                 policy_version=POLICY['version'], gate=GATE, base_version=version, prev_eval_id=eid,
                 sources=sources, dataset=name, replay_episodes=len(pool.episodes), holdout=len(pool.holdout),
                 replay_tasks=len(coverage), targets=targets, planned=sum(t['seeds'] for t in targets), **policy)
+    if native:
+        plan['replay_manifest_sha256'] = binding
+        plan['audit'] = rsi_audit.summary([r for r in trials if r['version'] == version])
     if cfg.recipe is None:
         from alvarezgui.rsi import RsiStore
         history = RsiStore(connection).protection_history(version)
-        plan['recipe_inputs'] = recipe_inputs(connection, version, buckets, history)
+        plan['recipe_inputs'] = recipe_inputs(connection, version, buckets, history, output_format=training.output_format)
     plan['digest'] = hashlib.sha256(json.dumps(plan, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return plan

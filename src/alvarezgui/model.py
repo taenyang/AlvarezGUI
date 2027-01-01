@@ -31,6 +31,7 @@ class InferenceRequest(BaseModel):
     # checkpoint must have been trained on it (serving refuses the mismatch instead of mis-acting).
     action_space: Literal["android", "desktop"] = "android"
     allow_open_app: bool = False
+    allow_ask_user: bool = False
     trace_rollout: bool = False
 
 
@@ -68,6 +69,7 @@ class InferenceResponse(BaseModel):
     entropy: float | None = Field(default=None, ge=0)
     rollout_trace: RolloutTrace | None = None
     memory_normalized: bool = False
+    v7_audit: dict[str, Any] | None = None
 
 
 class ModelError(Exception):
@@ -88,11 +90,13 @@ class InferenceTimeoutError(ModelError):
 
 class InvalidActionOutputError(ModelError):
     def __init__(self, message: str, *, raw_output: str | None = None,
-                 output_format: str | None = None, rollout_trace: RolloutTrace | None = None) -> None:
+                 output_format: str | None = None, rollout_trace: RolloutTrace | None = None,
+                 v7_audit: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.rollout_trace = rollout_trace
         self.raw_output = raw_output
         self.output_format = output_format
+        self.v7_audit = v7_audit
 
 
 class ModelService(Protocol):

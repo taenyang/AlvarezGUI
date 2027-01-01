@@ -1,4 +1,4 @@
-"""Desktop RSI: fixed-task diagnostics and isolated pilot tracking, never Android trial semantics."""
+"""Desktop V7 RSI: paired Reference diagnostics, isolated native recordings, no Android trial semantics."""
 
 from __future__ import annotations
 
@@ -9,33 +9,22 @@ import os
 from pathlib import Path
 import tempfile
 
-from alvarezgui import osworld_quality as qc, rsi_signals, working_memory as wm
+from alvarezgui import native_tools as nt, osworld_quality as qc, rsi_audit, rsi_signals, transition as tr, working_memory as wm
+from alvarezgui.policy_output import parse_policy_output
 from alvarezgui.node_agent import osworld_tasks as ow
 from alvarezgui.rsi import classify, _sign_test
+from alvarezgui.v7_audit import DecisionAudit
 
-WAVES = {
-    "office": ("ow-teacher-v4-1228", "collect_osworld_v4.py", 70),
-    "long": ("ow-teacher-v4-long-1228", "osworld_v4_long.py", 30),
-}
-REFILL = "ow-teacher-v4-refill-1228"
-OUTLINE = "ow-teacher-v4-outline-1228"
-
-
-def active_waves(data_dir):
-    if not (Path(data_dir) / REFILL / "progress.json").is_file():
-        return WAVES
-    outline = (Path(data_dir) / OUTLINE / "progress.json").is_file()
-    return {
-        "office": (*WAVES["office"][:2], 50),
-        "long": (*WAVES["long"][:2], 25),
-        "refill": (REFILL, "refill_osworld_v4.py", 15 if outline else 25),
-        **({"outline": (OUTLINE, "outline_osworld_v4.py", 10)} if outline else {}),
-    }
-
-
-RELEASE = qc.V4
 BUDGET = 50
-POLICY = "osworld-rsi-pilot-1"
+POLICY = 'desktop-native-v7'
+REFERENCE = 'qwen3.6-35b-a3b'
+BASE = 'sft-qwen36-v7-desktop-1230-final-merged'
+RELEASE = 'v7-native-desktop-decision-v1-1230'
+PARENT_SHA = '93fead0bb02d1a8b42f159cf62ea49b707b979447c64b617e683deda3db194ca'
+
+
+def work(data_dir):
+    return Path(data_dir) / 'rsi-osworld' / POLICY
 
 
 def read(path):
@@ -60,58 +49,74 @@ def locked(path):
     return False
 
 
-def status(data_dir):
-    data_dir = Path(data_dir)
-    waves = []
-    selected = active_waves(data_dir)
-    for key, (name, _, target) in selected.items():
-        root = data_dir / name
-        progress = read(root / "progress.json") if (root / "progress.json").is_file() else {}
-        busy = locked(root / "lock")
-        inflight = sum(
-            not (f.parent / "event.json").is_file() for f in (root / "recording").glob("attempt-*/case.json")
-        )
-        preview = read(root / "latest-preview.json") if (root / "latest-preview.json").is_file() else {}
-        frozen = "refill" in selected and key != next(reversed(selected))
-        waves.append(
-            dict(
-                key=key,
-                target=target,
-                busy=busy,
-                stopped=not frozen and (root / "STOP").exists(),
-                inflight=inflight,
-                pending=len(progress.get("pending_reviews", [])),
-                reviewed_preview=preview.get("accepted", 0),
-                frozen=frozen,
-                complete=(
-                    progress.get("accepted") == target == preview.get("accepted")
-                    if frozen
-                    else progress.get("complete", False)
-                ),
-                recovery=progress.get("labels", {}).get("recovery", 0),
-                missing={} if frozen else progress.get("missing", {}),
-                exhausted=[] if frozen else progress.get("exhausted", []),
-                failures=progress.get("failures", {}),
-                **{
-                    k: progress.get(k, 0)
-                    for k in ("attempts", "accepted", "rows", "full_history_rows", "long_episodes")
-                },
-            )
-        )
-    work = data_dir / "rsi-osworld" / RELEASE
-    return dict(
-        version=RELEASE,
-        waves=waves,
-        running=locked(data_dir / WAVES["office"][0] / "expansion.lock") or any(w["busy"] for w in waves),
-        ready=all(
-            w["complete"]
-            and not (w["inflight"] or w["pending"])
-            and w["accepted"] == w["target"]
-            and ("refill" not in selected or w["reviewed_preview"] == w["accepted"])
-            for w in waves
-        ),
-        round=read(work / "round.json") if (work / "round.json").exists() else None,
-    )
+def campaign(root):
+    # The first round retains the original directory. Never move recorded frames:
+    # native audit records bind their absolute paths. The ledger is the commit point.
+    history = read(root/'history.json') if (root/'history.json').is_file() else []
+    parent = (history[-1]['champion'] if history else
+              dict(base=BASE, reference=REFERENCE, dataset=RELEASE, sha256=PARENT_SHA, run_id=None))
+    number = len(history) + 1
+    return history, parent, root if number == 1 else root/'rounds'/str(number)
+
+
+def source_trials(connection, eval_id, tasks_dir, parent):
+    if not parent['run_id']:
+        return trials(connection, eval_id, tasks_dir)
+    return trials(connection, eval_id, tasks_dir, pair=(parent['reference'], parent['base']), run_id=parent['run_id'])
+
+
+def preview(rows, eval_id, parent):
+    result = diagnose(rows, parent['base'])
+    c = result.get('comparison') or {}
+    if (c.get('complete') and c.get('against') == parent['reference'] and
+            all('audit' in row for row in rows) and
+            (result.get('audit') or {}).get('revision') == rsi_audit.REVISION):
+        result['preview_digest'] = qc.digest([eval_id, parent, result,
+            sorted((r['version'], r['task'], r['episode_id']) for r in rows)])
+    return result
+
+
+def status(data_dir, *, holding_lock=False):
+    controller = work(data_dir)
+    history, parent, root = campaign(controller)
+    state = read(root/'round.json') if (root/'round.json').is_file() else None
+    if state:
+        qc.require(state['policy'] == POLICY and state['base'] == parent['base'], 'V7 round mismatch')
+    progress = (state or {}).get('progress', {})
+    accepted = [p for p in progress.values() if p['status'] == 'accepted']
+    target = len((state or {}).get('selected', []))
+    paused = (root/'STOP').exists()
+    gaps = [skill for skill, result in progress.items() if result['status'] == 'gap']
+    busy = not holding_lock and locked(controller/'lock')
+    return dict(version=parent['dataset'], policy=POLICY, base=parent['base'], reference=parent['reference'],
+                output_format=nt.DESKTOP, history=history, number=len(history)+1, source_run=parent['run_id'],
+                recording_started=(root/'desktop').exists() or bool(progress),
+                stage=read(controller/'stage.json') if busy and (controller/'stage.json').exists() else None,
+                round=state, running=busy, paused=paused, accepted=len(accepted), target=target,
+                rows=sum(p['rows'] for p in accepted), gaps=gaps,
+                ready=bool(accepted and target == len(accepted) + len(gaps) and not busy and not paused),
+                last_error=(root/'error.txt').read_text() if (root/'error.txt').exists() else None)
+
+
+def allowed_stages(s):
+    r = s['round']
+    if s['running']:
+        return ['pause'] if s['stage'] in ('record', 'resume') and not s['paused'] else []
+    if not r:
+        return ['diagnose'] if not s['paused'] else []
+    if r['status'] == 'DIAGNOSED':
+        if s['paused']:
+            return ['resume']
+        if s['ready']:
+            return ['publish'] if r.get('preview') else ['preview']
+        if s['target'] <= s['accepted'] + len(s['gaps']):
+            return []
+        return ['record'] if s['recording_started'] or 'reviews' in r else ['record', 'review']
+    if s['paused']:
+        return []
+    if r['status'] == 'REVIEWED':
+        return (['adopt'] if r['decision']['eligible'] else []) + ['retain']
+    return {'BUILT':['train'], 'SUBMITTED':['evaluate'], 'EVALUATING':['verdict']}.get(r['status'], [])
 
 
 def task_set():
@@ -120,7 +125,7 @@ def task_set():
     return tasks
 
 
-def trials(connection, eval_id, tasks_dir, *, pair=None, run_id=None, protocol=qc.FORMAT):
+def trials(connection, eval_id, tasks_dir, *, pair=None, run_id=None):
     spec = connection.execute(
         """SELECT model_versions,task_set,max_steps,temperature,trials_per_task,seeds,
         step_budget,output_format,run_id FROM evaluations WHERE eval_id=%s""",
@@ -133,20 +138,20 @@ def trials(connection, eval_id, tasks_dir, *, pair=None, run_id=None, protocol=q
         and spec["temperature"] == 0
         and spec["seeds"] == [0]
         and spec["trials_per_task"] == 1
-        and spec["output_format"] in (None, qc.FORMAT, wm.DESKTOP_FORMAT),
+        and spec["output_format"] in (None, nt.DESKTOP),
         "需要 50 步、温度 0、单次 seed 0 的 OSWorld 评测",
     )
     models = spec["model_versions"]
-    qc.require(models and len(set(models)) == len(models), "重复模型")
-    if pair:
-        qc.require(
-            protocol in (qc.FORMAT, wm.DESKTOP_FORMAT) and models == list(pair) and spec["output_format"] == protocol and run_id and spec["run_id"] == run_id,
-            "非同场双模型验收",
-        )
+    expected_models = (REFERENCE, BASE) if pair is None else pair
+    qc.require(len(models) == len(set(expected_models)) == 2 and set(models) == set(expected_models),
+               '需要同场双模型 Base / V7 评测')
+    if pair is not None:
+        qc.require(run_id and spec['run_id'] == run_id and spec['output_format'] == nt.DESKTOP,
+                   '非同场双模型验收')
     expected = {t["app_image"] for t in task_set()}
     qc.require(
         len(spec["task_set"]) == len(expected)
-        and all(t["task_type"] == "osworld" for t in spec["task_set"])
+        and all(t['task_type'] == 'osworld' and not t.get('instruction') for t in spec['task_set'])
         and {t["app_image"] for t in spec["task_set"]} == expected,
         "验收题集不一致",
     )
@@ -204,6 +209,10 @@ def trials(connection, eval_id, tasks_dir, *, pair=None, run_id=None, protocol=q
             termination=term,
         )
     qc.require(len(latest) == len(models) * len(expected), "缺少模型或题目")
+    audits = rsi_audit.evidence(connection, eval_id, nt.DESKTOP, models)
+    for row in latest.values():
+        if row['state'] != 'infra':
+            row['audit'] = rsi_audit.selected(audits, row)
     traces = rsi_signals.inspect_steps(
         connection, [r["episode_id"] for r in latest.values() if r["state"] != "infra"], desktop=True
     )
@@ -219,46 +228,67 @@ def trials(connection, eval_id, tasks_dir, *, pair=None, run_id=None, protocol=q
             )
             and (r["termination"] != "max_steps" or stats["steps"] == BUDGET)
         )
-    if pair and protocol == wm.DESKTOP_FORMAT:
-        check_memory_evidence(connection, latest.values())
+    check_native_evidence(connection, latest.values())
     return list(latest.values())
 
 
-def check_memory_evidence(connection, rows):
-    # A forced request format alone does not prove the workers loaded the new protocol.
+def native_trace(row, steps):
+    """Reconstruct the V7 wire decision, not just a trusted request-level format string."""
+    qc.require(steps and len(steps) == row['steps'], 'incomplete trace')
+    memory, counts = {}, Counter()
+    for i, step in enumerate(steps):
+        out = step['model_output']
+        qc.require(step['step_id'] == i and out['output_format'] == nt.DESKTOP
+                   and out['model_version'] == row['version'] and isinstance(out['raw_output'], str),
+                   'step protocol mismatch')
+        rsi_audit.validate_step(out.get('v7_audit'), out.get('invalid', False), step['action']['type'] in nt.TERMINAL)
+        if row['state'] == 'invalid_output' and i == len(steps) - 1:
+            qc.require(out.get('invalid') is True and not any(k in out for k in
+                       ('memory_after', 'memory_update', 'transition', *nt.EXTRA)), 'invalid proposal was committed')
+            counts['invalid_output'] += 1
+            continue
+        audit = DecisionAudit()
+        target = parse_policy_output(out['raw_output'], nt.DESKTOP, memory_profile=wm.PATCH, audit=audit)
+        transition = tr.validate(target.pop('transition'), first=not i, warnings=[])
+        qc.require(audit.warnings == out['v7_audit']['warnings'], 'audit warning mismatch')
+        patch = target.pop('memory_update')
+        delta = wm.decode_update(memory, patch, wm.PATCH, fmt=nt.DESKTOP)
+        memory = wm.apply(memory, delta, profile=wm.PATCH, fmt=nt.DESKTOP)
+        nt.check_finish(target, nt.DESKTOP, '', memory)
+        qc.require(not out.get('invalid') and out['transition'] == transition and out['memory_update'] == delta
+                   and out['memory_after'] == memory, 'inconsistent V7 state')
+        for field in nt.EXTRA:
+            qc.require((field in out) == (field in target) and target.get(field) == out.get(field),
+                       'inconsistent decision evidence')
+            if field in target:
+                counts[field] += 1
+                target.pop(field)
+        qc.require(target == step['action'], 'action mismatch')
+        qc.require((target['type'] in nt.TERMINAL) == (i == len(steps) - 1 and
+                   row.get('termination') in nt.TERMINAL), 'unexpected terminal action')
+        counts['decisions'] += 1
+        counts['memory_patch'] += int(bool(patch))
+        counts['plan_patch'] += int(bool(patch.keys() & {'remaining', 'subgoal'}))
+    return dict(counts)
+
+
+def check_native_evidence(connection, rows):
     by_id = {r['episode_id']: r for r in rows if r['evidence']}
     ids = list(by_id)
-    for start in range(0, len(ids), 64):
-        subset = ids[start:start + 64]
+    for start in range(0, len(ids), 32):
+        subset = ids[start:start + 32]
         groups = defaultdict(list)
         for step in connection.execute(
-            'SELECT episode_id,step_id,model_output FROM steps WHERE episode_id=ANY(%s) ORDER BY episode_id,step_id',
+            'SELECT episode_id,step_id,action,model_output FROM steps WHERE episode_id=ANY(%s) ORDER BY episode_id,step_id',
             (subset,),
         ).fetchall():
             groups[step['episode_id']].append(step)
         for eid in subset:
-            row, memory = by_id[eid], {}
-            if len(groups[eid]) != row['steps']:
+            row = by_id[eid]
+            try:
+                row['native_counts'] = native_trace(row, groups[eid])
+            except (AttributeError, TypeError, KeyError, ValueError):
                 row['evidence'] = False
-                continue
-            for i, step in enumerate(groups[eid]):
-                out = step.get('model_output') or {}
-                if (step['step_id'] != i or out.get('output_format') != wm.DESKTOP_FORMAT
-                        or out.get('model_version') != row['version']):
-                    row['evidence'] = False
-                    break
-                if row['state'] == 'invalid_output' and i == row['steps'] - 1:
-                    row['evidence'] = out.get('invalid') is True and 'memory_after' not in out and 'memory_update' not in out
-                    break
-                try:
-                    value = json.loads(out['raw_output'])['memory']
-                    delta = wm.decode_update(memory, value, wm.PATCH)
-                    memory = wm.apply(memory, delta, profile=wm.PATCH)
-                    if out['memory_update'] != delta or out['memory_after'] != memory or out.get('invalid'):
-                        raise ValueError('inconsistent memory')
-                except (TypeError, KeyError, ValueError):
-                    row['evidence'] = False
-                    break
 
 
 def _paired_delta(pairs):
@@ -274,7 +304,13 @@ def _comparison(rows, selected, other):
     if len(pairs) != len(selected) or len(pairs) != len(baseline) or any(
         r["state"] == "infra" or not r["evidence"] for pair in pairs for r in pair
     ):
-        return dict(against=other, complete=False)
+        # Report only domain-level counts, never evaluation tasks or screenshots.
+        excluded = Counter((r['domain'], r['version'], 'infra' if r['state'] == 'infra' else 'evidence')
+                           for r in rows if r['state'] == 'infra' or not r['evidence'])
+        return dict(against=other, complete=False,
+                    excluded=[dict(domain=d, version=v, reason=k, count=n) for (d,v,k),n in sorted(excluded.items())],
+                    missing=len(selected) - sum(all(r['state'] != 'infra' and r['evidence'] for r in pair)
+                                                for pair in pairs))
     return dict(
         against=other,
         complete=True,
@@ -304,14 +340,16 @@ def diagnose(rows, version):
             if state != "infra":
                 counts["incomplete_evidence"] += 1
             continue
+        if 'audit' in r:
+            focus = rsi_audit.focus(r)
+            if focus:
+                signals[focus] += 1
         if r["official_infeasible"]:
             counts["infeasible_tasks"] += 1
             if state == "ok":
                 counts["infeasible_ok"] += 1
-            elif state == "invalid_output":
-                signals["format"] += 1
-            else:
-                signals["feasibility"] += 1
+            elif 'audit' not in r:
+                signals["format" if state == "invalid_output" else "feasibility"] += 1
             continue
         regular["tasks"] += 1
         regular[state] += 1
@@ -323,7 +361,10 @@ def diagnose(rows, version):
                 counts["revisited"] += 1
             if r.get("max_action_run", 0) >= 10:
                 regular["repeated_action"] += 1
-            signals["recovery" if revisit or r.get("max_stuck", 0) >= 3 else "long_workflow"] += 1
+            if 'audit' not in r:
+                signals["recovery" if revisit or r.get("max_stuck", 0) >= 3 else "long_workflow"] += 1
+        elif 'audit' in r:
+            continue
         elif state == "false_infeasible":
             signals["feasibility"] += 1
         elif state == "failed_stop":
@@ -346,7 +387,9 @@ def diagnose(rows, version):
     other = {r["version"] for r in rows} - {version}
     return dict(
         version=version,
+        audit=rsi_audit.summary(selected) if all('audit' in r for r in selected if r['state'] != 'infra') else None,
         counts=dict(Counter(r["state"] for r in selected)),
+        native_counts=dict(sum((Counter(r.get('native_counts', {})) for r in selected if r['evidence']), Counter())),
         stuck=totals["stuck"],
         incomplete_evidence=totals["incomplete_evidence"],
         regular=dict(regular),

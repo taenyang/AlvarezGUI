@@ -4,19 +4,25 @@ from __future__ import annotations
 from collections import Counter
 from math import ceil
 
-from alvarezgui import working_memory as wm
+from alvarezgui import native_tools as nt
 from alvarezgui.registry import SFTRecipeConfig
 from alvarezgui.rsi_policy import ASSEMBLE
 from alvarezgui.rsi_replay import base_training_run
 from alvarezgui.sft_plan import classify, make_plan
 
 VERSION = 'incremental-v1'
-DEFAULT_TRAINING = SFTRecipeConfig(finetuning_method='lora', train_merger_mlp=True, output_format=wm.FORMAT,
+DEFAULT_TRAINING = SFTRecipeConfig(finetuning_method='lora', train_merger_mlp=True, output_format=nt.ANDROID,
                                    learning_rate=ASSEMBLE['learning_rate'], epochs=ASSEMBLE['epochs'],
                                    gradient_accumulation=32, cache_preprocessed=True, resume_every_updates=10, seed=0)
 
 
-def recipe_inputs(connection, version, buckets, history):
+def compatible_training(config: SFTRecipeConfig) -> bool:
+    if config.output_format == nt.ANDROID:
+        return config.finetuning_method == 'lora' and config.train_merger_mlp
+    return config.rsi_compatible
+
+
+def recipe_inputs(connection, version, buckets, history, *, output_format=nt.ANDROID):
     """Freeze only portable SFT controls, complete official scores and validated old-task losses."""
     run = base_training_run(connection, version)
     previous = None
@@ -41,7 +47,8 @@ def recipe_inputs(connection, version, buckets, history):
     for moves in history.values():
         for task, delta in moves.items():
             losses[task] += max(0, -delta)
-    return dict(version=VERSION, template=DEFAULT_TRAINING.model_dump(mode='json'), previous=previous, tasks=len(scores),
+    template = DEFAULT_TRAINING.model_copy(update={'output_format': output_format})
+    return dict(version=VERSION, template=template.model_dump(mode='json'), previous=previous, tasks=len(scores),
                 trials=sum(s['n'] for s in scores), successes=sum(s['ok'] for s in scores),
                 zero_tasks=sum(s['ok'] == 0 for s in scores),
                 history_ids=sorted(history), regressed_tasks=sum(n >= 2 for n in losses.values()),
@@ -55,7 +62,7 @@ def generate_recipe(inputs: dict, rows: list[dict], new_rows: int) -> dict:
     if not 0 < new_rows <= len(rows) or not inputs['trials']:
         raise ValueError('自动配方需要合格新增样本和完整计分题目')
     defaults = SFTRecipeConfig.model_validate(inputs['template'])
-    if not defaults.rsi_compatible:
+    if not compatible_training(defaults):
         raise ValueError('自动配方模板不兼容')
     previous = inputs['previous'] or {}
     counts = Counter(classify(rows))

@@ -87,6 +87,9 @@ def heartbeat(settings: Settings, consumer: Consumer) -> None:
     resources = node_resources(settings)
     if settings.runtime_backend == 'osworld' and getattr(consumer, 'osworld_images', None) is not None:
         resources['osworld_images'] = consumer.osworld_images
+        if settings.osworld_v21_root is not None:
+            from alvarezgui.node_agent.osworld_v2_tasks import COMMIT
+            resources.update(osworld_release=COMMIT, osworld_v21_lane=consumer.runtime.lane)
     bounds = sandbox_ceiling(settings, consumer.runtime.config, resources)
     resources["sandbox_ceiling"] = bounds
     pool = consumer.runtime.pool if settings.runtime_backend == "emulator" else None
@@ -157,7 +160,9 @@ def consumer_for_settings(
 ) -> Consumer:
     runtime = runtime_from_settings(settings)
     images = None
-    if settings.runtime_backend == 'osworld' and settings.osworld_fixture_dir is not None:
+    if settings.runtime_backend == 'osworld' and settings.osworld_v21_root is not None:
+        images = sorted(runtime.images)
+    elif settings.runtime_backend == 'osworld' and settings.osworld_fixture_dir is not None:
         from alvarezgui.node_agent.osworld_tasks import TASK_SETS
         # Offline workers opt into a private stream. Refuse to accidentally consume
         # the unrestricted queue with an incomplete or absent asset index.
@@ -176,7 +181,7 @@ def consumer_for_settings(
         node_id=settings.node_id,
         model_service=model_service,
         # Inference may include loading a new checkpoint; the lease must outlive the slowest request.
-        lease_ttl=timedelta(seconds=settings.model_request_timeout_seconds + 120),
+        lease_ttl=timedelta(seconds=settings.model_request_timeout_seconds + (900 if settings.osworld_v21_root else 120)),
         worker_count=settings.sandbox_capacity,
     )
     consumer.osworld_images = images

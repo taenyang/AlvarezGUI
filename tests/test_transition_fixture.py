@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from PIL import Image
 import pytest
 
-from scripts import build_v6_dataset as build
+from tests import transition_fixture as build
 
 
 class Tokens:
@@ -128,11 +128,3 @@ def test_review_gate_rejects_weak_changed_and_negative_labels(tmp_path):
     answer['content'] = build.compact(value)
     with pytest.raises(ValueError, match='changed'):
         build.tr.require_reviewed(rows)
-
-
-def test_pinned_and_masked_lineage_fail_closed(tmp_path):
-    (tmp_path/'manifest.json').write_text('{}')
-    with pytest.raises(ValueError, match='checksum'):
-        build.source_rows(tmp_path, 'f'*64, 'train.jsonl')
-    with pytest.raises(ValueError, match='prefix'):
-        build.desktop_prefixes(tmp_path, {'e': {'review':'f'*64, 'context_steps':1}})

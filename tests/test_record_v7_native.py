@@ -60,3 +60,66 @@ def test_tool_schemas_do_not_change_student_protocol():
     assert all('decision' not in t['function']['parameters']['properties']
                for t in rec.nt.definitions(rec.nt.ANDROID,True,False))
     assert 'open_app' not in [t['function']['name'] for t in rec.tools(rec.nt.DESKTOP,False,False)]
+
+
+def test_native_responses_contract():
+    original=call(app_name='Clock')
+    definitions=rec.tools(rec.nt.ANDROID,True,False)
+    item=dict(type='function_call',**original['function'])
+    post=Mock(return_value=dict(status='completed',output=[dict(type='reasoning'),item]))
+    parts=[('image','abc'),('text','goal')]
+    assert rec.response_calls(post,'teacher',definitions,parts)==[original]
+    path,body=post.call_args.args
+    assert path=='/v1/responses' and not body['store'] and 'reasoning' not in body
+    assert not body['parallel_tool_calls'] and body['tool_choice']=='required'
+    assert body['input'][0]['content']==[dict(type='input_image',image_url='data:image/jpeg;base64,abc'),
+                                         dict(type='input_text',text='goal')]
+    assert all(t['type']=='function' and 'decision' in t['parameters']['required'] for t in body['tools'])
+    post.return_value['status']='incomplete'
+    with pytest.raises(ValueError,match='incomplete'):
+        rec.response_calls(post,'teacher',definitions,parts)
+
+
+def test_retry_preserves_seed_and_resume_skips_accepted(tmp_path,monkeypatch):
+    monkeypatch.setattr(rec,'ROOT',tmp_path)
+    monkeypatch.setattr(rec.v5.batch,'allowed',lambda:True)
+    monkeypatch.setattr(rec.time,'sleep',lambda _:None)
+    check=Mock()
+    monkeypatch.setattr(rec,'verify_accepted',check)
+    attempts=[]
+    def record(name,skill,trial,pool,config,tok,folder,model):
+        attempts.append((trial,model))
+        result=dict(skill=skill,platform=name,trial=trial,seed=pool[skill][trial//2],teacher=model,
+                    accepted=len(attempts)==3,stage='record',infra=len(attempts)==1,error='GatewayError')
+        rec.save(folder/'result.json',result)
+        return result
+    monkeypatch.setattr(rec,'record_one',record)
+    args=('android','task',0,[2,1,0],{'task':[1,2,3]},None,None)
+    assert rec.record_skill(*args)=='accepted'
+    assert rec.record_skill(*args)=='accepted'
+    primary,backup=rec.pilot.TEACHERS
+    assert attempts==[(3,primary),(3,backup),(4,primary)]
+    check.assert_called_once()
+
+
+def test_infrastructure_outage_pauses_without_gap(tmp_path,monkeypatch):
+    monkeypatch.setattr(rec,'ROOT',tmp_path)
+    monkeypatch.setattr(rec.v5.batch,'allowed',lambda:True)
+    monkeypatch.setattr(rec.time,'sleep',lambda _:None)
+    record=Mock(return_value=dict(accepted=False,infra=True,stage='record',error='GatewayError'))
+    monkeypatch.setattr(rec,'record_one',record)
+    assert rec.record_skill('android','task',0,[0,0,0],{'task':[1,2,3]},None,None)=='blocked'
+    assert [x.args[2] for x in record.call_args_list]==[0]*rec.INFRA_LIMIT
+
+
+def test_worker_does_not_stop_on_quality_gaps(tmp_path,monkeypatch):
+    monkeypatch.setattr(rec,'ROOT',tmp_path)
+    order=['old','gap','a','b','c','d']
+    prior=dict(accepted={'android':{'old':{}}},gaps={'android':['gap']},used={'android':{'gap':[1,1,1]}})
+    binding=dict(prior=prior,order={'android':order})
+    record=Mock(side_effect=['gap']*3+['accepted','gap'])
+    monkeypatch.setattr(rec,'record_skill',record)
+    assert rec.worker('android',binding,order,None,None)
+    assert [x.args[1] for x in record.call_args_list]==['a','b','c','d','gap']
+    assert record.call_args.args[3]==[1,1,1]
+    assert rec.read(tmp_path/'android.json')['counts']=={'accepted':2,'gap':4}

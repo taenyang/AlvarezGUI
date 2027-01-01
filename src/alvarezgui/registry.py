@@ -15,6 +15,7 @@ from psycopg.types.json import Json
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from alvarezgui.config import LEGACY_EMULATOR, RuntimeBackend
+from alvarezgui.node_agent import osworld_v2_tasks as v21
 from alvarezgui.node_agent.android_tasks import TASK_SETS, resolve_android_task
 from alvarezgui.sft_plan import SFTPlanConfig
 from alvarezgui.policy_output import OutputFormat
@@ -138,7 +139,7 @@ class SFTRecipeConfig(BaseModel):
 
     @property
     def rsi_compatible(self) -> bool:
-        return self.finetuning_method == "lora" and self.train_merger_mlp and self.output_format in ("thought-action-v1", "thought-memory-action-v2")
+        return self.finetuning_method == "lora" and self.train_merger_mlp and self.output_format in ("thought-action-v1", "thought-memory-action-v2", "android-tool-v7")
 
 
 RecipeName = Annotated[str, Field(min_length=1, max_length=80, pattern=r"^[\p{L}\p{N}][\p{L}\p{N} ._-]*$")]
@@ -228,6 +229,8 @@ class TrainingConfig(SFTRecipeConfig):
             if getattr(self, key) and getattr(self, key) != expanded:
                 raise ValueError(f"{key} conflicts with task set {name!r}")
             setattr(self, key, expanded)
+        if any(t.app_image in v21.IMAGES for t in self.tasks):
+            raise ValueError('OSWorld V2.1 tasks are evaluation-only')
         if self.eval_home_open_app and (not self.eval_tasks or any(t.task_type != 'android_world' for t in self.eval_tasks)):
             raise ValueError('eval_home_open_app requires an AndroidWorld evaluation set')
         # Trial seeds are consecutive and stored in PostgreSQL integer columns.

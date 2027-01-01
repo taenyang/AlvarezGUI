@@ -1046,7 +1046,7 @@ function planReport(plan) {
 
 // Keep the optional RSI recommendation distinct from the runner's default strategy.
 const RSI_DEFAULT_TRAINING = {
-  finetuning_method: "lora", train_merger_mlp: true, output_format: "thought-memory-action-v2",
+  finetuning_method: "lora", train_merger_mlp: true, output_format: "android-tool-v7",
   learning_rate: 2e-5, epochs: 1, batch_size: 1, gradient_accumulation: 32, max_grad_norm: null,
   cache_preprocessed: true, gradient_checkpointing: true, shuffle: true, seed: 0,
   checkpoint_every: null, resume_every_updates: 10, sft_plan: null,
@@ -1059,7 +1059,7 @@ function rsiAdaptiveConfig() {
   } };
 }
 function rsiCompatible(c) {
-  return c.finetuning_method === "lora" && c.train_merger_mlp && ["thought-action-v1", "thought-memory-action-v2"].includes(c.output_format);
+  return c.finetuning_method === "lora" && c.train_merger_mlp && c.output_format === "android-tool-v7";
 }
 function settingsGroup(title, ...fields) {
   return h("section", { class: "settings-group" }, h("h3", {}, title), h("div", { class: "form" }, fields));
@@ -1357,7 +1357,7 @@ function runForm(catalog, recipes, onRecipeSaved = null, memoryOnly = false) {
       return;
     }
     if (recipeOnly && !rsiCompatible(config)) {
-      saveStatus.textContent = "RSI 需要 LoRA、全量训练视觉 merger 和 Android thought 或 memory 协议。";
+      saveStatus.textContent = "RSI 需要 LoRA、视觉 merger 和 android-tool-v7 协议。";
       return;
     }
     save.disabled = true;
@@ -1450,7 +1450,7 @@ function runForm(catalog, recipes, onRecipeSaved = null, memoryOnly = false) {
   settingsGroup("微调与输出",
     knob("finetuning_method", "微调方式", "合并版续训时，merger 设置需与原配方一致"),
     knob("train_merger_mlp", "全量训练视觉 merger", "LoRA 之外同时更新视觉投影层"),
-    knob("output_format", "输出格式", "与训练数据一致；新 RSI 默认使用 thought-memory-action-v2")),
+    knob("output_format", "输出格式", "与训练数据一致；新 RSI 默认使用 android-tool-v7")),
   recipeOnly ? null : rollout,
   settingsGroup(["优化参数", batchSummary],
     knob("learning_rate", "学习率", "动态调度时作为峰值"), knob("epochs", "epochs", "每批数据训练几遍"),
@@ -1534,8 +1534,7 @@ function runForm(catalog, recipes, onRecipeSaved = null, memoryOnly = false) {
     recommend();
     // New RSI recipes default to v2; a saved v1 recipe keeps its original format.
     for (const option of inputs.output_format.options) {
-      option.disabled = memoryOnly ? option.value !== "thought-memory-action-v2"
-        : !["thought-action-v1", "thought-memory-action-v2"].includes(option.value);
+      option.disabled = option.value !== "android-tool-v7";
     }
     for (const input of [inputs.finetuning_method, inputs.train_merger_mlp]) {
       for (const option of input.options) option.disabled = !option.selected;
@@ -2004,8 +2003,10 @@ function evalForm(catalog) {
   const instruction = h("textarea", {});
   const updateInstruction = () => {
     const type = selectedTasks()[0]?.task_type;
-    instruction.disabled = type === "android_world";
+    const v21 = selectedTasks()[0]?.app_image.startsWith("osworld:v2_1/");
+    instruction.disabled = type === "android_world" || v21;
     instruction.placeholder = instruction.disabled ? "每题按自己的任务和 seed 生成指令" : "";
+    if (v21) instruction.placeholder = "由 OSWorld V2.1 官方任务类提供，不能改写";
     instruction.value = instruction.disabled ? "" : catalog.tasks.find((t) => t.task_type === type)?.instruction || "";
   };
   updateInstruction();
@@ -2019,6 +2020,13 @@ function evalForm(catalog) {
   // One control: the step count is only asked for under 固定步数. Under 官方步数 max_steps still goes out
   // (50) for non-AndroidWorld tasks, which have no official budget.
   const syncSteps = () => {
+    const v21 = selectedTasks()[0]?.app_image.startsWith("osworld:v2_1/");
+    if (stepBudget.disabled !== v21) {
+      stepBudget.disabled = v21;
+      stepBudget.value = v21 ? "fixed" : "official";
+      maxSteps.max = v21 ? 500 : 80;
+      maxSteps.value = v21 ? 200 : 50;
+    }
     maxSteps.hidden = stepBudget.value === "official";
     if (maxSteps.hidden) maxSteps.value = 50;
   };
@@ -2055,7 +2063,7 @@ function evalForm(catalog) {
   field("题目集", taskSelect, "Runtime 按题自动分配：AndroidWorld 操作题和 no-op 用 Firecracker，相机、短信和无线电等设备题用 Emulator。OSWorld 用桌面环境，待验收集含 Drive 题，需要专用测试账号，初始化可能删除云端文件。"),
   field("每题 trial 次数", trials, "temperature 0 时同一题重复结果基本相同，默认 1；要更多样本就换更大的题目集。temperature > 0 时才值得重复，对比成功率建议每模型总 trial ≥ 20"),
   field("步数上限", h("div", { style: "display:flex; gap:8px; align-items:center" }, stepBudget, maxSteps),
-    "官方步数：AndroidWorld 每题按上游 10 × complexity（10–120 步，与官方榜单同口径）；固定步数：每题用同一个上限，填 50 与 12-16 之前的评测一致。两种口径的成功率不能直接比"),
+    "OSWorld V2.1 每阶段默认 200 步（最多 500）。官方步数：AndroidWorld 每题按上游 10 × complexity（10–120 步，与官方榜单同口径）；固定步数：每题用同一个上限，填 50 与 12-16 之前的评测一致。两种口径的成功率不能直接比"),
   field("temperature", temperature, "0 为贪心解码，结果可复现，模型之间可以直接比较；> 0 时按采样评估，需要多次 trial"),
   field("起始 seed", seed, "第 n 次 trial（从 0 数）用 起始 seed + n；temperature 0 时不影响结果"),
   h("label", { class: "wide" }, "指令（可修改，默认是该任务类型的标准指令；改了之后和其他评测的结果不能直接比）", instruction),
@@ -2073,10 +2081,32 @@ function inferenceLabel(ev) {
   return ready ? `H800（${ready} / ${ev.model_versions.length} 个模型就绪）` : "H800（部署中）";
 }
 
+function outputRate(count, total) {
+  return total ? `${fmt.num(100 * count / total, 2)}%（${count}/${total}）` : "–";
+}
+
+function v7AuditTable(ev) {
+  const rows = ev.summary;
+  if (!rows.some(r => r.v7_audit?.revision === "audit-v2")) return null;
+  const metrics = [["tool", "工具语法合规率"], ["arguments", "参数合规率"], ["decision", "决策合规率"],
+    ["memory", "记忆合规率"], ["terminal", "终态核验合规率"], ["truncated", "确认截断率"]];
+  return h("div", {}, h("h3", {}, "V7 输出审计"),
+    table([
+      { label: "模型", key: "model_version" },
+      { label: "审计覆盖", num: true, render: r => outputRate(r.v7_audit?.audited ?? 0, r.output_attempts) },
+      ...metrics.map(([key, label]) => ({ label, num: true, render: r => {
+        const metric = r.v7_audit?.[key];
+        return outputRate(metric?.count, metric?.checked);
+      } })),
+    ], rows, { key: `v7-audit:${ev.eval_id}` }),
+    h("p", { class: "hint" }, "覆盖 = 有审计记录的输出 / 全部输出。各项合规率 = 通过 / 实际检查；终态仅统计接受核验的结束调用。辅助字段超长记决策不合规，不单独拒绝执行。截断率 = 确认截断 / 截断状态已知。– 表示未检查或无数据，不是 0%。"));
+}
+
 // `open` (detail page only): which models and tasks are expanded, kept across polls; `rerender` redraws.
 function evalSummary(ev, open, rerender) {
   const rows = ev.summary;
   const desktop = rows.some((r) => r.grading_coverage != null);
+  const v21 = rows.some((r) => r.benchmark === "osworld-v2.1");
   const smallSample = rows.some((r) => r.scored < 20);
   const toggle = open && ((r) => {
     open.models.has(r.model_version) ? open.models.delete(r.model_version) : open.models.add(r.model_version);
@@ -2086,21 +2116,28 @@ function evalSummary(ev, open, rerender) {
   return h("div", {},
     table([
       { label: "模型", render: (r) => open ? `${open.models.has(r.model_version) ? "▾" : "▸"} ${r.model_version}` : r.model_version },
-      { label: "成功率", num: true, render: (r) => `${fmt.pct(r.success_rate)}（${r.successes}/${r.scored}）` },
+      ...(v21 ? [
+        { label: "108 题均分", num: true, render: (r) => r.mean_score == null ? "未齐" : fmt.num(r.mean_score, 4) },
+        { label: "部分完成", num: true, key: "partial_successes" },
+      ] : []),
+      { label: v21 ? "完全成功率" : "成功率", num: true, render: (r) => `${fmt.pct(r.success_rate)}（${r.successes}/${r.scored}）` },
       ...(ev.trials_per_task > 1 ? [{ label: `pass@${ev.trials_per_task}`, num: true, render: (r) => `${fmt.pct(r.pass_at_k)}（${r.tasks_passed}/${r.tasks_scored}）` }] : []),
       { label: desktop ? "平台平均 reward" : "平均 reward", num: true, render: (r) => fmt.num(r.mean_reward) },
       ...(desktop ? [
         { label: "判分覆盖", num: true, render: (r) => `${r.graded}/${r.trials}` },
         { label: "已判分均分", num: true, render: (r) => fmt.num(r.mean_graded_reward, 4) },
-        { label: "全量均分（未判按零）", num: true, render: (r) => fmt.num(r.mean_all_reward, 4) },
+        ...(v21 ? [] : [{ label: "全量均分（未判按零）", num: true, render: (r) => fmt.num(r.mean_all_reward, 4) }]),
         { label: "步满判分", num: true, key: "graded_at_limit" },
       ] : []),
       { label: "平均步数", num: true, render: (r) => fmt.num(r.mean_steps, 1) },
-      { label: "动作格式合法率", num: true, render: (r) => fmt.pct(r.format_rate) },
-      { label: "非法输出", num: true, key: "invalid_outputs" },
+      { label: "输出接受率", num: true, render: r => outputRate(r.output_attempts - r.execution_rejections, r.output_attempts) },
+      { label: "执行拒绝次数", num: true, key: "execution_rejections" },
       { label: "推理 p50 / p95", num: true, render: (r) => `${fmt.ms(r.latency_p50_ms)} / ${fmt.ms(r.latency_p95_ms)}` },
       { label: "进度", num: true, render: (r) => `${r.finished} / ${r.trials}` },
     ], rows, { onClick: toggle, expand, key: `eval:${ev.eval_id}` }),
+    h("p", { class: "hint" }, "输出接受率 = 未被拒绝的输出 / 全部模型输出，只统计每题同一模型和 seed 的最后一次已计分尝试。未结束、取消和环境异常不计。拒绝并不一定是工具语法错误。"),
+    v7AuditTable(ev),
+    v21 ? h("p", { class: "hint" }, "仅当 108 题所有 trial 均已判分时显示正式均分。未判分不计为零分。") :
     desktop ? h("p", { class: "hint" }, "判分覆盖 = 有最终分数的 trial / 本次全部 trial（含不可完成判定）。全量均分仅在结束后显示，未判分、错误和取消按 0 计；不是官方全题集成绩。") : null,
     open ? h("p", { class: "hint" }, "点击模型行展开题目，展开题目后点击 trial 行查看轨迹回放。") : null,
     smallSample ? h("p", { class: "hint" }, "提示：每个模型的有效 trial 少于 20 次，成功率差异可能只是采样波动。") : null);
@@ -2132,6 +2169,8 @@ function modelTrials(ev, row, open) {
         ...(spec.task_type === "osworld" ? [
           { label: "终止原因", render: (t) => t.termination_reason || "–" },
           { label: "时序", render: (t) => t.osworld_timing || "–" },
+          ...(spec.benchmark === "osworld-v2.1" ? [{ label: "判分详情", render: (t) => t.osworld_result == null ? "–" :
+            h("details", { onclick: (e) => e.stopPropagation() }, h("summary", {}, "查看"), h("pre", {}, JSON.stringify(t.osworld_result, null, 2))) }] : []),
         ] : []),
         { label: "步数", num: true, key: "steps" },
         { label: "说明", render: (t) => t.error || "–" },
@@ -2154,7 +2193,7 @@ async function evaluationDetailPage(evalId) {
         evalActions(ev, "#/evaluations")),
       h("div", { class: "card" },
         h("div", { class: "secondary" }, `Runtime ${runtimeLabel(ev.runtime_backend) || "unknown"} · 推理 ${inferenceLabel(ev)} · 任务 `,
-          taskSummary(ev.task_set, taskSets), ` · 每模型 ${ev.trials_per_task} 次 · ${ev.step_budget === "official" ? "官方步数（每题 10 × complexity）" : `最多 ${ev.max_steps} 步`} · temperature ${ev.temperature} · seeds ${ev.seeds.length > 4 ? `${ev.seeds.slice(0, 4).join(", ")} … 共 ${ev.seeds.length} 个` : ev.seeds.join(", ")}`),
+          taskSummary(ev.task_set, taskSets), ` · 每模型 ${ev.trials_per_task} 次 · ${ev.step_budget === "official" ? "官方步数（每题 10 × complexity）" : `${ev.task_set[0]?.app_image.startsWith("osworld:v2_1/") ? "每阶段" : ""}最多 ${ev.max_steps} 步`} · temperature ${ev.temperature} · seeds ${ev.seeds.length > 4 ? `${ev.seeds.slice(0, 4).join(", ")} … 共 ${ev.seeds.length} 个` : ev.seeds.join(", ")}`),
         ev.daily_regression ? h("p", { class: "muted" }, `日常回归（第二个模型对第一个，不晋级）：${ev.daily_regression.verdict}；`
           + `可比 ${ev.daily_regression.tasks.compared} 题，涨 ${ev.daily_regression.tasks.up} / 掉 ${ev.daily_regression.tasks.down} / 持平 ${ev.daily_regression.tasks.same}`) : null,
         evalSummary(ev, open, render)),
@@ -2187,7 +2226,7 @@ async function episodeView(episodeId) {
   return h("div", { "data-active": ["queued", "running"].includes(ep.outcome) ? "1" : "0" },
     h("div", { class: "card" },
       h("div", { class: "row" }, badge(ep.outcome), h("strong", {}, `${ep.task_type} · ${ep.policy_version}`),
-        h("span", { class: "muted" }, `seed ${ep.seed ?? "–"} · temperature ${ep.temperature} · ${ep.steps.length} / ${ep.max_steps} 步`)),
+        h("span", { class: "muted" }, `seed ${ep.seed ?? "–"} · temperature ${ep.temperature} · ${ep.steps.length} ${ep.app_image?.startsWith("osworld:v2_1/") ? "步 · 每阶段上限" : "/"} ${ep.max_steps} 步`)),
       h("dl", { class: "kv", style: "margin-top:8px" },
         h("dt", {}, "Runtime"), h("dd", {}, `${ep.runtime_backend || "unknown"} → ${ep.actual_runtime_backend || "未执行"}`),
         h("dt", {}, "指令"), h("dd", {}, ep.instruction),
@@ -2200,8 +2239,13 @@ async function episodeView(episodeId) {
         h("div", { class: "shot" }, s.observation?.has_screenshot ? h("img", { src: `${base}/steps/${s.step_id}/screenshot`, alt: `第 ${s.step_id} 步截图`, loading: "lazy" }) : h("div", { class: "thumb" }), actionOverlay(s.action)),
         h("dl", { class: "kv" },
           h("dt", {}, "步骤"), h("dd", {}, String(s.step_id)),
+          s.observation?.phase_index ? [h("dt", {}, `阶段 ${s.observation.phase_index}`),
+            h("dd", {}, s.observation.phase_instruction)] : null,
+          s.reward.user_response ? [h("dt", {}, "模拟用户"), h("dd", {}, s.reward.user_response)] : null,
           h("dt", {}, "动作"), h("dd", {}, describeAction(s.action)),
           h("dt", {}, "模型输出"), h("dd", { class: "mono" }, modelOutput(s.model_output?.raw_output, s.model_output?.invalid)),
+          s.model_output?.v7_audit?.revision === "audit-v2" ? [h("dt", {}, "V7 输出审计"),
+            h("dd", { class: "mono" }, JSON.stringify(s.model_output.v7_audit))] : null,
           s.model_output?.memory_after ? [h("dt", {}, "执行后记忆"),
             h("dd", { class: "mono" }, JSON.stringify(s.model_output.memory_after))] : null,
           h("dt", {}, "延迟"), h("dd", {}, fmt.ms(s.model_output?.latency_ms)),
@@ -2948,135 +2992,216 @@ function rsiFlow(r) {
     })), h("div", { class: "secondary" }, message));
 }
 
+const practiceLabels = {
+  tool:'工具调用', arguments:'工具参数', decision:'决策结构', memory:'记忆更新', terminal:'终态核验',
+  truncation:'生成截断', budget:'输出预算', runtime:'执行器拒绝', grounding:'控件定位', observation:'视觉反馈',
+  planning:'子目标规划', completion:'完成判断', recovery:'失败恢复', long_workflow:'长程操作', feasibility:'可行性判断',
+};
+function practiceNames(codes) {
+  return (codes || []).map(k => practiceLabels[k] || k).join(' · ') || '–';
+}
+function rsiAuditEvidence(a) {
+  if (!a) return null;
+  const counts = values => Object.entries(values).map(([k,n]) => `${practiceLabels[k] || k} ${n}`).join(' · ') || '无';
+  return h('div', {class:'hint'},
+    h('p', {}, `${a.revision} · ${a.trials} 次有效判分 · ${a.steps} 步 · 长度告警 ${a.warnings} 步（不单独计失败） · 确认截断 ${a.truncated} 步`),
+    h('p', {}, `拒绝阶段：${counts(a.rejections)}。截断和拒绝可能重叠。`),
+    h('p', {}, `建议练习方向（每次失败取一项，非因果结论）：${counts(a.needs)}`));
+}
+
+function rsiSetupCard(title, roundType, base, source, ...content) {
+  return h('div', {class:'card rsi-setup'},
+    h('div', {class:'row'}, title, roundType),
+    h('section', {class:'settings-group'}, h('div', {class:'form'}, field('基座模型', base), field('诊断用评测', source))),
+    ...content);
+}
+
+const desktopStages = {
+  diagnose:['新建一轮并诊断', '绑定本次评测，生成独立训练题型计划。不会调用教师或录制。'],
+  review:['教师视觉复审', '向视觉教师发送失败题面、截图与动作。仅保留通用技能代码，不启动录制。'],
+  record:['开始录制并自动质审', '调用教师录制独立训练题型并逐步审核，不会自动发布或训练。'],
+  pause:['暂停录制', '停止发起新的录制。'], resume:['继续录制', '恢复教师调用、录制与审核。'],
+  preview:['预览训练集', '核验审核记录并组装预览，不发布。'],
+  publish:['发布训练集', '将预览通过的数据发布到 CFS 并登记到平台，不启动训练。'],
+  train:['提交训练与合并', '提交 H800 续训，消耗算力。不会自动评测。'],
+  evaluate:['提交同场评测', '训练和合并完成后，提交双模型 347 题 H800 评测，消耗算力。'],
+  verdict:['核对并裁决', '核验同场证据及退化指标，不自动更换基座。'],
+  adopt:['采纳新基座', '归档本轮，将候选权重和数据集设为下一轮桌面基线。'],
+  retain:['保留原基座', '归档本轮，不更换桌面基线。'],
+};
+
+function desktopRsiProgress(s) {
+  const r = s.round, d = r.decision;
+  const step = d && !d.invalid ? 7 : r.status === 'EVALUATING' ? 6 : r.status !== 'DIAGNOSED' || r.preview ? 5
+    : s.ready ? 4 : s.recording_started || s.paused || ['record','resume'].includes(s.stage) ? 3 : 2;
+  const flow = h('ol', {class:'rsi-flow'}, RSI_STEPS.map(([num, label], i) =>
+    h('li', {class:i+1 < step ? 'done' : '', 'aria-current':i+1 === step ? 'step' : null},
+      h('span', {}, num, i+1 < step ? ' ✓' : i+1 === step ? ' · 当前' : ''), h('strong', {}, label))));
+  return h('div', {}, flow,
+    h('div', {class:'row'}, h('strong', {}, `质审合格 ${s.accepted}/${s.target} · 新增 ${s.rows} 步`),
+      h('a', {href:`#/evaluations/${r.source}`}, '已绑定评测'),
+      r.run_id && h('a', {href:`#/runs/${r.run_id}`}, '查看训练'),
+      r.eval_id && h('a', {href:`#/evaluations/${r.eval_id}`}, '查看同场评测')),
+    h('details', {}, h('summary', {}, `查看训练题型与专项方向 · ${r.reviews ? '已视觉复审' : '未做可选视觉复审'}`),
+      table([{label:'独立训练题型',render:k=>k}, {label:'专项方向',render:k=>practiceNames(r.focus[k])},
+        {label:'逐步质审',render:k=>({accepted:'合格',gap:'未通过'})[r.progress[k]?.status] || '待录制'},
+        {label:'新增步数',render:k=>r.progress[k]?.rows ?? '–'}], r.selected)),
+    r.preview && h('p', {}, `训练集 ${r.preview.rows} 步，新增 ${r.preview.new_rows} 步 · ${r.dataset || '仅预览，未发布'}`),
+    r.candidate && h('p', {}, `候选模型：${r.candidate}`),
+    d && h('p', {class:d.eligible ? '' : 'error-text'}, d.invalid ? `同场证据不全，缺 ${d.missing.length} 对，不能采纳。`
+      : `${d.eligible ? '满足采纳条件' : '保留原基座'} · 新过 ${d.up} · 回退 ${d.down} · 双侧 p=${d.p.toPrecision(3)}`,
+      ' ', d.reasons.join('；')));
+}
+
 function desktopRsiPanel(evaluations) {
-  const progress = h('div'), report = h('div', {role:'status'});
-  const options = evaluations.filter(e => e.status === 'FINISHED' && e.runtime_backend === 'osworld' &&
-    e.task_set.length === 347 && e.max_steps === 50 && e.seeds?.length === 1 && e.seeds[0] === 0 && e.trials_per_task === 1 && e.temperature === 0 && e.step_budget === 'fixed');
-  const source = h('select', {'aria-label':'桌面评测与模型'}, options.flatMap(e => e.model_versions.map(version =>
-    h('option', {value:JSON.stringify([e.eval_id,version])}, `${fmt.short(e.eval_id)} · ${version}`))));
-  const priorities = {completion:'完成判断', recovery:'纠错', long_workflow:'长程操作', format:'协议', feasibility:'可行性辨别'};
+  const path = '/api/v1/rsi/osworld/v7';
+  const title = h('strong', {}, 'OSWorld · 新建迭代'), roundType = h('span', {class:'badge'}, 'V7 原生工具');
+  const model = h('select', {disabled:true, title:'当前桌面基座，由裁决与采纳更新'});
+  const source = h('select', {disabled:true, 'aria-label':'桌面同场评测'});
+  const report = h('div'), progress = h('div'), message = h('div', {role:'status'});
+  const reference = h('span'), next = h('span', {class:'secondary'}), controls = h('div', {class:'row rsi-next'});
+  const history = h('details', {hidden:true});
+  let state, digest, snapshot, sequence = 0, request = 0, busy = false;
   function render(d) {
     const c = d.comparison, r = d.regular;
     const signed = n => n > 0 ? `+${n}` : String(n);
-    report.replaceChildren(h('p', {}, `${d.version} · 通过 ${d.counts.ok || 0} · 满步未通过 ${d.counts.timeout || 0}（其中同画面连续重复 ≥3 次 ${d.stuck}）· 主动结束未通过 ${d.counts.failed_stop || 0} · 无效输出 ${d.counts.invalid_output || 0} · 环境异常 ${d.counts.infra || 0} · 证据不足 ${d.incomplete_evidence || 0}`),
-      ...(c ? [h('p', {}, c.complete
-        ? `同场对比 ${c.against}（仅诊断，不晋级）：新过 ${c.up} · 回退 ${c.down} · 净 ${signed(c.net)}（普通 ${signed(c.regular.net)}，不可行 ${signed(c.infeasible.net)}）· 双侧 p=${c.p.toPrecision(3)}`
-        : '同场证据不全，暂不比较。')] : []),
-      ...(r ? [h('p', {}, `完整证据：普通题通过 ${r.ok || 0}/${r.tasks || 0} · 官方不可行题通过 ${d.infeasible.ok}/${d.infeasible.tasks}。普通题满步失败 ${r.timeout || 0}，其中连续相同操作 ≥10 次 ${r.repeated_action || 0}，同屏同操作累计 ≥5 次 ${r.revisited || 0}（可重叠）。`)] : []),
-      table([{label:'领域',key:'domain'}, {label:'题数',key:'tasks',num:true},
-        ...[['ok','通过'],['stuck','循环超时'],['failed_stop','结束未通过'],['false_infeasible','误判不可行'],['invalid_output','格式错误']]
-          .map(([key,label]) => ({label,num:true,render:r => r[key] || 0})),
-        ...(c?.complete ? [{label:'新过 / 回退',render:r => `${c.by_domain[r.domain].up} / ${c.by_domain[r.domain].down}`}] : []),
-        {label:'建议优先补录（相关题数）',render:r => r.priority.map(k=>`${priorities[k]} ${r.needs?.[k] ?? ''}`).join(' · ') || '–'},
-        {label:'建议恢复配额',key:'recovery_quota',num:true}], d.domains));
+    const metrics = [['满步未通过', 'timeout'], ['主动结束未通过', 'failed_stop'], ['无效输出', 'invalid_output']];
+    report.replaceChildren(h('section', {class:'rsi-estimate'},
+      h('div', {class:'row'}, h('strong', {}, `通过 ${d.counts.ok || 0} 题`),
+        h('span', {}, `环境异常 ${d.counts.infra || 0} · 证据不足 ${d.incomplete_evidence || 0}`)),
+      h('div', {class:'rsi-tiers'}, metrics.map(([label, key]) => h('div', {},
+        h('span', {}, label), h('strong', {}, `${d.counts[key] || 0} 题`)))),
+      c?.complete ? h('p', {}, `同场对比 ${c.against}（仅诊断，不晋级）：新过 ${c.up} · 回退 ${c.down} · 净 ${signed(c.net)}（普通 ${signed(c.regular.net)}，不可行 ${signed(c.infeasible.net)}）· 双侧 p=${c.p.toPrecision(3)}`)
+        : h('p', {class:'error-text'}, `同场证据不全（缺 ${c?.missing ?? '–'} 对），仅供诊断，不允许建轮或晋级。`),
+      (c?.excluded || []).map(x => h('p', {class:'hint'}, `${x.domain} · ${x.version} · ${x.reason === 'infra' ? '环境异常' : '轨迹证据不足'} ${x.count} 题`)),
+      d.audit?.revision !== 'audit-v2' && h('p', {class:'error-text'}, '缺少 audit-v2 审计证据，不能建轮。'),
+      rsiAuditEvidence(d.audit),
+      h('details', {}, h('summary', {}, '查看领域明细与补录建议'),
+        h('p', {}, `${d.version} · 满步未通过中，同画面连续重复 ≥3 次 ${d.stuck} 题。`),
+        r && h('p', {}, `完整证据：普通题通过 ${r.ok || 0}/${r.tasks || 0} · 官方不可行题通过 ${d.infeasible.ok}/${d.infeasible.tasks}。普通题满步失败 ${r.timeout || 0}，其中连续相同操作 ≥10 次 ${r.repeated_action || 0}，同屏同操作累计 ≥5 次 ${r.revisited || 0}（可重叠）。`),
+        table([{label:'领域',key:'domain'}, {label:'题数',key:'tasks',num:true},
+          ...[['ok','通过'],['stuck','循环超时'],['failed_stop','结束未通过'],['false_infeasible','误判不可行'],['invalid_output','执行拒绝']]
+            .map(([key,label]) => ({label,num:true,render:r => r[key] || 0})),
+          ...(c?.complete ? [{label:'新过 / 回退',render:r => `${c.by_domain[r.domain].up} / ${c.by_domain[r.domain].down}`}] : []),
+          {label:'建议优先补录（相关题数）',render:r => r.priority.map(k=>`${practiceLabels[k] || k} ${r.needs?.[k] ?? ''}`).join(' · ') || '–'},
+          {label:'建议恢复配额',key:'recovery_quota',num:true}], d.domains))));
+    digest = c?.complete && d.audit?.revision === 'audit-v2' ? d.preview_digest : null;
   }
-  const analyze = h('button', {disabled:!options.length, onclick:async () => {
-    const [eval_id,version] = JSON.parse(source.value);
-    analyze.disabled = true;
-    try { render(await api('/api/v1/rsi/osworld/diagnosis?'+new URLSearchParams({eval_id,version}))); }
-    catch (e) { report.textContent = e.message; } finally { analyze.disabled = false; }
-  }}, '只读分析');
-  const gaps = h('div');
-  const gapDetails = h('details',{}, h('summary',{},'采集缺口与未入集原因'), gaps);
-  let published;
-  const v5Progress = h('div', {role:'status'}), v5Controls = h('div',{class:'row'});
-  const v5Path = '/api/v1/rsi/osworld/v5';
-  const labels5 = {pilot:'首批错表与可行性', recovery:'操作恢复', calc:'Calc', impress:'Impress',
-    multi_apps:'跨应用', file_menu:'文件菜单', verification:'终态核验'};
-  const wave5 = h('select', {'aria-label':'V5 录制专项'}, h('option',{value:''},'按诊断优先级'),
-    Object.entries(labels5).filter(([k])=>k!=='pilot').map(([k,v])=>h('option',{value:k},v)));
-  async function refreshV5() {
+  async function analyze() {
+    const id = ++sequence, eval_id = source.value;
+    digest = null;
+    report.replaceChildren();
+    message.replaceChildren();
+    if (!eval_id || state.round) { sync(); return; }
+    message.textContent = '正在只读核对配对与审计证据…';
+    sync();
     try {
-      const s = await api(v5Path), r = s.round, p = r?.preview;
-      const action = (label,stage,disabled) => h('button',{disabled,onclick:async e=>{
-        const query = new URLSearchParams();
-        if (stage==='diagnose') {
-          const [eval_id,base] = JSON.parse(source.value);
-          if (!confirm(`绑定 ${eval_id} / ${base} 作为 V5 诊断来源？`)) return;
-          query.set('eval_id',eval_id); query.set('base',base);
-        } else if (stage==='record' || stage==='resume') {
-          if (!confirm('使用独立桌面和教师服务补录所选专项，最多 12 次尝试、3 路并发；不发布或训练。继续？')) return;
-          if (wave5.value) query.set('wave',wave5.value);
-        }
-        e.currentTarget.disabled=true;
-        try { await api(`${v5Path}/${stage}?${query}`,{method:'POST'}); }
-        catch (error) { alert(error.message); }
-        await refreshV5();
-      }},label);
-      const closed = !r || r.status!=='DIAGNOSED';
-      v5Controls.replaceChildren(...(!r ? [action('绑定下方所选 V4 诊断来源','diagnose',s.running || !options.length)] : []),
-        wave5,action(s.paused?'恢复补录':'补录',s.paused?'resume':'record',closed || s.running || s.ready),
-        action('排空后暂停','pause',closed || s.paused),action('复验 Memory 预览','preview',!r || s.running));
-      v5Progress.replaceChildren(h('p',{},`${s.paused?'暂停中':s.running?'作业中':r?.status || '未绑定'} · ${s.accepted}/${s.target} 条 · ${s.rows} 行新增监督 · 仅本地候选`),
-        r && h('p',{class:'hint'},`诊断：${r.diagnostic_model} · ${r.priority.map(k=>labels5[k]).join(' → ')}`),
-        s.last_step?.status==='failed' && h('p',{},`上一步失败：${s.last_step.stage} / ${s.last_step.error}，请检查 controller.log`),
-        p && h('p',{},`上次预览 ${p.new_episodes} 条 · 新增 ${p.new_rows} 行 + 回放 ${p.replay_rows} 行 · 屏蔽前缀 ${p.masked_steps} 步`),
-        s.adaptive?.batches?.length ? h('details', {},
-          h('summary', {}, `独立技能发现与学生接管 · ${s.adaptive.running?'运行中':'已停止'} · 不计入主批次`),
-          table([{label:'批次', key:'batch'}, {label:'生成组合',key:'skills',num:true},
-            {label:'文件正反例',render:b=>b.checked?'已校验':'待校验'},
-            {label:'通过 / 目标',render:b=>`${b.accepted} / ${b.target ?? '试点'}`},
-            {label:'尝试',key:'attempts',num:true},
-            {label:'非首步接管',render:b=>b.later_handoffs ?? '–'},
-            {label:'合格轨迹中学生执行步数',key:'student_steps',num:true},
-            {label:'教师监督行',key:'targets',num:true}, {label:'待审',key:'pending_reviews',num:true}], s.adaptive.batches)) : null,
-        table([{label:'专项',render:w=>labels5[w.key]}, {label:'通过 / 目标',render:w=>`${w.accepted} / ${w.target}`},
-          {label:'在途 / 待审',render:w=>`${w.inflight} / ${w.pending}`}, {label:'监督行',key:'rows',num:true},
-          {label:'缺额和暂停',render:w=>[...Object.entries(w.missing).map(([k,n])=>`${k} × ${n}`),...w.blocked,w.stopped?'已暂停':''].filter(Boolean).join(' · ') || '–'},
-          {label:'未入集原因',render:w=>Object.entries(w.failures).map(([k,n])=>`${k} × ${n}`).join(' · ') || '–'}],s.waves));
-    } catch (e) { v5Progress.textContent=`V5 进度不可用：${e.message}`; }
+      const result = await api('/api/v1/rsi/osworld/diagnosis?' + new URLSearchParams({eval_id,version:state.base}));
+      if (id !== sequence) return;
+      render(result);
+      message.replaceChildren();
+    } catch (e) {
+      if (id === sequence) message.replaceChildren(h('span', {class:'error-text'}, e.message));
+    } finally { if (id === sequence) sync(); }
   }
-  const panel = h('div',{class:'card'},h('strong',{},'OSWorld · V5 Memory'),v5Progress,v5Controls,
-    h('details',{},h('summary',{},'OSWorld · V4 首批'),progress, gapDetails),
-    h('details',{},h('summary',{},'按领域诊断 · 347 题 / 50 步 / seed 0'),
-      h('div',{class:'row'},options.length ? source : '没有可用的桌面评测',analyze),report));
+  source.onchange = analyze;
+  async function start(stage) {
+    if (busy || !state.actions.includes(stage) || (stage === 'diagnose' && !digest)) return;
+    const [label, warning] = desktopStages[stage];
+    if (!confirm(`${label}？${warning}`)) return;
+    const params = new URLSearchParams({number:state.number, confirm:stage});
+    if (stage === 'diagnose') {
+      params.set('eval_id', source.value);
+      params.set('base', state.base);
+      params.set('preview_digest', digest);
+    }
+    busy = panel.inert = true;
+    message.replaceChildren();
+    try { await api(`${path}/${stage}?${params}`, {method:'POST'}); }
+    catch (e) { message.replaceChildren(h('span', {class:'error-text'}, e.message)); }
+    finally { busy = panel.inert = false; await refresh(); }
+  }
+  function sync() {
+    const s = state, r = s.round;
+    source.disabled = !!r || s.running || !source.value;
+    const stages = r ? s.actions : ['diagnose'];
+    controls.replaceChildren(...stages.map((k,i) => h('button', {class:i ? '' : 'primary',
+      disabled:!s.actions.includes(k) || (k === 'diagnose' && !digest), onclick:()=>start(k)}, desktopStages[k][0])));
+    if (!r && source.value && !s.running) controls.append(h('button', {onclick:analyze}, '重新预览'));
+    next.textContent = s.running ? `${desktopStages[s.stage]?.[0] || '操作'}执行中…` : !r
+      ? !source.value ? '请先完成当前基座与对照模型的同场评测。' : digest ? '建轮后核对计划，再决定是否调用教师。' : '需完整配对和 audit-v2 审计证据。'
+      : s.actions.includes('review') ? '可先进行教师视觉复审。开始录制后不能再复审。'
+      : ['BUILT','SUBMITTED'].includes(r.status) ? '提交前必须完成对应的节点与协议核验。'
+      : !stages.length ? '没有可执行的阶段，请核对录制结果。' : '';
+    controls.append(next);
+  }
+  const advanced = h('details', {class:'rsi-advanced'}, h('summary', {}, '高级设置',
+    h('span', {class:'secondary'}, '桌面原生策略 · audit-v2')),
+    h('p', {}, '对照模型：', reference, '。347 题，每题 1 次，固定 50 步，温度 0，seed 0。'),
+    h('p', {}, '按领域选择最多 3 个独立训练题型，每个录制 1 条合格示范；不复制评测实例。'),
+    h('p', {}, 'LoRA 续训 1 轮，学习率 1e-5，有效 batch 16。净提升为正、双侧 p < 0.05 且各退化指标不超过基座的 1.1 倍才可采纳。'));
+  const panel = rsiSetupCard(title, roundType, model, source, report, advanced, progress, message, controls, history);
   async function refresh() {
-    await refreshV5();
+    const id = ++request;
     try {
-      const s = await api('/api/v1/rsi/osworld');
-      const total = k => s.waves.reduce((n,w)=>n+w[k],0);
-      const waveLabel = w => ({office:'办公与纠错',long:'长程交接',refill:'独立补录',outline:'选框重采补录'})[w.key] + (w.frozen?'（冻结）':'');
-      const reasons = {environment:'环境',visual_rejection:'视觉拒绝',teacher_outcome:'终态未通过',protocol:'协议',teacher_service:'教师服务',pipeline_error:'程序异常'};
-      gaps.replaceChildren(...s.waves.map(w=>h('div',{},
-        h('strong',{},waveLabel(w)),
-        h('p',{},'缺额：'+(Object.entries(w.missing).map(([k,n])=>`${k} × ${n}`).join(' · ') || '无')),
-        h('p',{},'未入集：'+(Object.entries(w.failures).map(([k,n])=>`${reasons[k] || k} ${n}`).join(' · ') || '无')))));
-      if (s.round && !source.dataset.initialized && options.some(e=>e.eval_id===s.round.source && e.model_versions.includes(s.round.base))) {
-        source.value = JSON.stringify([s.round.source,s.round.base]); source.dataset.initialized = '1';
-        render(s.round.diagnosis);
+      const s = await api(path), r = s.round;
+      if (id !== request || busy) return;
+      const json = JSON.stringify(s);
+      if (snapshot === json) return;
+      const changed = state?.number !== s.number || state?.round?.source !== r?.source;
+      if (!Array.isArray(s.actions)) throw new Error('请同步升级桌面 RSI 控制面');
+      if (state && state.number !== s.number) {
+        const latest = await api('/api/v1/evaluations');
+        if (id !== request || busy) return;
+        evaluations = latest;
       }
-      // The published QC is immutable; a running server may still know only the original two collectors.
-      const version = s.round?.dataset;
-      gapDetails.hidden = !!version;
-      if (version) {
-        if (published?.dataset_version !== version) published = await api(`/api/v1/datasets/${encodeURIComponent(version)}/qc`);
-        const q = published;
-        if (q.dataset_version !== version || !q.complete || q.preview !== false) throw new Error('正式版本质检不一致');
-        const labels = {'osworld-teacher-v4-office-01':'办公与纠错', 'osworld-teacher-v4-long-02':'长程交接',
-          'osworld-teacher-v4-refill-03':'独立补录', 'osworld-teacher-v4-outline-04':'选框重采补录'};
-        progress.replaceChildren(h('p',{},`已发布 · ${q.new_episodes}/${total('target')} 条通过 · 新增 ${q.new_rows} 行 · 回放 ${q.replay_rows} 行 · 合计 ${q.rows} 行`),
-          table([{label:'来源',key:'name'}, {label:'合格轨迹',key:'episodes',num:true}, {label:'训练行',key:'rows',num:true}],
-            Object.entries(q.parents).map(([key, value])=>({name:labels[key] || `回放 · ${key}`,...value}))),
-          h('p',{class:'hint'},`新增：超过 16 步 ${q.new_long_episodes} 条 · 满历史 ${q.new_full_history_rows} 行 · 恢复 ${q.new_labels.recovery || 0} 行`),
-          h('p',{},`${s.round.status} · `,h('a',{href:'#/data'},version), ' · ',
-            h('a',{href:`/api/v1/datasets/${encodeURIComponent(version)}/download`},'下载训练包'), ' · ',
-            h('a',{href:`#/evaluations/${s.round.source}`},'来源评测'),
-            s.round.run_id && h('a',{href:`#/runs/${s.round.run_id}`},' · 训练'),
-            s.round.eval_id && h('a',{href:`#/evaluations/${s.round.eval_id}`},' · 同场评测'),
-            s.round.decision && ` · ${s.round.decision.eligible?'符合晋级条件，待确认':s.round.decision.reasons.join('；')}`));
-        return;
+      state = s;
+      if (changed) {
+        ++sequence;
+        digest = null;
+        report.replaceChildren();
+        message.replaceChildren();
+        model.replaceChildren(h('option', {value:s.base}, s.base));
+        reference.textContent = s.reference;
+        const options = evaluations.filter(e => e.status === 'FINISHED' && e.runtime_backend === 'osworld' &&
+          e.task_set.length === 347 && e.max_steps === 50 && e.seeds?.length === 1 && e.seeds[0] === 0 &&
+          e.trials_per_task === 1 && e.temperature === 0 && e.step_budget === 'fixed' && e.model_versions.length === 2 &&
+          e.model_versions.includes(s.base) && e.model_versions.includes(s.reference) && (!s.source_run || e.run_id === s.source_run));
+        if (r) {
+          source.replaceChildren(h('option', {value:r.source}, options.find(e=>e.eval_id===r.source)?.name || r.source));
+          render(r.diagnosis);
+        } else {
+          source.replaceChildren(...(options.length ? options.map(e => h('option', {value:e.eval_id}, e.name || e.eval_id)) :
+            [h('option', {value:''}, '没有可用评测')]));
+          analyze();
+        }
+        history.hidden = !s.history.length;
+        if (!history.hidden) history.replaceChildren(h('summary', {}, `桌面历史轮次 · ${s.history.length}`),
+          table([{label:'轮次',key:'number'}, {label:'基座',key:'base'}, {label:'候选',key:'candidate'},
+            {label:'裁决',render:v=>v.adopted ? '已采纳' : '保留原基座'},
+            {label:'训练',render:v=>h('a',{href:`#/runs/${v.run_id}`},'查看训练')},
+            {label:'评测',render:v=>h('a',{href:`#/evaluations/${v.eval_id}`},'同场评测')}], s.history));
       }
-      progress.replaceChildren(h('p',{},`${s.running?'后台作业运行中':s.ready?'已满额':'未运行'} · ${total('accepted')}/${total('target')} 条通过 · ${total('rows')} 行 · ${total('inflight')} 条在途 · ${total('pending')} 条待审`),
-        table([{label:'批次',render:w=>waveLabel(w)},
-          {label:'合格 / 目标',render:w=>`${w.accepted} / ${w.target}`},
-          ...[['attempts','尝试'],['reviewed_preview','已导出轨迹'],['rows','训练行'],['long_episodes','超过 16 步'],['full_history_rows','满历史行'],['recovery','恢复行']]
-            .map(([key,label])=>({key,label,num:true})),
-          {label:'耗尽重试',render:w=>w.exhausted.join('、') || '无'}],s.waves),
-        h('div',{class:'hint'},'首批共 100 条目标，补录只填缺口，不重复计数。通过不等于正式发布；不与 AndroidWorld 共用晋级记录。'),
-        s.round ? h('p',{},`${s.round.status} · ${s.round.base} · `,h('a',{href:`#/evaluations/${s.round.source}`},'来源评测'),
-          s.round.run_id && h('a',{href:`#/runs/${s.round.run_id}`},' · 训练'),s.round.eval_id && h('a',{href:`#/evaluations/${s.round.eval_id}`},' · 同场评测'),
-          s.round.decision && ` · ${s.round.decision.eligible?'符合晋级条件，待确认':s.round.decision.reasons.join('；')}`) : null);
-    } catch (e) { progress.textContent = `桌面进度不可用：${e.message}`; }
+      title.textContent = r ? `OSWorld · 第 ${s.number} 轮` : 'OSWorld · 新建迭代';
+      roundType.textContent = 'V7 原生工具 · ' + (s.running ? '执行中' : s.paused ? '已暂停' : !r ? '当前基线'
+        : r.status === 'REVIEWED' ? '待采纳' : r.status === 'DIAGNOSED' && s.ready ? '质审完成' : STATUS[r.status]?.[1] || r.status);
+      const open = progress.querySelector('details')?.open;
+      progress.replaceChildren();
+      if (r) {
+        progress.append(desktopRsiProgress(s));
+        if (open) progress.querySelector('details').open = true;
+      }
+      if (s.last_error) progress.append(h('p',{class:'error-text'},s.last_error));
+      sync();
+      snapshot = json;
+    } catch (e) {
+      if (id !== request) return;
+      ++sequence;
+      snapshot = state = null;
+      source.disabled = true;
+      progress.replaceChildren(h('span', {class:'error-text'}, `无法读取 V7 状态：${e.message}`));
+      controls.replaceChildren();
+    }
   }
   return {panel,refresh};
 }
@@ -3086,7 +3211,7 @@ async function rsiPage() {
     api("/api/v1/catalog"), api("/api/v1/evaluations"), api("/api/v1/rsi/champion"), loadRecipes(), api(strategyPath).catch(() => null)]);
   const models = catalog.model_versions;
   const list = h("div", { class: "card", hidden: true });
-  const desktop = policies && Object.hasOwn(policies.defaults,'include_flaky') ? desktopRsiPanel(evaluations) : {panel:null,refresh:()=>null};
+  const desktop = desktopRsiPanel(evaluations);
   view.replaceChildren(pageHeading("SELF-IMPROVEMENT / 06", "RSI 迭代"), desktop.panel, rsiForm(models, evaluations, champion, recipes, catalog, policies),
     list);
   await poll(async () => {
@@ -3179,26 +3304,27 @@ function strategyPreview(plan) {
     h('div', {class: 'row'}, h('strong', {}, `${plan.targets.length} 道题需要补强`),
       h('span', {}, `计划录制 ${plan.planned} 条示范`)),
     h('div', {class: 'rsi-tiers'}, tiers),
-    h('p', {}, plan.config.same_state ? `同状态教师纠错已开启 · ${plan.targets.filter(t=>t.repeat_timeout).length} 道重复超时题优先。录制时需确认学生服务和历史共享。` : '仅录制普通教师与主动恢复示范，不调用学生。'),
+    rsiAuditEvidence(plan.audit),
+    h('p', {}, plan.config.same_state ? `同状态教师纠错已开启 · ${plan.targets.filter(t=>t.repeat_timeout).length} 道重复超时题优先。录制时需确认学生服务和历史共享。` : '仅录制原生教师示范；只处理自然出现的失败，不人为制造错误。'),
     plan.recipe_inputs ? autoRecipeSummary(plan.recipe_inputs) : null,
     h('details', {}, h('summary', {}, '查看题目、分级依据与回放数据'),
-      h('p', {}, plan.sources.length === 2 ? '两场评测中所有模型都没做对的题，按有无合格示范分为 P1 和 P0。其余为 P2。' : '缺少两场完整关联评测，按 P2 分配。',
+      h('p', {}, plan.sources.length === 2 ? '两场评测中所有模型都没做对的题，按有无合格示范分为 P1 和 P0。其余为 P2。' : '单场 V7 按 P2 分配，专项依据来自当前模型的已计分步骤。',
         plan.sources.map(s => [' ', h('a', {href:`#/evaluations/${s.eval_id}`}, fmt.short(s.eval_id))])),
       h('p', {}, `${plan.dataset} · ${plan.replay_tasks} 题，${plan.replay_episodes} 条可回放，已排除 ${plan.holdout} 条留出轨迹。`),
       h('p', {}, `记忆模板：${plan.memory_profile || '常规'} · 旧版协议标记：${plan.eval_memory_compat || '无'}。实际入集量以质检为准。`),
       table([{label:'优先级', key:'priority'}, {label:'题型',key:'task'}, {label:'合格回放',key:'replay_count',num:true},
-        {label:'计划示范',key:'seeds',num:true}, {label:'环境',render:t=>runtimeLabel(t.runtime_backend)}], plan.targets)));
+        {label:'专项方向',render:t=>practiceNames(t.focus)}, {label:'计划示范',key:'seeds',num:true}, {label:'环境',render:t=>runtimeLabel(t.runtime_backend)}], plan.targets)));
 }
 
 function rsiRecipeChoices(recipes, model) {
-  const memory = model?.metrics?.output_format === 'thought-memory-action-v2';
-  return recipes.filter(r => rsiCompatible(r.config) && r.config.sft_plan?.correction_weight == null
-    && (!memory || r.config.output_format === 'thought-memory-action-v2'));
+  if (model?.metrics?.output_format !== 'android-tool-v7') return [];
+  return recipes.filter(r => rsiCompatible(r.config) && r.config.sft_plan?.correction_weight == null);
 }
 
 function rsiForm(models, evaluations, champion, recipes, catalog, policies) {
   if (!policies) return h('div', {class:'card'}, '暂时无法读取策略，请刷新重试。已有轮次仍可查看。');
-  const formal = fullWeightModels(models);
+  const formal = fullWeightModels(models).filter(m => m.metrics?.output_format === 'android-tool-v7' && m.metrics?.tool_revision === 'decision-v1');
+  if (!formal.length) return h('div', {class:'card'}, '暂无可用的 Android V7 合并权重');
   const base = h('select', {}, formal.map(m => h('option', {value:m.version}, modelLabel(m))));
   if (formal.some(m => m.version === champion.version)) base.value = champion.version;
   const evalSelect = h('select'), roundType = h('span', {class:'badge'});
@@ -3225,9 +3351,7 @@ function rsiForm(models, evaluations, champion, recipes, catalog, policies) {
     settingsGroup('教师与重试', ...['primary','fallback','attempts_per_seed','failed_seeds','workers','emulator_workers'].map(setting)),
     settingsGroup('回放与新增样本', ...['replay_fraction','protected_rows_per_new_row','max_new_rows_per_task','correction_weight'].map(setting)),
     hasFlaky && h('label', {class:'row'}, flaky, '同时补录完整判分 1/4、2/4 的低稳定操作题（默认关闭）'),
-    h('label', {class:'row'}, memory, '重建记忆视图（仅 structured-v3）'),
-    h('label', {class:'row'}, sameState, '同状态教师纠错（录制时可按需部署 H800）'),
-    h('p', {class:'hint'}, '约一半直接名额尝试纠错，重复超时题先尝试。教师会收到截图、学生提议和历史。'));
+    h('p', {class:'hint'}, '仅使用 V7 原生录制与已审核回放；不转换旧标签，不重建记忆。'));
   const result = h('div'), message = h('div', {role:'status'});
   const patchRecorder = () => formal.find(m => m.version === base.value)?.metrics?.memory_profile === 'structured-v4-patch';
   const version = select => {
@@ -3251,7 +3375,7 @@ function rsiForm(models, evaluations, champion, recipes, catalog, policies) {
         recipe.value = recipeLabel(saved);
         missing = editor.open = false;
         changed();
-      }, model?.metrics?.output_format === 'thought-memory-action-v2');
+      }, model?.metrics?.output_format === 'android-tool-v7');
       editor.addEventListener('toggle', sync);
       editor.addEventListener('recipe-settled', sync);
       editorHost.append(editor);
@@ -3321,8 +3445,8 @@ function rsiForm(models, evaluations, champion, recipes, catalog, policies) {
     }
     sameState.disabled = memory.disabled = patch;
     roundType.textContent = (base.value === champion.version ? '当前基线' : '实验轮 · 不替换基线') +
-      (patch ? ' · 原生 Patch 仅教师示范，不重建记忆' : '');
-    const usable = evaluations.filter(e => e.model_versions.includes(base.value) && e.status === 'FINISHED' && e.step_budget === 'official'
+      (patch ? ' · V7 原生教师示范，不重建记忆' : '');
+    const usable = evaluations.filter(e => e.model_versions.length === 2 && e.model_versions.includes(base.value) && e.status === 'FINISHED' && e.step_budget === 'official'
       && e.temperature === 0 && e.trials_per_task === policies.gate.eval_trials && e.task_set.every(t => t.task_type === 'android_world'));
     evalSelect.replaceChildren(...(usable.length ? usable.map(e => h('option', {value:e.eval_id}, e.name || fmt.short(e.eval_id))) : [h('option', {value:''}, '没有可用评测')]));
   }
@@ -3380,9 +3504,7 @@ function rsiForm(models, evaluations, champion, recipes, catalog, policies) {
     h('details', {class:'strategy-settings'}, h('summary', {}, '验收规则（只读）'),
       h('p', {}, `${policies.policy_version} · ${policies.task_count} 题 × ${policies.gate.eval_trials} 次。${gateText(policies.gate)}`)),
     h('div', {class:'row strategy-actions'}, name, save, reset));
-  const root = h('div', {class:'card rsi-setup'},
-    h('div', {class:'row'}, h('strong', {}, 'AndroidWorld · 新建迭代'), roundType),
-    h('section', {class:'settings-group'}, h('div', {class:'form'}, field('基座模型', base), field('诊断用评测', evalSelect))),
+  const root = rsiSetupCard(h('strong', {}, 'AndroidWorld · 新建迭代'), roundType, base, evalSelect,
     result, advanced, message, h('div', {class:'row rsi-next'}, submit, preview, next));
   for (const group of [advanced, training]) group.addEventListener('toggle', () => {
     if (!group.open && editor?.open) editor.open = false;
@@ -3584,13 +3706,15 @@ function rsiReview(r, actions) {
     const recovery = h('input', {type:'number', min:0, max:Math.min(2,t.seeds - 1), value:t.recovery_count, required:true,
       oninput:() => { t.recovery_count = recovery.valueAsNumber; sync(); }});
     const skill = h('textarea', {rows:2, maxLength:300, value:t.recovery_skill || '', oninput:() => { t.recovery_skill = skill.value; sync(); }});
-    const more = h('details', {}, h('summary', {}, '诊断依据与恢复示范'),
+    const more = h('details', {}, h('summary', {}, '诊断依据与录制方法'),
+      rsiAuditEvidence(t.audit),
+      t.skills?.length ? h('p', {}, `视觉复审建议：${practiceNames(t.skills)}`) : null,
       h('p', {}, [runtimeLabel(t.runtime_backend), `合格回放 ${t.replay_count ?? '–'} 条`, RSI_BUCKETS[t.bucket],
         rsiScore(t.base_ok,t.base_n,t.base_timeout,t.base_invalid_output)].join(' · ')),
       h('p', {}, `同画面连续重复 ≥3 次：${t.stuck_trials ?? '–'} 次试验 · 结束未通过：${t.failed_stops ?? '–'} 次${t.quota_source ? ' · 已按诊断分配恢复示范，可手动调整' : ''}`),
       h('p', {}, [t.gap_by, t.evidence, ...(t.gap_from || [])].filter(Boolean).join(' · ') || '暂无诊断依据'),
       t.rules ? h('p', {}, `教师规则（修改技能后重新生成）：${t.rules}`) : null,
-      h('div', {class:'form'}, field('其中恢复示范数', recovery, '至少保留一条直接示范'), field('恢复技能', skill, '录制恢复示范时请写清误操作、可见症状和纠正方法。')));
+      t.audit ? h('p', {class:'hint'}, 'V7 不设置人为恢复配额，录制端只接收通用方法。') : h('div', {class:'form'}, field('其中恢复示范数', recovery, '至少保留一条直接示范'), field('恢复技能', skill, '录制恢复示范时请写清误操作、可见症状和纠正方法。')));
     const card = h('div', {class:'rsi-review-item'}, h('div', {class:'row'}, t.priority && h('span', {class:'badge'}, t.priority),
       h('strong', {}, t.task), r.diagnosis?.same_state && t.repeat_timeout ? h('span', {class:'badge'}, '重复超时 · 优先纠错') : null,
       h('span', {class:'spacer'}), quota), gap, more);
@@ -3666,6 +3790,7 @@ function rsiTargets(r, open) {
     { label: "基座成绩", num: true, render: t => `${t.base_ok}/${t.base_n}`,
       detail: t => rsiScore(t.base_ok, t.base_n, t.base_timeout, t.base_invalid_output) },
     { label: "待补强技能", key: "gap" },
+    ...(r.diagnosis?.audit ? [{ label: "专项方向", render: t => practiceNames(t.focus) }] : []),
     { label: "依据", render: t => [t.gap_by, t.evidence].filter(Boolean).join("：") || t.gap_from?.[0],
       detail: t => [t.gap_by, t.evidence, ...(t.gap_from || [])].filter(Boolean).join("\n") },
     { label: "给教师的规则", render: t => t.rules && t.rules_for === (t.gap || "").trim()

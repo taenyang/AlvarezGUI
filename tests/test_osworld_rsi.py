@@ -7,7 +7,7 @@ import pytest
 from alvarezgui import osworld_rsi as desktop, rsi_signals as signals, rsi, osworld_quality as qc
 from alvarezgui.console_store import EvaluationRequest
 from alvarezgui.registry import TrainingRunRequest
-from scripts import osworld_rsi as controller, osworld_v5_plan as planner
+from scripts import osworld_rsi as controller
 
 
 def test_screen_aware_repeat_ignores_notes_not_ui_changes():
@@ -60,27 +60,6 @@ def test_desktop_diagnosis_separates_recovery_and_feasibility():
     assert d["incomplete_evidence"] == 1
 
 
-def test_v5_brief_and_increment_coverage(tmp_path):
-    plan = planner.brief()
-    assert plan["status"] == "design_only" and (plan["target"], plan["skills"]) == (100, 46)
-    assert {g["group"]: g["target"] for g in plan["groups"]}["recovery"] == 25
-    steps = [dict(id=str(i), episode_id=str(i), step_id=0, action=dict(type="tap")) for i in range(2)]
-    samples = [dict(step_uid=str(i), role=role, skills=["calc", "sort", "tap"], review="recovery")
-               for i, role in enumerate(["replay", "new_demo"])]
-    hashes = {}
-    for name, rows in [("steps.jsonl", steps), ("sampling.jsonl", samples)]:
-        raw = "\n".join(map(json.dumps, rows)).encode()
-        hashes[name] = qc.sha(raw)
-        (tmp_path / name).write_bytes(raw)
-    desktop.save(tmp_path / "manifest.json", dict(dataset_version=qc.V4, sha256=hashes))
-    mix = planner.training_mix(tmp_path)
-    assert mix["episodes"] == mix["rows"] == 1 and mix["actions"] == {"tap": 1}
-    assert mix["review_labels"] == {"recovery": 1} and "scroll" in mix["absent_actions"]
-    (tmp_path / "sampling.jsonl").write_bytes(b"")
-    with pytest.raises(ValueError, match="changed V4 metadata"):
-        planner.training_mix(tmp_path)
-
-
 def test_recovery_requires_evidence_and_reserves_clean():
     t = dict(
         seeds=3,
@@ -131,28 +110,30 @@ def test_flaky_opt_in_and_stop_counts():
     )[1]
 
 
-def test_desktop_status_counts_only_real_inflight(tmp_path):
+def test_desktop_status_requires_real_recorded_episodes(tmp_path):
     s = desktop.status(tmp_path)
-    assert not s["ready"] and not s["running"]
-    for name, _, target in desktop.WAVES.values():
-        d = tmp_path / name
-        desktop.save(d / "progress.json", dict(complete=True, accepted=target))
-    assert desktop.status(tmp_path)["ready"]
-    desktop.save(d / "recording/attempt-x/case.json", {})
-    with (d / "lock").open("w") as f:
+    assert not s['ready'] and not s['running'] and s['base'] == desktop.BASE
+    root = desktop.work(tmp_path)
+    state = dict(status='DIAGNOSED', base=desktop.BASE, policy=desktop.POLICY, selected=['a','b'],
+                 progress={'a':{'status':'accepted', 'rows': 5}, 'b':{'status':'gap'}})
+    desktop.save(root / 'round.json', state)
+    assert desktop.status(tmp_path)['ready'] and desktop.status(tmp_path)['gaps'] == ['b']
+    with (root / 'lock').open('w') as f:
         fcntl.flock(f, fcntl.LOCK_EX)
-        assert not desktop.status(tmp_path)["ready"] and desktop.status(tmp_path)["running"]
-    assert not desktop.status(tmp_path)["running"]
+        assert not desktop.status(tmp_path)['ready'] and desktop.status(tmp_path)['running']
+    (root/'STOP').touch()
+    assert not desktop.status(tmp_path)['ready'] and desktop.status(tmp_path)['paused']
 
 
 def test_requests_separate_training_and_reference_pair(tmp_path):
-    state = dict(base="base", candidate="candidate", run_id="run")
+    state = dict(base=desktop.BASE, candidate="candidate", run_id="run", dataset="v7-native-desktop-rsi-demo")
     train = controller.request("train", state)
     assert TrainingRunRequest.model_validate(train).config.eval_trials == 0
+    assert train["config"]["output_format"] == desktop.nt.DESKTOP and train["base_model"] == desktop.BASE
     request = EvaluationRequest.model_validate(controller.request("evaluate", state))
-    assert request.model_versions == ["base", "candidate"] and request.max_steps == 50
+    assert request.model_versions == [desktop.BASE, "candidate"] and request.max_steps == 50
     assert request.seed == 0 and request.trials_per_task == 1 and request.temperature == 0
-    assert request.step_budget == "fixed" and request.output_format == qc.FORMAT and len(request.tasks) == 347
+    assert request.step_budget == "fixed" and request.output_format == desktop.nt.DESKTOP and len(request.tasks) == 347
     with pytest.raises(ValueError, match="preflight"):
         controller.preflight(tmp_path, "train", train)
 
@@ -180,17 +161,17 @@ def test_grading_uses_last_scored_slot_and_isolated_diagnostics(monkeypatch):
     monkeypatch.setattr(desktop.ow, "instruction", lambda *a, **k: "example")
     monkeypatch.setattr(desktop.ow, "load_task", lambda *a: {"evaluator": {"func": "exact_match"}})
     spec = dict(
-        model_versions=["v"],
+        model_versions=[desktop.BASE, desktop.REFERENCE],
         seeds=[0],
         trials_per_task=1,
         temperature=0,
         step_budget="fixed",
-        output_format=qc.FORMAT,
+        output_format=desktop.nt.DESKTOP,
         task_set=tasks,
         max_steps=50,
     )
     item = dict(
-        version="v",
+        version=desktop.BASE,
         status="FAILED",
         runtime_backend="osworld",
         actual_runtime_backend="osworld",
@@ -211,9 +192,16 @@ def test_grading_uses_last_scored_slot_and_isolated_diagnostics(monkeypatch):
     def query(sql, params):
         if "FROM evaluations" in sql:
             return SimpleNamespace(fetchone=lambda: spec)
+        if 'LEFT JOIN steps' in sql:
+            return SimpleNamespace(fetchall=lambda: [dict(episode_id=eid, current_step=50, version=v,
+                policy_version=v, fmt=desktop.nt.DESKTOP, step_id=i, action='enter', invalid=None,
+                audit=dict(revision='audit-v2', checks=dict(tool=True, arguments=True, memory=True, decision=True),
+                           warnings=[], rejection=None, truncated=False), failure=None, outcome='unknown',
+                unfinished=False) for eid,v in [('e', desktop.BASE),('other', desktop.REFERENCE)] for i in range(50)])
         if "FROM tasks" in sql:
             return SimpleNamespace(
-                fetchall=lambda: [item, dict(item, episode_id="retry", result={"error": "gateway"})]
+                fetchall=lambda: [item, dict(item, episode_id="retry", result={"error": "gateway"}),
+                                  dict(item, version=desktop.REFERENCE, episode_id="other")]
             )
         return SimpleNamespace(
             fetchall=lambda: [
@@ -222,42 +210,21 @@ def test_grading_uses_last_scored_slot_and_isolated_diagnostics(monkeypatch):
         )
 
     db.execute.side_effect = query
-    result = desktop.diagnose(desktop.trials(db, "eval", None), "v")
+    monkeypatch.setattr(desktop, "check_native_evidence", lambda *a: None)
+    result = desktop.diagnose(desktop.trials(db, "eval", None), desktop.BASE)
     assert result["counts"] == {"timeout": 1} and result["stuck"] == 1
     assert "example" not in str(result) and image not in str(result)
+    spec['model_versions'].append('legacy')
+    with pytest.raises(ValueError, match='双模型'):
+        desktop.trials(db, 'eval', None)
+    spec['model_versions'].pop()
+    spec['output_format'] = qc.FORMAT
+    with pytest.raises(ValueError, match='50 步'):
+        desktop.trials(db, 'eval', None)
+    spec['output_format'] = None
     item["instruction"] = "different"
     with pytest.raises(ValueError, match="题面"):
         desktop.trials(db, "eval", None)
     spec["trials_per_task"] = 2
     with pytest.raises(ValueError, match="单次"):
         desktop.trials(db, "eval", None)
-
-
-def test_resume_prevents_collision_and_never_promotes_automatically():
-    wave = dict(stopped=False, missing={"office": 1}, exhausted=[])
-    data = dict(running=True, ready=False, waves=[wave])
-    state = dict(status="DIAGNOSED")
-    assert controller.next_stage(state, data) is None
-    data["running"] = False
-    assert controller.next_stage(state, data) == "record"
-    wave["exhausted"] = ["office"]
-    assert controller.next_stage(state, data) is None
-    data["ready"] = True
-    assert controller.next_stage(state, data) == "publish"
-    for stage, after in [
-        ("BUILT", "train"),
-        ("SUBMITTED", "evaluate"),
-        ("EVALUATING", "verdict"),
-        ("REVIEWED", None),
-        ("PROMOTED", None),
-    ]:
-        assert controller.next_stage(dict(status=stage), data) == after
-
-
-def test_desktop_stage_isolation(tmp_path):
-    with pytest.raises(ValueError, match="incomplete"):
-        controller.assemble(tmp_path, tmp_path / "work", False)
-    with pytest.raises(ValueError, match="unknown desktop release"):
-        qc.verify_release("osworld-teacher-v4-preview", tmp_path)
-    assert qc.guarded(desktop.RELEASE)
-    assert desktop.RELEASE in qc.RELEASES

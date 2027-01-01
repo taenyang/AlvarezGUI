@@ -179,12 +179,20 @@ def apply(memory: dict, update: dict, *, profile: str | None = None, fmt=None) -
 
 def check_tokens(memory: dict, tokenizer, completion: str | None = None, *, output_format=None) -> None:
     """Use the exact checkpoint vocabulary, both fast Tokenizer and HF wrappers."""
-    for text, limit, field in ((encode(memory), MEMORY_TOKENS, 'memory'),
-                               (completion, tr.OUTPUT_TOKENS if output_format in nt.VISUAL else OUTPUT_TOKENS, 'completion')):
-        if text is not None:
-            tokens = tokenizer.encode(text, add_special_tokens=False)
-            if len(getattr(tokens, 'ids', tokens)) > limit:
-                raise ValueError(f'{field} exceeds {limit} tokens')
+    _check_length(encode(memory), tokenizer, MEMORY_TOKENS, 'memory')
+    if completion is not None:
+        check_completion(completion, tokenizer, output_format)
+
+
+def check_completion(text, tokenizer, output_format):
+    limit = tr.OUTPUT_TOKENS if output_format in nt.VISUAL else OUTPUT_TOKENS
+    _check_length(text, tokenizer, limit, 'completion')
+
+
+def _check_length(text, tokenizer, limit, field):
+    tokens = tokenizer.encode(text, add_special_tokens=False)
+    if len(getattr(tokens, 'ids', tokens)) > limit:
+        raise ValueError(f'{field} exceeds {limit} tokens')
 
 
 def rendered(memory: dict) -> str:

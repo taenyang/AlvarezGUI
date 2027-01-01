@@ -1,14 +1,44 @@
 {
-  "version": "teacher-data-policy-v24",
-  "stage_versions": {"record": 12, "assemble": 22, "gate3": 12, "planning": 11},
+  "version": "teacher-data-policy-v26",
+  "stage_versions": {"record": 14, "assemble": 24, "gate3": 12, "planning": 13},
   "visual_review": {"teacher": "gpt-6.3-astra"},
-  "initial_champion": "sft-qwen36-v41-patch-home-open-app-final-merged",
+  "initial_champion": "sft-qwen36-v7-android-1230-final-merged",
+  "reference_model": "qwen3.6-35b-a3b",
+  "reserved_holdout": [
+    "ExpenseAddMultipleFromGallery:3",
+    "ExpenseAddMultipleFromMarkor:401",
+    "ExpenseAddSingle:2",
+    "ExpenseDeleteDuplicates2:401",
+    "ExpenseDeleteMultiple2:2",
+    "MarkorDeleteNewestNote:103",
+    "MarkorMergeNotes:403",
+    "MarkorTranscribeReceipt:3",
+    "NotesTodoItemCount:1",
+    "RecipeDeleteMultipleRecipes:4",
+    "RecipeDeleteMultipleRecipesWithConstraint:1148",
+    "RetroCreatePlaylist:403",
+    "RetroSavePlaylist:3",
+    "SimpleCalendarAddOneEvent:702",
+    "SimpleCalendarAddOneEventInTwoWeeks:702",
+    "SimpleCalendarAddOneEventRelativeDay:702",
+    "SimpleCalendarAddOneEventTomorrow:702",
+    "SimpleCalendarAddRepeatingEvent:702",
+    "SimpleCalendarDeleteEventsOnRelativeDay:403",
+    "SimpleSmsSendReceivedAddress:551",
+    "TasksCompletedTasksForDate:702",
+    "TasksDueNextWeek:702",
+    "TasksDueOnDate:702",
+    "TasksHighPriorityTasks:702",
+    "TasksHighPriorityTasksDueOnDate:702",
+    "TasksIncompleteTasksOnDate:702",
+    "VlcCreateTwoPlaylists:401"
+  ],
   "stages": [
     {
       "key": "record",
       "thresholds": {"min_variants": 2, "attempts_per_seed": 2, "failed_seeds": 3, "seed_preview": 64, "over_budget_stop": 2},
       "title": "录制",
-      "owner": "scripts/teacher_bench.py"
+      "owner": "scripts/record_v7_native.py"
     },
     {
       "key": "gate1",
@@ -34,7 +64,7 @@
         "correction_weight": 2,
         "learning_rate": 2e-05,
         "epochs": 1,
-        "trusted_replay_roots": ["teacher-v8-thought"],
+        "trusted_replay_roots": [],
         "replay_excluded_seeds": "200, 1500-1599",
         "max_budget_ratio": 1.0
       }

@@ -4,19 +4,9 @@ from scripts import osworld_ablation as a
 from alvarezgui import osworld_v5_rsi as v5, osworld_rsi as ow
 
 
-def test_ablation_is_not_a_forced_protocol_or_a_promotion():
-    plan = a.design({'training_base': 'common-v3'})
-    assert plan['preview'] and len(plan['contrasts']) == 3
-    evaluation = plan['evaluation_template']
-    assert evaluation['output_format'] is None and len(evaluation['tasks']) == 347
-    assert evaluation['max_steps'] == 50 and evaluation['temperature'] == evaluation['seed'] == 0
-    assert len(set(evaluation['model_versions'])) == 4
-    recipes = plan['training_templates']
-    assert [w['dataset_version'] for w in recipes] == list(a.ARMS)
-    assert [w['config']['output_format'] for w in recipes] == [a.qc.FORMAT] + [a.wm.DESKTOP_FORMAT]*3
-    assert {w['base_model'] for w in recipes} == {'common-v3'}
-    assert len({a.qc.digest({k: v for k,v in w['config'].items() if k not in ('model_name','output_format')})
-                for w in recipes}) == 1
+def test_legacy_ablation_cannot_use_native_desktop_controller():
+    with pytest.raises(ValueError, match='V7 training lineage'):
+        a.design({'training_base': 'common-v3'})
 
 
 def test_three_paired_contrasts_require_full_evidence(monkeypatch):

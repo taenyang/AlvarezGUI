@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from alvarezgui import transition as tr, native_tools as nt
 from alvarezgui.config import LEGACY_EMULATOR, RuntimeBackend
+from alvarezgui.node_agent import osworld_v2_tasks as v21
 from alvarezgui.policy_output import MAX_HISTORY
 
 CANCELLABLE_STATUSES = ("QUEUED", "ALLOCATING", "RUNNING_ENV", "WAITING_MODEL")
@@ -80,6 +81,11 @@ class TaskStore:
     ) -> tuple[dict[str, Any], bool]:
         """Create a task; ``links`` ties internal rollouts and eval trials to their parent."""
         links = links or {}
+        if request.app_image.startswith(v21.PREFIX) and not (
+            links.get('eval_id') and request.task_type == request.runtime_backend == 'osworld'
+            and request.app_image in v21.IMAGES
+        ):
+            raise TaskStateConflictError('OSWorld V2.1 requires a dedicated evaluation')
         if set(links) - set(TASK_LINK_FIELDS):
             raise ValueError("unknown task link field")
         if links.get('run_id') is not None and links.get('eval_id') is not None:
@@ -210,6 +216,10 @@ class TaskStore:
         if runtime_backend is not None:
             query += " AND t.runtime_backend = %s"
             params = (runtime_backend,)
+        # Even a scheduler without capacity routing must never leak V2 to a V1 stream.
+        if allowed_images is None and runtime_backend in (None, 'osworld'):
+            query += " AND NOT (t.task_type = 'osworld' AND starts_with(t.app_image, %s))"
+            params += (v21.PREFIX,)
         if allowed_images is not None or excluded_images is not None:
             if runtime_backend != 'osworld':
                 raise ValueError('image filtering is only supported for OSWorld')
@@ -308,7 +318,7 @@ class TaskStore:
     def get_dispatch(self, task_id: str, episode_id: str | None = None) -> dict[str, Any] | None:
         query = """
             SELECT t.task_id, e.episode_id, t.status, e.status AS episode_status,
-                   t.sandbox_id, t.runtime_backend, t.task_type, t.eval_id
+                   t.sandbox_id, t.runtime_backend, t.task_type, t.eval_id, t.app_image
             FROM tasks AS t
             JOIN episodes AS e ON e.task_id = t.task_id
             WHERE t.task_id = %s
@@ -432,7 +442,7 @@ class TaskStore:
         return history[-limit:]
 
     def transition_history(
-        self, episode_id: str, current_step: int, output_format: str,
+        self, episode_id: str, current_step: int, output_format: str, phase_start: int = 0,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """V6 sees only committed predictions, executed actions and their pre-action images.
 
@@ -441,9 +451,11 @@ class TaskStore:
         """
         if output_format not in nt.VISUAL or type(current_step) is not int or current_step < 0:
             raise ValueError('invalid V6 history request')
-        if current_step == 0:
+        if not 0 <= phase_start <= current_step:
+            raise ValueError('invalid phase start')
+        if current_step == phase_start:
             return [], []
-        start = max(0, current_step - MAX_HISTORY)
+        start = max(phase_start, current_step - MAX_HISTORY)
         with self.connection.transaction():
             rows = self.connection.execute(
                 """SELECT step_id, action, observation->>'image_uri' AS image_uri,
@@ -463,7 +475,8 @@ class TaskStore:
                 raise TaskStateConflictError('invalid V6 episode history')
             action = dict(row['action'])
             action.pop('foreground', None)
-            action['transition'] = tr.validate(row['transition'], first=step_id == 0)
+            action['transition'] = tr.validate(row['transition'], first=step_id == phase_start,
+                                               warnings=[] if output_format in nt.SPACES else None)
             history.append(action)
             if step_id >= current_step - tr.FRAMES:
                 if not isinstance(row['image_uri'], str) or not row['image_uri'].strip():
@@ -595,27 +608,34 @@ class TaskStore:
                 """
             ).fetchall()
             for row in rows:
-                self.connection.execute(
+                # V2.1 cannot restore the guest, phase or dialogue. Preserve the lost
+                # attempt and let retry_errored_trials allocate a new episode and budget.
+                updated = self.connection.execute(
                     """
                     UPDATE tasks
-                    SET status = 'QUEUED', sandbox_id = NULL,
-                        updated_at = CURRENT_TIMESTAMP
+                    SET status = CASE WHEN runtime_backend = 'osworld' AND eval_id IS NOT NULL
+                                           AND starts_with(app_image, %s)
+                                      THEN 'FAILED' ELSE 'QUEUED' END,
+                        sandbox_id = NULL, updated_at = CURRENT_TIMESTAMP
                     WHERE task_id = %s
                       AND runtime_backend IN ('firecracker', 'docker', 'emulator', 'osworld')
                       AND status IN ('ALLOCATING', 'RUNNING_ENV', 'WAITING_MODEL')
+                    RETURNING status
                     """,
-                    (row["task_id"],),
-                )
+                    (v21.PREFIX, row["task_id"]),
+                ).fetchone()
+                if updated is None:
+                    continue
                 self.connection.execute(
                     """
-                    UPDATE episodes AS e
-                    SET status = 'QUEUED', updated_at = CURRENT_TIMESTAMP
-                    FROM tasks AS t
-                    WHERE e.task_id = t.task_id AND e.task_id = %s AND e.episode_id = %s
-                      AND t.runtime_backend IN ('firecracker', 'docker', 'emulator', 'osworld')
-                      AND e.status IN ('ALLOCATING', 'RUNNING_ENV', 'WAITING_MODEL')
+                    UPDATE episodes
+                    SET status = %s, updated_at = CURRENT_TIMESTAMP,
+                        result = CASE WHEN %s THEN jsonb_build_object('error', 'OSWorld V2.1 sandbox lease expired')
+                                      ELSE result END
+                    WHERE task_id = %s AND episode_id = %s
+                      AND status IN ('ALLOCATING', 'RUNNING_ENV', 'WAITING_MODEL')
                     """,
-                    (row["task_id"], row["episode_id"]),
+                    (updated['status'], updated['status'] == 'FAILED', row["task_id"], row["episode_id"]),
                 )
             return len(rows)
 

@@ -19,6 +19,11 @@ class Action(BaseModel):
     type: str
 
 
+class AskUserAction(Action):
+    type: Literal['ask_user'] = 'ask_user'
+    question: str = Field(min_length=1, max_length=2000, pattern=r'(?s).*\S.*')
+
+
 class TapAction(Action):
     type: Literal["tap"] = "tap"
     x: int = Field(ge=0, lt=COORDINATE_SCALE)
@@ -143,13 +148,16 @@ DESKTOP_ACTIONS: dict[str, type[Action]] = {
 ACTION_SPACES: dict[str, dict[str, type[Action]]] = {"android": ANDROID_ACTIONS, "desktop": DESKTOP_ACTIONS}
 
 
-def validate_action(value: Any, space: str = "android", *, allow_open_app: bool = False) -> dict[str, Any]:
+def validate_action(value: Any, space: str = "android", *, allow_open_app: bool = False,
+                    allow_ask_user: bool = False) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("action must be an object")
     action_type = value.get("type")
     model = ACTION_SPACES[space].get(action_type)
     if allow_open_app and space == "android" and action_type == "open_app":
         model = OpenAppAction
+    if allow_ask_user and space == 'desktop' and action_type == 'ask_user':
+        model = AskUserAction
     if model is None:
         raise ValueError(f"unsupported {space} action type: {action_type!r}")
     try:

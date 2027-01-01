@@ -25,6 +25,7 @@ from alvarezgui import working_memory as wm, transition as tr, native_tools as n
 from alvarezgui.policy_output import (FORMAT_ACTION_SPACES, MAX_HISTORY, MAX_TOKENS, OUTPUT_FORMATS, THOUGHT_FORMATS,
                                       format_for, history_steps, parse_policy_output,
                                       policy_history_outcomes, policy_instruction, recent)
+from alvarezgui.v7_audit import DecisionAudit
 from alvarezgui.model import (
     InferenceRequest,
     InferenceResponse,
@@ -157,30 +158,50 @@ def serving_input(request: InferenceRequest, fmt: str, *, evaluation: bool, hist
     prompt = policy_instruction(
         request.instruction, fmt, recent(request.history, history_steps), None if evaluation else request.hint,
         history_outcomes=history_outcomes, memory=request.memory, memory_profile=memory_profile,
-        allow_open_app=request.allow_open_app,
+        allow_open_app=request.allow_open_app, allow_ask_user=request.allow_ask_user and fmt == nt.DESKTOP,
     )
     return prompt, budget
 
 
 def parse_served_action(raw: str, fmt: str, request: InferenceRequest, profile: str | None,
-                        tokenizer: Any, *, evaluation: bool = False) -> tuple[dict, bool]:
+                        tokenizer: Any, *, evaluation: bool = False,
+                        audit: DecisionAudit | None = None) -> tuple[dict, bool]:
     """Keep the original completion for auditing and the token limit. Never repair actions."""
+    if evaluation and fmt in nt.SPACES:
+        audit = audit or DecisionAudit()
+    else:
+        audit = None
     if evaluation or fmt in nt.SPACES:
         # Parse the entire response, including duplicate keys and any leading prose.
-        action = parse_policy_output(raw, fmt, memory_profile=profile, allow_open_app=request.allow_open_app)
+        action = parse_policy_output(raw, fmt, memory_profile=profile, audit=audit, allow_open_app=request.allow_open_app,
+                                     allow_ask_user=request.allow_ask_user and fmt == nt.DESKTOP)
     else:
         action = _parse_action(raw, fmt, memory_profile=profile, allow_open_app=getattr(request, 'allow_open_app', False))
     if fmt not in wm.FORMATS:
         return action, False
     if fmt in nt.VISUAL:
-        tr.validate(action['transition'], first=not request.history)
+        if audit:
+            audit.start('decision')
+        tr.validate(action['transition'], first=not request.history, warnings=[] if audit else None)
+        if audit:
+            audit.start('memory')
     # Keep the wire text and sampled tokens untouched; consumers only see validated operations.
     update = action['memory_update']
     delta = wm.decode_update(request.memory, update, profile, fmt=fmt)
     after = wm.apply(request.memory, delta, profile=profile, fmt=fmt)
-    if fmt in nt.SPACES:
-        nt.check_finish(action, fmt, request.instruction, after)
-    wm.check_tokens(after, tokenizer, raw, output_format=fmt)
+    if audit:
+        wm.check_tokens(after, tokenizer)
+        audit.passed()
+        if action['type'] in nt.TERMINAL:
+            audit.start('terminal')
+            nt.check_finish(action, fmt, request.instruction, after)
+            audit.passed()
+        audit.start('budget')
+        wm.check_completion(raw, tokenizer, fmt)
+    else:
+        if fmt in nt.SPACES:
+            nt.check_finish(action, fmt, request.instruction, after)
+        wm.check_tokens(after, tokenizer, raw, output_format=fmt)
     action['memory_update'] = delta
     return action, profile == wm.GATED and delta is not update
 
@@ -401,14 +422,16 @@ class PolicyModelService:
             request = request.model_copy(update={"max_tokens": budget})
             raw_output, entropy = self._generate(model, processor, messages, request)
         self.requests += 1
+        audit = DecisionAudit() if self.evaluation and output_format in nt.SPACES else None
         try:
             action, normalized = parse_served_action(raw_output, output_format, request, policy.get('memory_profile'),
-                                                     getattr(processor, 'tokenizer', None), evaluation=self.evaluation)
+                                                     getattr(processor, 'tokenizer', None), evaluation=self.evaluation, audit=audit)
         except (InvalidActionOutputError, ValueError, TypeError) as exc:
             self.rejected += 1
             raise InvalidActionOutputError(
                 f"invalid {output_format} output; raw_output_preview={raw_output[:160]!r}",
                 raw_output=raw_output[:16000], output_format=output_format,
+                v7_audit=audit.report(rejected=True) if audit else None,
             ) from exc
         latency_ms = max(0, round((time.monotonic() - started) * 1000))
         self.latencies.append(latency_ms)
@@ -417,6 +440,7 @@ class PolicyModelService:
             action=action,
             raw_output=raw_output,
             memory_normalized=normalized,
+            v7_audit=audit.report() if audit else None,
             model_version=request.model_version,
             latency_ms=latency_ms,
             output_format=output_format,
@@ -431,7 +455,7 @@ class PolicyModelService:
         fmt = self.policy_configs.get(request.model_version, {}).get('output_format')
         if fmt in nt.SPACES:
             nt.check_family(family)
-            template = {**template, 'tools': nt.definitions(fmt, request.allow_open_app, nt.needs_answer(fmt, request.instruction))}
+            template = {**template, 'tools': nt.definitions(fmt, request.allow_open_app, nt.needs_answer(fmt, request.instruction), request.allow_ask_user)}
         inputs = processor.apply_chat_template(
             messages,
             tokenize=True,
@@ -459,7 +483,7 @@ class PolicyModelService:
                                                           vocab_size=model.config.text_config.vocab_size)
                 policy['_grammar_compiler'] = xgr.GrammarCompiler(info)
             compiled = policy['_grammar_compiler'].compile_grammar(
-                grammar(fmt, request.allow_open_app, not request.history, nt.needs_answer(fmt, request.instruction)))
+                grammar(fmt, request.allow_open_app, not request.history, nt.needs_answer(fmt, request.instruction), request.allow_ask_user))
             generation_args['logits_processor'] = [LogitsProcessor(compiled)]
         if request.temperature > 0:
             generation_args["temperature"] = request.temperature
@@ -542,6 +566,7 @@ class _Handler(BaseHTTPRequestHandler):
         except InvalidActionOutputError as exc:
             self._reply(422, {"detail": str(exc), "raw_output": exc.raw_output,
                               "output_format": exc.output_format,
+                              **({"v7_audit": exc.v7_audit} if exc.v7_audit else {}),
                               **({'rollout_trace': exc.rollout_trace.model_dump()} if exc.rollout_trace else {})})
         except TimeoutError:
             self._reply(504, {"detail": "inference timeout"})

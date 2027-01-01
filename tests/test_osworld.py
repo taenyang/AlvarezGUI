@@ -909,8 +909,6 @@ class OsworldRuntimeTest(unittest.TestCase):
 
     def test_grading_proxy_does_not_change_setup_or_browser(self):
         proxy = 'http://example.test:8891'
-        with self.assertRaises(ValueError):
-            self.runtime(grading_proxy='http://user:secret@example.test:8891')
         runtime = self.runtime(grading_proxy=proxy)
         runtime.create('s')
         step = {'type': 'command', 'parameters': {'command': 'pip install pysrt', 'shell': True}}
@@ -929,9 +927,52 @@ class OsworldRuntimeTest(unittest.TestCase):
         cmd = ["pip", "install", "pygame"]
         runtime._apply_setup("s", [{"type": "command", "parameters": {"command": cmd}}])
         self.assertEqual(self.server.calls[-1][1]["command"], cmd)
-        for bad in ("http://user:secret@example.test:80", "http://example.test:80;true", "http://host:65536"):
-            with self.assertRaises(ValueError):
-                self.runtime(guest_proxy=bad)
+        for bad in ('http://user@example.test:80', 'http://:secret@example.test:80', 'http://u:@example.test:80',
+                    'http://u:bad%XY@example.test:80', 'https://u%3Aa:secret@host:80', 'http://u:p@ss@host:80',
+                    'http://u:p@host:80/path', 'http://u:p\n@host:80', 'http://example.test:80;true',
+                    'http://host:65536', 'http://host:0'):
+            for key in ('guest_proxy', 'grading_proxy'):
+                with self.assertRaises(ValueError) as ctx:
+                    self.runtime(**{key: bad})
+                self.assertNotIn(bad, str(ctx.exception))
+
+    def test_authenticated_proxy_scoped_to_guest_and_upstream(self):
+        guest = 'https://user:sample%40password@example.test:8893'
+        grading = 'http://grader:other%23password@example.test:8892'
+        runtime = self.runtime(guest_proxy=guest, desktop_proxy=True, grading_proxy=grading)
+        runtime.create('s')
+        self.server.replies['/execute'] = {'returncode': 0, 'output': '31001\n'}
+        runtime._configure_desktop_proxy('s')
+        self.assertEqual(self.server.calls[-1][1]['command'][-2:], ['127.0.0.1', '31001'])
+        env = Mock()
+        with mock.patch.object(runtime, '_environment', return_value=env):
+            for app in ('google-chrome', 'code'):
+                runtime._apply_setup('s', [{'type': 'launch', 'parameters': {'command': [app]}}])
+                args = env.setup_controller._launch_setup.call_args.kwargs['command']
+                self.assertEqual(args[1], '--proxy-server=http://127.0.0.1:31001')
+        step = {'type': 'command', 'parameters': {'command': 'pip install pysrt', 'shell': True}}
+        runtime._apply_setup('s', [step])
+        self.assertEqual(self.server.calls[-1][1]['command'], 'pip install --proxy http://127.0.0.1:31001 pysrt')
+        self.assertEqual(len(self.server.uploaded), 1)
+        self.server.replies['/execute']['output'] = '31002\n'
+        runtime._apply_setup('s', [step], initializing=False)
+        self.assertEqual(self.server.calls[-1][1]['command'], 'pip install --proxy http://127.0.0.1:31002 pysrt')
+        self.assertEqual(len(self.server.uploaded), 2)
+        for proxy in (guest, grading):
+            self.assertTrue(any(proxy.encode() in body for body in self.server.uploaded.values()))
+            self.assertNotIn(proxy.split('@')[0], repr((runtime.config, self.server.calls, runtime._docker.call_args)))
+        runtime.destroy('s')
+        self.assertFalse(runtime._proxy_endpoints)
+
+    def test_failed_proxy_start_never_falls_back_to_direct(self):
+        runtime = self.runtime(grading_proxy='https://user:secret@example.test:8893')
+        runtime.create('s')
+        self.server.replies['/execute'] = {'returncode': 0, 'output': '0;unsafe'}
+        step = {'type': 'command', 'parameters': {'command': ['pip', 'install', 'pysrt']}}
+        with self.assertRaisesRegex(RuntimeOperationError, 'guest proxy initialization failed'):
+            runtime._apply_setup('s', [step], initializing=False)
+        self.assertNotIn('/setup/execute', [path for path, _ in self.server.calls])
+        self.assertEqual(self.server.calls[-1][1]['command'][:2], ['rm', '-f'])
 
     def test_chrome_navigation_failure_is_not_a_model_miss(self) -> None:
         runtime = self.runtime()

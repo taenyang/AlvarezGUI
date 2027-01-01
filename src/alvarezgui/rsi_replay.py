@@ -314,6 +314,9 @@ def _clean_root(pool, directory, rows, qc):
 
 def load_pool(root: Path, base_name: str, base_rows: list[dict]) -> ReplayPool:
     """Only follow QC parent links. Never scan arbitrary runs, rolled-back branches or unrelated directories."""
+    from alvarezgui import rsi_native
+    if base_name == rsi_native.ROOT:
+        return rsi_native.load_native_pool(root, base_name, base_rows, rsi_native.ROOT_MANIFEST)
     pool = ReplayPool()
     name = base_name
     while True:

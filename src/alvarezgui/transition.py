@@ -33,13 +33,16 @@ RULES = (
 )
 
 
-def _label(s, limit):
-    if not isinstance(s, str) or not s.strip() or len(s) > limit or not s.isprintable():
+def _label(s, limit, field, warnings):
+    if not isinstance(s, str) or not s.strip() or not s.isprintable():
         raise ValueError('invalid V6 transition label')
-    return s
+    if len(s) > limit:
+        if warnings is None:
+            raise ValueError('invalid V6 transition label')
+        warnings.append(field + '_too_long')
 
 
-def validate(value, first=False):
+def validate(value, first=False, *, warnings=None):
     if not isinstance(value, dict) or set(value) != FIELDS:
         raise ValueError('invalid V6 transition fields')
     target = value['target']
@@ -49,17 +52,17 @@ def validate(value, first=False):
         raise ValueError('invalid V6 previous outcome')
     if first and (value['previous_outcome'] != 'unknown' or value['observed_target'] != 'unknown'):
         raise ValueError('V6 first step has no previous action')
-    _label(value['app'], 80)
-    _label(value['observed_target'], 120)
-    _label(target['name'], 120)
-    _label(value['expected_effect'], 240)
+    _label(value['app'], 80, 'app', warnings)
+    _label(value['observed_target'], 120, 'observed_target', warnings)
+    _label(target['name'], 120, 'target_name', warnings)
+    _label(value['expected_effect'], 240, 'expected_effect', warnings)
     return value
 
 
-def history_line(action, rendered):
+def history_line(action, rendered, *, native=False):
     if 'transition' not in action:
         return rendered  # unsupervised recovery prefix
-    fields = validate(action['transition'])
+    fields = validate(action['transition'], warnings=[] if native else None)
     return rendered + ' | prediction=' + json.dumps(fields, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
 

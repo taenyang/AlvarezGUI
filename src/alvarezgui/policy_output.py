@@ -128,7 +128,7 @@ HISTORY_ANNOTATIONS = ("thought", "screen_changed", "foreground")
 
 
 def format_history_action(action: dict[str, Any], history_outcomes: bool = False,
-                          space: str = "android", *, allow_open_app: bool = False) -> str:
+                          space: str = "android", *, allow_open_app: bool = False, allow_ask_user: bool = False) -> str:
     """One previous action as the prompt shows it: why it was taken and what it was.
 
     ``history_outcomes`` is opt-in per checkpoint: serving the foreground package to a checkpoint that
@@ -137,7 +137,7 @@ def format_history_action(action: dict[str, Any], history_outcomes: bool = False
     if not isinstance(action, dict):
         return json.dumps(validate_action(action, space), separators=(",", ":"), ensure_ascii=False)
     bare = {key: item for key, item in action.items() if key not in HISTORY_ANNOTATIONS}
-    rendered = json.dumps(validate_action(bare, space, allow_open_app=allow_open_app), separators=(",", ":"), ensure_ascii=False)
+    rendered = json.dumps(validate_action(bare, space, allow_open_app=allow_open_app, allow_ask_user=allow_ask_user), separators=(",", ":"), ensure_ascii=False)
     thought = action.get("thought")
     if isinstance(thought, str) and thought.strip():
         rendered = f"{thought.strip()} {rendered}"
@@ -206,7 +206,7 @@ def retry_hint(raw_output: str, output_format: str = "action-v1") -> str:
 def policy_instruction(instruction: str, output_format: str = "action-v1",
                        history: list[dict[str, Any]] | None = None, hint: str | None = None,
                        history_outcomes: bool = False, *, memory: dict | None = None,
-                       memory_profile: str | None = None, allow_open_app: bool = False) -> str:
+                       memory_profile: str | None = None, allow_open_app: bool = False, allow_ask_user: bool = False) -> str:
     """The exact user prompt: the task, then (if any) this episode's previous actions, then the schema.
 
     Without history and hint the prompt is unchanged, so checkpoints trained before them keep their prompts.
@@ -227,8 +227,8 @@ def policy_instruction(instruction: str, output_format: str = "action-v1",
         for item in history:
             action = {k: v for k, v in item.items() if k != 'transition'} if output_format in nt.VISUAL else item
             rendered = format_history_action(action, history_outcomes, FORMAT_ACTION_SPACES[output_format],
-                                             allow_open_app=allow_open_app)
-            lines.append(tr.history_line(item, rendered) if output_format in nt.VISUAL else rendered)
+                                             allow_open_app=allow_open_app, allow_ask_user=allow_ask_user)
+            lines.append(tr.history_line(item, rendered, native=output_format in nt.SPACES) if output_format in nt.VISUAL else rendered)
         past = 'Previous actions in this task, oldest first:\n' + '\n'.join(lines) + '\n'
     if output_format in wm.FORMATS:
         past += wm.rendered({} if memory is None else memory)
@@ -249,6 +249,8 @@ def policy_instruction(instruction: str, output_format: str = "action-v1",
     elif memory_profile == wm.COMPACT:
         suffix += (' Keep exact cross-screen facts in source_1, source_2, etc. Replace progress or blocker '
                    'when the screen confirms a change. Delete resolved blockers. Do not log navigation.')
+    if allow_ask_user and output_format == nt.DESKTOP:
+        suffix += ' Use ask_user only to clarify missing information. A question costs one step.'
     if allow_open_app and output_format in nt.SPACES:
         suffix += ' Prefer open_app for launching installed apps.'
     elif allow_open_app:
@@ -309,7 +311,8 @@ def _reject_constant(value: str) -> None:
 
 
 def parse_policy_output(raw_output: str, output_format: str = "action-v1", *,
-                        memory_profile: str | None = None, allow_open_app: bool = False) -> dict[str, Any]:
+                        memory_profile: str | None = None, allow_open_app: bool = False,
+                        allow_ask_user: bool = False, audit=None) -> dict[str, Any]:
     """Validate a complete policy prediction and return its executable action."""
     if output_format not in OUTPUT_FORMATS:
         raise ValueError(f"unsupported output format: {output_format!r}")
@@ -319,7 +322,7 @@ def parse_policy_output(raw_output: str, output_format: str = "action-v1", *,
             raise ValueError('open_app requires Android')
     if not isinstance(raw_output, str):
         raise ValueError("policy output must be a string")
-    value = (nt.parse(raw_output, output_format, allow_open_app) if output_format in nt.SPACES else
+    value = (nt.parse(raw_output, output_format, allow_open_app, allow_ask_user, audit=audit) if output_format in nt.SPACES else
              json.loads(raw_output, object_pairs_hook=_object, parse_constant=_reject_constant))
     action_value = value
     if not isinstance(action_value, dict) or not isinstance(action_value.get("type"), str):
@@ -334,23 +337,35 @@ def parse_policy_output(raw_output: str, output_format: str = "action-v1", *,
         raise ValueError(f"{output_format} does not allow a thought key")
     if output_format in wm.FORMATS:
         if len(thought.split()) > wm.WORDS:
-            raise ValueError('thought exceeds 64 words')
+            if output_format not in nt.SPACES or not audit:
+                raise ValueError('thought exceeds 64 words')
+            audit.warnings.append('thought_too_long')
+        if audit:
+            audit.start('memory')
         update = action_value.pop(wm.output_key(memory_profile), None)
         wm.decode_update({}, update, memory_profile, fmt=output_format)
     transition = {}
     if output_format in nt.VISUAL:
-        transition['transition'] = tr.validate(action_value.pop('transition', None))
+        if audit:
+            audit.start('decision')
+        transition['transition'] = tr.validate(action_value.pop('transition', None), warnings=[] if audit else None)
         if output_format in nt.SPACES:
             for key in nt.EXTRA:
                 if key in action_value:
                     transition[key] = action_value.pop(key)
-    action = validate_action(action_value, FORMAT_ACTION_SPACES[output_format], allow_open_app=allow_open_app)
+    if audit:
+        audit.passed()
+        audit.start('arguments')
+    action = validate_action(action_value, FORMAT_ACTION_SPACES[output_format], allow_open_app=allow_open_app,
+                             allow_ask_user=allow_ask_user and output_format == nt.DESKTOP)
     for key in ("x", "y", "x1", "y1", "x2", "y2", "duration_ms"):
         if key in action_value and type(action_value[key]) is not int:
             raise ValueError(f"{key} must be an integer")
         if key in action and key != "duration_ms":
             if not 0 <= action[key] < COORDINATE_SCALE:
                 raise ValueError(f"{key} is outside the normalized screen")
+    if audit:
+        audit.passed()
     # The thought rides along so the consumer can record it; the runtime ignores unknown keys.
     if output_format in wm.FORMATS:
         return {'thought': thought, 'memory_update': update, **action, **transition}

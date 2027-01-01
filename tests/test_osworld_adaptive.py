@@ -27,14 +27,12 @@ def shot(n):
     return stream.getvalue()
 
 
-def test_judge_coordinates_are_versioned_without_changing_prior_batch():
-    from scripts.osworld_rsi import adaptive_command
-    original = s.JUDGE
-    runner = SimpleNamespace(student=s, main=lambda argv: s.JUDGE)
-    assert adaptive_command(runner, ['preview', '--batch', '1']) == original
-    updated = adaptive_command(runner, ['record', '--batch=2', '--student', 'auto'])
-    assert '0 to 999' in updated and '1.92' in updated and '1.08' in updated
-    assert s.JUDGE == original
+def test_legacy_adaptive_entry_is_not_an_rsi_stage(monkeypatch):
+    from scripts import osworld_rsi
+    monkeypatch.setattr('sys.argv', ['osworld_rsi.py', 'adaptive', '--batch=2'])
+    with pytest.raises(SystemExit) as rejected:
+        osworld_rsi.main()
+    assert rejected.value.code == 2
 
 
 def test_discover_only_aggregate_and_no_duplicate(monkeypatch):

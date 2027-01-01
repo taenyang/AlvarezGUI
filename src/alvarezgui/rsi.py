@@ -23,7 +23,7 @@ from alvarezgui.config import LEGACY_EMULATOR, canonical_backend
 from alvarezgui.node_agent.android_world_tasks import (
     DOCKER_TASKS, NOOP_EVAL_TASKS, TASK_SETS, official_max_steps, parse_app_image, runtime_for_task,
 )
-from alvarezgui import rsi_signals, working_memory as wm
+from alvarezgui import native_tools as nt, rsi_audit, rsi_native, rsi_signals, working_memory as wm
 from alvarezgui.policy_output import history_steps, invalid_policy_output
 from alvarezgui.registry import RecipeRef, RegistryStore
 from alvarezgui.rsi_policy import ASSEMBLE, POLICY, STAGES
@@ -57,6 +57,9 @@ def review_goal(row: dict) -> str:
 
 def compatible_stage(report: dict, stage: str) -> bool:
     versions = report.get("stage_versions")
+    if report.get('output_format') == nt.ANDROID:
+        return (versions or {}).get(stage) == STAGE_VERSIONS[stage] and all(
+            report.get(k) == v for k, v in rsi_native.CONTRACT.items())
     if versions is None and (report.get("policy") or report.get("policy_version")) in {"teacher-data-policy-v7", "teacher-data-policy-v8"}:
         versions = {"record": 7}
     if stage == 'record' and (versions or {}).get(stage) == 11:
@@ -120,6 +123,8 @@ def diagnose(rows: list[dict], base_version: str) -> tuple[dict[str, list[dict]]
         entry['failed_stops'] = sum(t['state']=='fail' and t.get('final_action')=='terminate' for t in usable)
         if any(t['state']=='timeout' and t.get('max_stuck',0)>=5 for t in usable):
             entry['repeat_timeout'] = True
+        if usable and all('audit' in t for t in usable):
+            entry['audit'] = rsi_audit.summary(usable)
         if ok == 0:
             buckets["timeout" if timed_out * 2 >= len(usable) else "never"].append(entry)
         elif ok < len(usable):
@@ -138,6 +143,7 @@ def targets(buckets: dict[str, list[dict]]) -> list[dict]:
     teacher cannot usefully record costs recording time only. Flaky tasks are not targeted; they already pass.
     """
     return [{"task": e["task"], "bucket": b, "seeds": SEEDS_BY_BUCKET[b],
+             **({'audit': e['audit'], 'focus': rsi_audit.ranked(e['audit']['needs'])} if 'audit' in e else {}),
              "repeat_timeout": e.get("repeat_timeout", False),
              "stuck_trials": e.get("stuck_trials",0), "failed_stops": e.get("failed_stops",0),
              "base_ok": e["ok"], "base_n": e["n"], "base_timeout": e["timeout"],
@@ -318,7 +324,7 @@ ROUND_FIELDS = {"status", "diagnosis", "targets", "recording", "dataset_version"
                 "eval_id", "decision", "note"}
 
 
-def fetch_trials(connection, eval_id: str, *, official: bool = False, repeats: bool = False) -> list[dict]:
+def fetch_trials(connection, eval_id: str, *, official: bool = False, repeats: bool = False, audits=None) -> list[dict]:
     """One trial per evaluation slot (version, task, seed): the last usable attempt, infra retried away."""
     rows = connection.execute(
         """
@@ -351,6 +357,9 @@ def fetch_trials(connection, eval_id: str, *, official: bool = False, repeats: b
             continue
         latest[slot] = {"version": row["version"], "task": row["app_image"].split(":")[1],
                         "trial": row["seed"], "state": state}
+        if audits is not None and state != 'infra':
+            info = rsi_audit.selected(audits, dict(row, state=state))
+            latest[slot]['audit'] = info
         if repeats and state in ('timeout', 'fail'):
             failed_ids[slot] = row['episode_id']
         if repeats and state == 'timeout':
@@ -416,16 +425,21 @@ def memory_contract(model: dict) -> dict:
     policy = metrics
     if checkpoint and (checkpoint / 'policy_config.json').is_file():
         policy = json.loads((checkpoint / 'policy_config.json').read_bytes())
-        for key in ('output_format', 'memory_profile', 'eval_memory_compat'):
+        for key in ('output_format', 'memory_profile', 'eval_memory_compat', 'tool_revision', 'visual_views'):
             if metrics.get(key) is not None and metrics[key] != policy.get(key):
                 raise ValueError(f'模型注册信息与检查点不一致：{key}')
-    elif metrics.get('eval_memory_compat') or metrics.get('memory_profile') or metrics.get('output_format') == wm.FORMAT:
+    elif metrics.get('eval_memory_compat') or metrics.get('memory_profile') or metrics.get('output_format') in wm.FORMATS:
         raise ValueError('无法核验结构化记忆检查点')
     profile = policy.get('memory_profile')
     if profile is not None:
         history_steps(policy)
         if profile not in (wm.GATED, wm.PATCH):
             raise ValueError('RSI 暂不支持该结构化记忆版本')
+    if policy.get('output_format') in nt.VISUAL:
+        if (policy['output_format'] != nt.ANDROID or policy.get('eval_memory_compat')
+                or any(policy.get(k) != v for k, v in rsi_native.CONTRACT.items())):
+            raise ValueError('RSI 只接受 Android V7 decision-v1 原生工具协议')
+        return dict(rsi_native.CONTRACT)
     if legacy_memory_marker(policy) and not metrics.get('eval_memory_compat'):
         raise ValueError('旧版记忆兼容模式标记未注册，无法核验检查点')
     return {k: policy[k] for k in ('memory_profile', 'eval_memory_compat') if policy.get(k)}
@@ -436,7 +450,15 @@ def check_round_contract(connection, row: dict, *, paired: bool = False) -> None
     gate = (diagnosis.get('stage_versions') or {}).get('gate3', STAGE_VERSIONS['gate3'])
     if diagnosis.get('strategy') and diagnosis['strategy']['gate'] != gate_thresholds(gate):
         raise ValueError('验收规则与建轮快照不同，不能使用其他门槛执行本轮')
-    expected = {k: diagnosis[k] for k in ('memory_profile', 'eval_memory_compat') if diagnosis.get(k)}
+    expected = {k: diagnosis[k] for k in ('memory_profile', 'eval_memory_compat', 'tool_revision', 'visual_views')
+                if diagnosis.get(k)}
+    if diagnosis.get('output_format') == nt.ANDROID:
+        if (diagnosis.get('audit_revision') != rsi_audit.REVISION or expected != rsi_native.CONTRACT
+                or not diagnosis.get('eval_home_open_app') or diagnosis.get('same_state')
+                or diagnosis.get('reference_version') or diagnosis.get('source_round')):
+            raise ValueError('V7 仅支持原生教师、Home + OpenApp 和同场双模型比较')
+        if paired:
+            rsi_native.check_pair(connection, row['eval_id'], row['model_version'], peer=row['base_version'])
     if not expected:
         return
     wm.validate_profile(diagnosis['output_format'], expected.get('memory_profile'))
@@ -453,10 +475,16 @@ def validate_recording(connection, row: dict, *, auto_student: bool = False) -> 
     if diagnosis.get("policy_version") and not compatible_stage(diagnosis, "record"):
         raise ValueError("录制规程已变化，需要按当前策略重新诊断")
     fmt = diagnosis.get('output_format', 'thought-action-v1')
-    if (fmt not in ('thought-action-v1', wm.FORMAT) or
+    if (fmt not in ('thought-action-v1', wm.FORMAT, nt.ANDROID) or
             (diagnosis.get('recipe') and diagnosis['recipe']['config']['output_format'] != fmt)):
         raise ValueError('本轮录制与训练协议不一致')
     check_round_contract(connection, row)
+    audits = None
+    if fmt == nt.ANDROID:
+        audits = {}
+        rsi_native.check_pair(connection, row['prev_eval_id'], row['base_version'], audits=audits)
+        if any(t.get('recovery_count') or t.get('recovery') for t in row['targets']):
+            raise ValueError('V7 recovery 必须来自自然失败，不接受人为错误配额')
     if diagnosis.get("same_state") and not auto_student:
         from alvarezgui.rsi_correction import deployment
         deployment(connection, row["base_version"])
@@ -468,9 +496,14 @@ def validate_recording(connection, row: dict, *, auto_student: bool = False) -> 
         if (type(count) is not int or not 0 <= count <= 2 or count >= target.get("seeds", RECORD["min_variants"])
                 or bool(count) != bool(target.get("recovery")) or (count and not target.get("recovery_skill"))):
             raise ValueError(f"{target['task']}：请指定具体恢复技能和合法的示范配额，至少保留一条 clean")
-    trials = fetch_trials(connection, row["prev_eval_id"], official=True)
+    trials = fetch_trials(connection, row["prev_eval_id"], official=True, repeats=audits is not None, audits=audits)
     flaky = diagnosis.get('strategy', {}).get('config', {}).get('include_flaky', False)
     _, targets = complete_diagnosis(trials, row["base_version"], include_flaky=flaky)
+    if audits is not None:
+        frozen = {t['task']: t for t in targets}
+        for t in row['targets']:
+            if not t.get('focus') or any(t.get(k) != frozen.get(t['task'], {}).get(k) for k in ('focus', 'audit')):
+                raise ValueError('audit-v2 诊断依据变化，请重新预览')
     invalid = {t["task"] for t in row["targets"]} - {t["task"] for t in targets}
     if invalid:
         raise ValueError("这些题不符合本轮完整判分和选题策略，请移除或补评后重新诊断：" + "、".join(sorted(invalid)))
@@ -537,12 +570,21 @@ class RsiStore:
         snapshot = None
         if recipe is not None:
             config = RegistryStore(self.connection).recipe_config(recipe)
-            if not config.rsi_compatible:
-                raise ValueError("RSI 配方必须使用 LoRA、开启视觉 merger 并选择 Android thought 或 memory 协议")
+            from alvarezgui.rsi_recipe import compatible_training
+            if not compatible_training(config):
+                raise ValueError("RSI 配方必须使用 LoRA、开启视觉 merger 并选择 Android 原生工具协议")
             snapshot = {**recipe.model_dump(), "config": config.model_dump(mode="json")}
         # Any base may be chosen; a non-champion base is an experiment round and the verdict never promotes it.
         parent = self.champion(lock=True)
-        trials = fetch_trials(self.connection, prev_eval_id, official=True, repeats=True)
+        model = RegistryStore(self.connection).get_model_version(base_version)
+        if not model:
+            raise ValueError('底座模型不存在')
+        contract = memory_contract(model)
+        audits = None
+        if contract.get('tool_revision') == nt.REVISION:
+            audits = {}
+            rsi_native.check_pair(self.connection, prev_eval_id, base_version, audits=audits)
+        trials = fetch_trials(self.connection, prev_eval_id, official=True, repeats=True, audits=audits)
         buckets, picks = complete_diagnosis(trials, base_version,
                                               include_flaky=bool(strategy and strategy['config'].get('include_flaky')))
         if not any(buckets.values()):
@@ -552,11 +594,18 @@ class RsiStore:
                      "signals_version": rsi_signals.VERSION, "trials": len(trials),
                      "same_state": same_state, "protection_history": history,
                      "infra": sum(t["state"] == "infra" for t in trials)}
-        diagnosis['output_format'] = snapshot['config']['output_format'] if snapshot else wm.FORMAT
-        model = RegistryStore(self.connection).get_model_version(base_version)
-        if not model:
-            raise ValueError('底座模型不存在')
-        diagnosis.update(memory_contract(model))
+        diagnosis.update(contract)
+        native = diagnosis.get('tool_revision') == nt.REVISION
+        diagnosis['output_format'] = snapshot['config']['output_format'] if snapshot else (nt.ANDROID if native else wm.FORMAT)
+        if native or diagnosis['output_format'] == nt.ANDROID or base_version == POLICY['initial_champion']:
+            if not native or diagnosis['output_format'] != nt.ANDROID or model['adapter'] or model['status'] == 'RETIRED':
+                raise ValueError('Android V7 必须使用同协议的完整合并权重和原生工具配方')
+            diagnosis['audit_revision'] = rsi_audit.REVISION
+            diagnosis['audit'] = rsi_audit.summary([r for r in trials if r['version'] == base_version])
+            if strategy and (strategy.get('audit') != diagnosis['audit'] or
+                             {t['task']: t['audit'] for t in graded} != {t['task']: t['audit'] for t in picks}):
+                raise ValueError('audit-v2 诊断发生变化，请重新预览')
+            same_state = False
         # Preserve the diagnosed arm's start protocol for every model in the new pair.
         from alvarezgui.task_store import AW_HOME_GROUP
         groups = self.connection.execute(
@@ -582,7 +631,7 @@ class RsiStore:
             diagnosis["recipe"] = snapshot
         else:
             from alvarezgui.rsi_recipe import recipe_inputs
-            inputs = recipe_inputs(self.connection, base_version, buckets, history)
+            inputs = recipe_inputs(self.connection, base_version, buckets, history, output_format=diagnosis['output_format'])
             if strategy and strategy.get('recipe_inputs') != inputs:
                 raise ValueError('底座训练或退化记录已变化，请重新预览')
             diagnosis['recipe_inputs'] = inputs
@@ -610,7 +659,7 @@ class RsiStore:
         # Only at the end of automatic diagnosis, never overwrite an operator's saved quotas.
         if fields.get('status') == 'DIAGNOSED' and fields.get('targets'):
             current = self.get(round_id, lock=True)
-            if (current and current['status']=='DIAGNOSING' and
+            if (current and current['status']=='DIAGNOSING' and current['diagnosis'].get('output_format') != nt.ANDROID and
                     current['diagnosis'].get('signals_version') == rsi_signals.VERSION):
                 fields['targets'] = [rsi_signals.recovery_plan(t) if not t.get('quota_manual') else t
                                      for t in fields['targets']]

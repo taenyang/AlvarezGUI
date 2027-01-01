@@ -39,41 +39,13 @@ def runtime_from_settings(settings: Settings) -> Runtime:
             )
         )
     if settings.runtime_backend == "osworld":
-        from alvarezgui.node_agent.osworld import OsworldConfig, OsworldRuntime
+        from alvarezgui.node_agent.osworld import OsworldRuntime
 
-        width, height = (int(part) for part in settings.osworld_screen.split("x"))
-        return OsworldRuntime(
-            OsworldConfig(
-                binary=settings.docker_binary,
-                image=settings.osworld_image,
-                state_dir=settings.data_dir,
-                tasks_dir=settings.osworld_tasks_dir,
-                port_base=settings.osworld_port_base,
-                capacity=settings.sandbox_capacity,
-                api_timeout=settings.docker_startup_timeout_seconds,
-                ready_timeout=settings.docker_startup_timeout_seconds,
-                screen=(width, height),
-                kvm=settings.osworld_kvm,
-                cpus=settings.osworld_cpus,
-                memory=settings.osworld_memory,
-                shm_size=settings.osworld_shm_size,
-                vm_image=settings.osworld_vm_image,
-                template_dir=settings.osworld_template_dir,
-                disable_thp=settings.osworld_disable_thp,
-                keep_base_cache=settings.osworld_keep_base_cache,
-                desktop_agent=settings.osworld_desktop_agent,
-                desktop_agent_slots=settings.osworld_desktop_agent_slots,
-                adaptive_settle=settings.osworld_adaptive_settle,
-                disk_size=settings.osworld_disk_size,
-                download_proxy=settings.osworld_download_proxy,
-                fixture_dir=settings.osworld_fixture_dir,
-                fixture_cache_dir=settings.osworld_fixture_cache_dir,
-                guest_proxy=settings.osworld_guest_proxy,
-                desktop_proxy=settings.osworld_desktop_proxy,
-                offline_vscode=settings.osworld_offline_vscode,
-                grading_proxy=settings.osworld_grading_proxy,
-            )
-        )
+        config = osworld_config(settings)
+        if settings.osworld_v21_root is not None or settings.osworld_v21_acceptance is not None:
+            from alvarezgui.node_agent.osworld_v2 import worker_runtime
+            return worker_runtime(settings, config)
+        return OsworldRuntime(config)
     if settings.runtime_backend != "firecracker":
         raise ValueError(f"unsupported runtime backend: {settings.runtime_backend}")
     from alvarezgui.node_agent.firecracker import FirecrackerAndroidRuntime, FirecrackerConfig
@@ -101,4 +73,40 @@ def runtime_from_settings(settings: Settings) -> Runtime:
             adb_serial_prefix=settings.adb_serial_prefix,
             android_world_screen=settings.android_world_screen,
         )
+    )
+
+
+def osworld_config(settings: Settings):
+    from alvarezgui.node_agent.osworld import OsworldConfig
+
+    width, height = (int(part) for part in settings.osworld_screen.split("x"))
+    return OsworldConfig(
+        binary=settings.docker_binary,
+        image=settings.osworld_image,
+        state_dir=settings.data_dir,
+        tasks_dir=settings.osworld_tasks_dir,
+        port_base=settings.osworld_port_base,
+        capacity=settings.sandbox_capacity,
+        api_timeout=settings.docker_startup_timeout_seconds,
+        ready_timeout=settings.docker_startup_timeout_seconds,
+        screen=(width, height),
+        kvm=settings.osworld_kvm,
+        cpus=settings.osworld_cpus,
+        memory=settings.osworld_memory,
+        shm_size=settings.osworld_shm_size,
+        vm_image=settings.osworld_vm_image,
+        template_dir=settings.osworld_template_dir,
+        disable_thp=settings.osworld_disable_thp,
+        keep_base_cache=settings.osworld_keep_base_cache,
+        desktop_agent=settings.osworld_desktop_agent,
+        desktop_agent_slots=settings.osworld_desktop_agent_slots,
+        adaptive_settle=settings.osworld_adaptive_settle,
+        disk_size=settings.osworld_disk_size,
+        download_proxy=settings.osworld_download_proxy,
+        fixture_dir=settings.osworld_fixture_dir,
+        fixture_cache_dir=settings.osworld_fixture_cache_dir,
+        guest_proxy=settings.osworld_guest_proxy,
+        desktop_proxy=settings.osworld_desktop_proxy,
+        offline_vscode=settings.osworld_offline_vscode,
+        grading_proxy=settings.osworld_grading_proxy,
     )

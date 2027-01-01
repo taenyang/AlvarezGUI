@@ -46,7 +46,7 @@ class HttpModelService(ModelService):
             if exc.code >= 500:
                 raise ModelUnavailableError(request.model_version) from exc
             detail = exc.read().decode("utf-8", errors="replace").strip()
-            raw_output = output_format = trace = None
+            raw_output = output_format = trace = audit = None
             if detail:
                 try:
                     body = json.loads(detail)
@@ -54,6 +54,8 @@ class HttpModelService(ModelService):
                         detail = str(body.get("detail", detail))
                         raw_output = body.get("raw_output")
                         output_format = body.get("output_format")
+                        if isinstance(body.get('v7_audit'), dict):
+                            audit = body['v7_audit']
                         if request.trace_rollout and body.get('rollout_trace'):
                             trace = RolloutTrace.parse_optional(body['rollout_trace'])
                 except json.JSONDecodeError:
@@ -62,7 +64,7 @@ class HttpModelService(ModelService):
             raise InvalidActionOutputError(
                 f"model service returned HTTP {exc.code}{suffix}",
                 raw_output=raw_output[:16000] if isinstance(raw_output, str) else None,
-                output_format=output_format if isinstance(output_format, str) else None, rollout_trace=trace,
+                output_format=output_format if isinstance(output_format, str) else None, rollout_trace=trace, v7_audit=audit,
             ) from exc
         except TimeoutError as exc:
             raise InferenceTimeoutError(request.request_id) from exc

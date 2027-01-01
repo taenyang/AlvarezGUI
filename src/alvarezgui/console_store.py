@@ -4,6 +4,7 @@ import hashlib
 import json
 import statistics
 import uuid
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -16,6 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from alvarezgui.config import LEGACY_EMULATOR, RuntimeBackend
 from alvarezgui.h800_pool import POOL_KEYS
+from alvarezgui.node_agent import osworld_v2_tasks as v21
 from alvarezgui.node_agent.android_tasks import default_instruction
 from alvarezgui.policy_output import OutputFormat, invalid_policy_output
 from alvarezgui.registry import ADAPTER_SQL, RegistryStore, TaskSpec, VersionNotFoundError
@@ -26,6 +28,10 @@ ACTIVE_STATUSES = ("QUEUED", "ALLOCATING", "RUNNING_ENV", "WAITING_MODEL")
 
 class StillActiveError(Exception):
     """Deleting would race a sandbox or training agent that still owns the work."""
+
+
+class EvaluationNotReadyError(Exception):
+    pass
 
 
 class RuntimeBackendRetiredError(Exception):
@@ -89,7 +95,7 @@ class EvaluationRequest(BaseModel):
     home_open_app_versions: list[str] = Field(default_factory=list)
     tasks: list[TaskSpec] = Field(min_length=1)
     trials_per_task: int = Field(default=1, ge=1, le=50)
-    max_steps: int = Field(default=5, ge=1, le=80)
+    max_steps: int = Field(default=5, ge=1, le=500)
     # "fixed": every task gets max_steps. "official": an AndroidWorld task gets upstream's own budget,
     # int(10 * complexity) (10-120 steps); other task types keep max_steps.
     step_budget: Literal["fixed", "official"] = "fixed"
@@ -119,6 +125,18 @@ class EvaluationRequest(BaseModel):
     def _bounded(self) -> "EvaluationRequest":
         from alvarezgui.node_agent.android_world_tasks import is_formal_eval_image
 
+        v2 = [s for s in self.tasks if s.app_image in v21.IMAGES]
+        if v2:
+            if len(v2) != len(self.tasks) or any(s.task_type != 'osworld' for s in v2):
+                raise ValueError('OSWorld V2.1 requires a separate evaluation')
+            if any(s.instruction is not None for s in v2) or self.step_budget != 'fixed':
+                raise ValueError('OSWorld V2.1 uses official task instructions and a fixed step budget')
+            if len({s.app_image for s in v2}) != len(v2):
+                raise ValueError('duplicate OSWorld V2.1 task')
+            if 'max_steps' not in self.model_fields_set:
+                self.max_steps = 200
+        elif self.max_steps > 80:
+            raise ValueError('max_steps above 80 requires OSWorld V2.1')
         if self.home_open_app_versions and (
             not set(self.home_open_app_versions) <= set(self.model_versions)
             or any(spec.task_type != "android_world" for spec in self.tasks)
@@ -194,6 +212,12 @@ class RolloutGroup(BaseModel):
     group_id: str = Field(min_length=1, max_length=200)
     task: TaskSpec
 
+    @model_validator(mode='after')
+    def _training_task(self):
+        if self.task.app_image in v21.IMAGES:
+            raise ValueError('OSWorld V2.1 tasks are evaluation-only')
+        return self
+
 
 class RolloutRetryRequest(BaseModel):
     round: int = Field(ge=0)
@@ -231,12 +255,66 @@ def trial_outcome(status: str, result: dict[str, Any] | None) -> str:
     return "error"
 
 
+_V7_CHECKS = ('tool', 'arguments', 'decision', 'memory', 'terminal')
+
+
+def _output_counts(steps: list[dict[str, Any]]) -> Counter:
+    """Count observations, not assumptions: a skipped check or missing finish reason is unknown."""
+    counts = Counter()
+    for step in steps:
+        output = step.get('model_output')
+        if not output or not isinstance(output, dict):
+            continue
+        if (output.get('invalid') is True or (step.get('reward') or {}).get('invalid_action') is True
+                or (step.get('action') or {}).get('reason') == 'invalid_output'):
+            counts['rejected'] += 1
+        audit = output.get('v7_audit')
+        if not isinstance(audit, dict) or audit.get('revision') != 'audit-v2':
+            continue
+        counts['audited'] += 1
+        checks = audit.get('checks')
+        if isinstance(checks, dict):
+            for name in _V7_CHECKS:
+                value = checks.get(name)
+                if isinstance(value, bool):
+                    counts[name + '_checked'] += 1
+                    counts[name] += int(value)
+        if isinstance(audit.get('truncated'), bool):
+            counts['truncated_checked'] += 1
+            counts['truncated'] += int(audit['truncated'])
+    return counts
+
+
+def _output_summary(scored: list[dict[str, Any]]) -> dict[str, Any]:
+    counts = Counter()
+    total = 0
+    for trial in scored:
+        observed = trial.get('_output_counts')
+        if observed is None:
+            observed = _output_counts(trial.get('step_records', []))
+        counts.update(observed)
+        # Older workers ended the trial without writing its rejected response to steps.
+        # New workers already include it in model_steps. Count that attempt exactly once.
+        missing = int(trial['outcome'] == 'invalid_output' and not observed['rejected'])
+        total += trial['model_steps'] + missing
+        counts['rejected'] += missing
+    accepted = total - counts['rejected']
+    summary = dict(output_attempts=total, execution_rejections=counts['rejected'],
+                   format_rate=accepted / total if total else None)
+    if counts['audited']:
+        summary['v7_audit'] = dict(revision='audit-v2', audited=counts['audited'])
+        for name in (*_V7_CHECKS, 'truncated'):
+            checked = counts[name + '_checked']
+            summary['v7_audit'][name] = dict(count=counts[name], checked=checked,
+                                            rate=counts[name] / checked if checked else None)
+    return summary
+
+
 def summarize_trials(trials: list[dict[str, Any]]) -> dict[str, Any]:
     finished = [t for t in trials if t["outcome"] not in {"queued", "running"}]
     scored = [t for t in finished if t["outcome"] not in {"canceled", "error"}]
     successes = sum(t["outcome"] == "success" for t in scored)
     invalid = sum(t["outcome"] == "invalid_output" for t in scored)
-    valid_steps = sum(t["model_steps"] for t in scored)
     latencies = sorted(latency for t in scored for latency in t["latencies_ms"])
     # pass@k: a task counts once if any of its k trials succeeded (k = trials_per_task).
     passed: dict[tuple[str, str], bool] = {}
@@ -255,6 +333,10 @@ def summarize_trials(trials: list[dict[str, Any]]) -> dict[str, Any]:
             'mean_all_reward': sum(grades) / len(trials) if len(finished) == len(trials) else None,
             'graded_at_limit': sum(t.get('termination_reason') == 'max_steps' for t in finished),
         }
+        if all(t['app_image'] in v21.IMAGES for t in trials):
+            complete = len(grades) == len(trials) and {t['app_image'] for t in trials} == set(v21.IMAGES)
+            osworld.update(benchmark=v21.RELEASE, mean_score=statistics.fmean(grades) if complete else None,
+                           partial_successes=sum(0 < score < 1 for score in grades))
     return {
         **osworld,
         "trials": len(trials),
@@ -268,7 +350,7 @@ def summarize_trials(trials: list[dict[str, Any]]) -> dict[str, Any]:
         "mean_reward": statistics.fmean(t["reward_total"] for t in scored) if scored else None,
         "mean_steps": statistics.fmean(t["steps"] for t in scored) if scored else None,
         "invalid_outputs": invalid,
-        "format_rate": valid_steps / (valid_steps + invalid) if valid_steps + invalid else None,
+        **_output_summary(scored),
         "latency_p50_ms": _percentile(latencies, 0.5),
         "latency_p95_ms": _percentile(latencies, 0.95),
         "outcomes": {name: sum(t["outcome"] == name for t in trials) for name in sorted({t["outcome"] for t in trials})},
@@ -513,6 +595,12 @@ class ConsoleStore:
                     "runtime_backend": existing["runtime_backend"],
                 }, False
             RegistryStore(self.connection).require_full_weights(request.model_versions)
+            if request.tasks[0].app_image in v21.IMAGES:
+                available = {i for node in self.list_nodes() for i in v21.node_images(node)}
+                missing = {s.app_image for s in request.tasks} - available
+                if missing:
+                    raise EvaluationNotReadyError(
+                        f'OSWorld V2.1 有 {len(missing)} 题无已验收的在线 Worker，未启动评测')
             if request.run_id is not None:
                 run = self.connection.execute(
                     "SELECT runtime_backend FROM training_runs WHERE run_id = %s",
@@ -639,6 +727,8 @@ class ConsoleStore:
             sum(t["outcome"] == "canceled" for t in trials),
         )
         evaluation["summary"] = summary
+        for trial in trials:
+            trial.pop('_output_counts', None)
         evaluation["trials"] = trials
         return evaluation
 
@@ -970,6 +1060,12 @@ class ConsoleStore:
                     if step["model_output"] and "latency_ms" in step["model_output"]
                 ],
             }
+            # Only evaluation summaries need the compact step counters. Rollout APIs keep their
+            # original shape, in particular the inexpensive actions_only projection.
+            if not include_steps:
+                trial['_output_counts'] = _output_counts(steps)
+            if row['app_image'] in v21.IMAGES:
+                trial['osworld_result'] = final_reward.get('osworld_result')
             if row['task_type'] == 'osworld':
                 trial.update(graded='total' in final_reward,
                              termination_reason=final_reward.get('termination_reason'),

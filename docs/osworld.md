@@ -1,5 +1,363 @@
 # OSWorld 桌面评测
 
+## 官方 OSWorld V2.1（待正式节点验收）
+
+唯一新增入口 `osworld-v2.1-eval`（108 题），与下文教师数据的 V2 批次无关。`osworld:v2_1/054` 等仅供评测。官方 `test_v2_offline_no_internet.json` 的 82 题和其余 26 题分别固定到 `offline` / `online` 私有队列，均不进入 V1 公共队列；缺节点时不借位，重试不换组。网络组是调度限制，不会替节点建立网络隔离。按机器实际出口、素材和内部服务逐题核验，只向调度器声明已验收的题。开始评测前，控制面按 READY 节点验收清单检查请求覆盖，缺题返回 409。
+
+运行中租约过期时，V2.1 不能在新桌面上续接旧的动作、阶段和问答。过期尝试按基础设施错误保留，未判分；由既有评测重试机制按相同版本、题目、种子与预算创建新 episode，从第 0 步开始。其他后端和 V1 任务仍按原方式重排。此规则不改变未取得租约时的分配超时处理。
+
+1. 从 `xlang-ai/OSWorld-V2` 导出 `osworld-v2.1`（`3d778a3c9a34a079316f70df023b166700445792`），不要使用 main。以下在平台仓库根执行，导出目录应为空；不要修改现有 V1 checkout 或向仓库提交题目和资源。
+
+   ```bash
+   root="$PWD/var/osworld-v21/release"
+   mkdir -p "$root"
+   git -C ../OSWorld-V2 archive osworld-v2.1 | tar -x -C "$root"
+   .venv/bin/python scripts/check_osworld_v2.py "$root" --code-only
+   ```
+
+2. 在独立 Worker 环境安装平台和该发布版依赖，使用官方 `scripts/tools/download_osworld_v2_{tasks,assets}.py --benchmark-release osworld-v2.1` 分别获取授权数据。按 `benchmark_releases/osworld-v2.1.json` 核对 gated 素材提交、Ubuntu x86 归档及 Docker digest。任务放在 `$root/evaluation_examples/task_class/`，匹配 `OSWorld-web@osworld-v2.1`，配置 GitLab、用户模拟器和判分服务。节点需使用独立 ID、端口段、数据目录，使用 `/home` 下的 HOME、缓存及临时目录。以下环境变量只给 V2.1 的 Worker 进程，不沿用 V1 模板、代理或素材配置：
+
+   ```bash
+   export ALVAREZ_SERVER_MODE=worker ALVAREZ_RUNTIME_BACKEND=osworld
+   export ALVAREZ_OSWORLD_V21_ROOT="$root" ALVAREZ_OSWORLD_EVAL_TIMING=reference
+   export OSWORLD_FILE_BASE_URL="$root/cache/osworld_v2_assets"
+   export ALVAREZ_OSWORLD_IMAGE=happysixd/osworld-docker@sha256:0e6497a9295647cf05bf2b2af522fdd79bdeba2737595259cab310a3bcf6baa9
+   export ALVAREZ_OSWORLD_VM_IMAGE=/home/github/osworld-vm/v2.1/osworld-v2-ubuntu-x86.qcow2
+   # 在联网准备机获取固定版本的公开文件元数据，不下载受限内容。
+   # 将 ${OSWORLD_FILE_BASE_URL}.index.json 连同素材目录分发到每个节点。
+   .venv/bin/python scripts/check_osworld_v2.py "$root" --fetch-asset-index
+   # 另设 WEBSITE_HOST_SUFFIX 为本次部署的站点后缀。Worker 启动时校验解压磁盘的 SHA256；
+   # 若同目录有原始 .zip，静态预检还会校验官方归档摘要及其内磁盘。
+   .venv/bin/python scripts/check_osworld_v2.py "$root" --vm-dir /home/github/osworld-vm/v2.1
+   # 在独立测试端口、可重置的模拟网站环境执行；启动 VM，不请求模型和平台队列。
+   .venv/bin/python scripts/check_osworld_v2.py "$root" --smoke 054
+   ```
+
+   用 `docker save/load` 分发时，隔离守护进程可能不保留仓库摘要别名。仅在准备机已按上面的发布摘要确认镜像、分发后已核验归档的情况下，可将 `ALVAREZ_OSWORLD_IMAGE` 设为对应的完整配置 ID `sha256:fe8d9a5e5ad6c593d059887ea2c790481b3f32dd42fa961f2441cdbbe2c70cf4`。两种入口都会检查本机 `docker image inspect` 的 ID 和 `linux/amd64`；不接受短 ID 或标签，不自动切换镜像。
+
+3. 静态检查不证明素材齐全或网络可用。冒烟只检查 reset、截图、WAIT、判分和销毁，不能代替逐题首帧、正负例、阶段交互和网站并发重置验收。验收后由运维维护 `ALVAREZ_OSWORLD_V21_ACCEPTANCE` 指向的 JSON（以下仅为格式示例，不是实际验收结论）：
+
+   ```json
+   {"node_id":"example-worker","lane":"offline","tasks":["054"],"commit":"3d778a3c9a34a079316f70df023b166700445792","assets_commit":"384b3834faba5700a7b589e6cc181490c9808949"}
+   ```
+
+4. 逐节点核验控制面、Worker、模型服务代码及协议再启用。平台管理 Docker/KVM 和仅回环可访问的端口，官方 `DesktopEnv` 连接现有 VM，使用官方 setup、step、evaluate；以平台截图轨迹替代视频，不使用 V1 快照。默认每阶段 200 步，最多 500；同一 VM 切阶段时清空历史、记忆和问答。仅在 V2.1 的 `desktop-tool-v7` 上增加 `ask_user`，提问消耗一步，回复加入当前阶段后续提示。其他动作协议不会自动提问。正式均分要求 108 题全部 trial 均有判分；子集或未判齐时仅报告诊断数据。流式交互、动态任务和与官方 Runner 的实机一致性须另验。
+
+### V2.1 评测辅助边界
+
+- `desktop-tool-v7` 是带框架的 GUI Agent，不是纯截图裸模型。提供官方当前阶段指令、未标注的当前帧、最多 16 步本阶段历史、模型自己更新的工作记忆，以及最多两张标出历史动作位置的旧截图。提示词要求自查、失败恢复和结束核验；工具语法约束模型输出。标记不提供下一步目标，历史结果是模型自己的判断。
+- `ask_user` 仅在 V2.1 桌面 V7 中可用，由模型主动调用并消耗一步。官方模拟用户可能提供任务信息，问答在本阶段持续回填，不是框架主动提问。跨模型比较需披露该能力、历史和提示是否一致。格式非法不追加纠错提示；推理服务不可用和环境错误的重试与策略失败分开记录。
+- 调试探针用 Playwright 检查页面，但检查结果不送模型。官方判分器可能在结束后操作桌面，如 004、029 尝试保存，054 在特定条件下尝试导出。按官方规则保留原分；不能据此推断模型独立做完了所有收尾动作。阶段切换时不把分项得分和检查结果写入提示。
+
+### V2.1 批量实机诊断（默认离线，不提交模型评测）
+
+`check_osworld_v2_batch.py` 仅用于独立 Linux/KVM 验收机。需要 `unshare`、`ip`、可用的 `/dev/kvm`、V2.1 专用虚拟环境和从固定 Docker 镜像取得的 x86_64 QEMU `usr/`（含动态加载器、库、模块及固件）。使用独立网络和 PID 命名空间，每题新建一次性系统盘。默认不启用模拟网站、代理或模型服务；`--sites-dir` 只启用隔离网站。它不能替代正式 Docker Worker 验收。仅传入已审计的、无外部依赖且素材齐全的官方免互联网题号；这里只检查本题目录的素材，不能证明共享依赖可用。正式 Worker 仍要求完整快照。
+
+```bash
+# 从平台仓库根执行，base、虚拟环境和磁盘均在 /home。
+base="$PWD/var/osworld-v21"
+export TMPDIR="$base/tmp" TMP="$base/tmp" TEMP="$base/tmp" XDG_CACHE_HOME="$base/cache"
+PYTHONPATH="$PWD/src" "$base/.venv/bin/python" scripts/check_osworld_v2_batch.py "$base/release" \
+  --disk /home/github/osworld-vm/v2.1/osworld-v2-ubuntu-x86.qcow2 --usr "$base/qemu/usr" \
+  --output "$base/check-local" --tasks 001 004 049 --jobs 3 --timeout 750
+```
+
+每次仅汇总本次请求的题号，见 `summary.json`；每题目录下的 `latest.json` 指向最近一次尝试，保留独立日志和首帧。相同代码及 QEMU 指纹下，重跑跳过 `complete` 与 `review`，重试失败题。若改变运行依赖或要复查已完成题，请换输出目录。`complete` 仅表示单步 WAIT 返回终态 0，`review` 表示非零初始分或尚有后续阶段；任何复核项或失败均使进程退出码为 1。不得据此自动签发节点验收清单或调整模型分数。
+
+#### 联网与软件依赖诊断
+
+联网题单独执行，在上例增加 `--online-proxy "$OW21_HTTP_PROXY"`，使用明确指定的无凭据 `http://host:port` 上游和独立的 `--output "$base/batch-online-批次名"`。禁止在命令行填入认证信息。宿主只对 `osworld_v21_online.PUBLIC` 列出的公网主机提供 HTTPS CONNECT，来宾无直连出口；固定 `online` 题号，不允许 `--offline-compat` 或离线网站镜像。设有模拟站点的题还须加 `--sites-dir "$base/isolated-web"`。这不是给模型开放的通用网络。更换探针代码前要等旧批次全部子进程启动且完成，避免挂起的任务加载另一版本。
+
+- 仅联网 016、036、039 可另开批次使用 `--mirror-site-images`，同时传 `--online-proxy` 与 `--sites-dir`。仅在本地模拟站点的 GET 展示响应中匹配已校验的官方图片，不镜像公网目标页，不能用离线的 `--mirror-images` 代替。`online-https-v8-site-images` 的基础字段见下文；v9 增加 CareerLink `/api/linkedin/bootstrap` 的 `currentUser.banner`、`posts[].image` 和 Studio `/api/streamview/bootstrap` 的视频缩略图、评论及回复头像。v10 允许 Studio 缩略图按 `img.youtube.com` 原始 HTTPS 完整 URL 摘要匹配同域唯一文件。不改视频、帖子正文、附件、写入或状态接口。
+- 台账将 `missing_remote_images` 与 `missing_images`（含本地、远程）分列；`hidden_broken_logo` 只标识 Studio 原版加载失败后自行隐藏的 `/youtube_studio_logo.png`，仍计缺图，不替换图标。`public_tab_status` 只记录预期域名和就绪、加载中、浏览器错误、访问错误、验证页、正文过短或未找到目标等类别；与 `public_tabs` 布尔检查不一致时不取分。历史未记录项留空。
+- 联网诊断来宾每次新启动都要验证 TLS 和 204。009、011、017、033、036、041、074、075 还通过 CDP 读取已打开的公网标签页，检查目标主机、加载状态、可见文本与常见错误页，不操作页面，不保存正文。074 的第一个网址有 301 到 `osworld-v1.xlang.ai`。这些检查不能证明可完成任务。诊断遇到页面未就绪、缺证据、打开超时或缺图保留复核状态。
+- 正式 `online` Worker 对上述 8 题在官方初始化后、首次策略调用前复用只读页面检查。缺少目标页、验证页、访问错误、浏览器错误、仍在加载、正文过短或检查本身失败都按环境分配失败处理，不记零分。074 的两个目标都要通过；075 还要求视口内可见至少 320×200 的画布，这只是保守的就绪条件，不能证明设计内容正确。错误摘要不含实际页面正文、完整 URL 或浏览器异常详情。未注册的诊断探针保留原 WAIT 口径。
+- 006 保持原 Calc 文档，改异步启动并等到指定窗口。086 仅替换三站 npm 安装，校验 `guest-086.tar.gz`，检查原站三个端口和输入文件。037 使用基盘可用的 LaTeX Workshop 9.17.0（Open VSX SHA256）和 `tex-jammy.tar`，检查项目、扩展、latexmk、pdflatex 和 bibtex，不代编译或代查文献。
+- 023 用 `ThisisXXZ/ROBOX@d9f6164cd23996d838b20394572a696bb967f78e` 的 `ROBOX.tar.gz`，保留原始 Miniconda 安装和来宾占位文件，不创建任务要求的环境。033 用 `ThisisXXZ/LIBERO@36cca4b242a957079753977935fccddd3cc185e0` 的 `LIBERO33.tar.gz` 和 `guest-033.tar`。064 是不同来源的离线题，单独用 `--offline-compat --tasks 064`，仅在本地探针加载 `Lifelong-Robot-Learning/LIBERO@8f1084e3132a39270c3a13ebe37270a43ece2a01` 的 `LIBERO64.tar.gz`、`mesa-jammy.tar` 和只读 `guest-064.tar`。归档提供固定源码树而非完整 Git 历史。保留官方配置、安装后版本检查、可信运行时和判分流程。
+- 所有附加包放在 `$base/release/cache`，不混入官方素材清单。源码归档从对应提交的 GitHub codeload 获取，来宾 Python 包按 PyPI 文件 SHA256 复核，Ubuntu 包以基盘 APT `Filename/Size/SHA256` 为准。本机 `$base/app6/{033,064,tex,mesa}.lock` 存清单；Python 包按文件名字典序、deb 按仓库路径字典序，以文件名为成员名，按下文 FreeCAD 的 USTAR 方法打包。主机和来宾均校验包摘要。适配只用于本机 WAIT，不启用生产 Worker。
+
+#### 逐题台账
+
+从平台仓库根执行 `.venv/bin/python scripts/report_osworld_v2.py var/osworld-v21`。脚本验证发布指纹和任务文件，在不导入任务类的前提下分析网站、模拟用户、模型判分、磁盘和判分收尾操作；同时按官方索引逐文件核对本地素材。`grader_signals` 仅表示源码中的保存、导出和后处理线索，不代表实际触发或自动完成。网站列表可能漏掉动态拼接的依赖。`assets=0` 不代表不依赖共享文件。
+
+- `inventory/tasks.csv` 每题一行，主视图按结果文件修改时间取最近一次默认内存的诊断，保留 `profile`；旧记录未显式写内存时按当时默认的 4 GiB 处理。未检查图片与检查后缺图 0 张分开显示。迁移证据目录时保留时间戳。
+- `inventory/report.json` 保留每次尝试和各配置最近一次的结果，`--memory-gib 8` 仅作单独对照。`legacy` 是早期非严格批次，`standalone` 是单题探针，`strict`、`isolated-web-v1` 与 `offline-setup-*` 分开记录。不得把兼容模式的零分当作严格模式验收通过。
+- `wait_zero` 仅表示 WAIT 负例分数为零，`review` 表示需要复核，`error` 和 `invalid_evidence` 不计分，`not_probed` 表示没有已落盘的实机结果。表格不是节点上线清单，不用于推理、训练或汇总模型成绩。
+
+#### 本地复核分级（不改变分数或验收状态）
+
+`inventory/tasks.csv` 增加 `review_priority`、`review_category`、`review_origin`、`initial_credit`；`inventory/report.json` 的 `reviews` 以题号为键，`summary.review_priorities` 按主因去重。仅对 `review` 分级，缺判分服务的无分题另列。优先级是排查顺序，不是是否可计分。`review_origin` 表示证据来源，不推断一定是上游或平台责任。
+
+- P1：公网目标未验证、教程播放器未就绪、本地镜像交付问题或其他无法排除的异常。011、075 的 `public_canvas`、`public_frame` 只检查视口内至少 320×200 的可见元素；`public_access_notice` 是访问错误文字标记。只读、不跨域访问框架内容，不凭画布存在放行。015 的 `tutorial_card=visible` 表示匹配该视频的唯一标题及缩略图卡片在前台首页中可见，缩略图已加载且中心点命中；不能证明点击或播放成功。
+- 029 若缺活动卡片图片，归 `event_image_check`（P1）：页面图片加载本身是清单检查项，不能按普通装饰图处理。既不能用替代图修复原站刻意设置的失效链接，也不能据 WAIT 确定其他外部图片原本能否加载或实际会否失分。
+- P2：外部来源缺图、混合失效域名、来源未定或非零基准分；需结合任务判断影响。`identity_images` 只在缺图均为头像或工作区图标、来源为 Picsum/RandomUser 时使用；`labeled_search_images` 指搜索卡片的图片未加载，但链接中有同名渲染标题。只观察初始页，不证明任务全流程可用。P3：只缺已隐藏的本地标志，或仅缺空地址图。所有原始 `reason` 均保留，P3 也不自动通过。
+- `initial_credit` 只读当前输出目录下、同一发布版本和同一次实测的 `initial-audit.json`。本次尝试改变后不得使用旧归因，先复算再重建台账。015 同时有播放器和非零分异常时归为 P1，分项单独保留。
+
+#### 缺图与非零初始分复核
+
+- 新批次在同一份 DOM 快照里统计缺图及其来源。`missing_sources` 汇总 `missingSources`，按页面元素数计，不是不同文件数。`empty` 表示未提供有效 src，`local_or_inline` 是本地或内联，`mirror` 是本地镜像路径，`indexed` 是官方共享图地址或精确匹配同域完整 URL 摘要的唯一条目。`picsum`、`unsplash`、`youtube` 表示相应地址未找到唯一精确匹配，`randomuser`、`invalid_domain`、`other` 分别标识其他来源。仅分类，不请求外网，不在台账中记录原始 URL。旧批次未采集时留空；有分类时逐页核对总数。来源不影响缺图判定。
+- 新批次 `missing_roles` 在同一次 DOM 取样中按组件统计。头像、工作区图标、带文字的搜索卡片、活动卡片和横幅分别计数；未识别则记 `unknown`。不保存标题、用户身份、URL 或页面正文。角色和来源为两份独立汇总，均需逐页与缺图总数一致，不据此推断每张图片的来源与角色配对。
+- 029 额外校验首帧后的清单摘要是否匹配已验证的官方输入（`checklist_input_verified`），并记录 WAIT 后、判分后、官方实际评分缓存的摘要；三段比较与 015 同口径。文件相同只能证明字节未变，不能证明没有按下保存键。`grader_signals` 静态检查沿同模块直接函数和 `self` 方法调用追踪 `run_postconfig`、保存及尝试导出等信号，不执行任务代码，不能证明分支已触发或文件已改写。
+- 015、076、092 在首帧之后、WAIT 之前和官方评分返回后分别读取指定文件 SHA256，`baseline_file` 记录是否变化。015 还记录首帧时的播放器路由类别 `player_route`，不跳转。新证据用 `--tasks 015 --sites-dir "$base/isolated-web" --mirror-streams` 和 `--tasks 076 092` 分批采集，按上文使用不同的全新输出目录。
+- 在独立发布版环境运行 `PYTHONPATH="$PWD/src" unshare --net -- "$base/.venv/bin/python" scripts/check_osworld_v21_initial.py "$base"`。脚本校验发布版、任务、素材及最近一次默认内存实测记录。015 和 076 的来宾文件必须与官方输入完全相同；前者调用原版文档指标，后者按原版分项和权重复算。092 检查来宾原有模板摘要未变，并要求本次官方日志仅有演示稿存在项得分。仅输出归因，不能替代实机成绩或用于扣除初始分。历史未记录摘要或模型调用数的批次不满足此检查。
+
+- 默认严格复算要求文件始终未变。若 015 出现判分期改写，只有在新批次已采集三时点摘要和评分缓存证据后，才能显式加 `--include-grade-change` 单列。要求 WAIT 前和判分前都等于官方输入，评分器的结果副本等于判分后文件，参考副本等于已校验官方参考文档；评分器副本结构成立且无拟合图，原始输入单独复算。输出 `unchanged=false`、`change_stage=grading` 和 `component_basis=original_input`，不能据此声称改写前后文档内容相同。先将自检输出写到新文件，成功后再更新 `inventory/initial-audit.json`，不能用失败输出覆盖已有证据。
+
+#### 非零 WAIT 的局部正例（不计入台账）
+
+`PYTHONPATH="$PWD/src" unshare --net -- "$base/.venv/bin/python" scripts/check_osworld_v21_positive.py "$base"` 用原始材料构造小范围编辑，调用固定版本的官方分项函数。015 根据两份相同砝码的已知受力补齐其余六个力值；076 按第六页备注将预算表全部左对齐，检查其他各页和备注的分数不变；092 用指令中的文字和深色背景制作空白对照与单页演示稿。报告中的 076 是**未加权**分项，092 只测演示稿正文和背景，不含文件存在分、Blender 或视频。参考文档仅交给评分器，不用作提交物。
+
+独立来宾模式只允许 015、076、092。先按正常流程初始化、留存首帧，确认目标路径的初始状态，再上传上述局部正例、检查来宾文件摘要，调用原版判分并回收。不会运行策略或执行 WAIT；不测 GUI 编辑技能。只写 `positive.json`，不写 `result.json`，不能当作 Worker 验收清单或真实成绩。
+
+015 专项要求初始路由为首页、卡片唯一且可见、视频首尾 Range 正确。仅在本次一次性浏览器会话中点击卡片和播放器，验证同源指定视频播放至少 1 秒且帧数大于 1。播放后关闭原稿、上传并重新打开局部编辑稿；官方保存可能重写文件，因此还要核验判分缓存与判分后文件相同、受力列逐格一致。此检查不会更改初始路由或清除 WAIT 台账的复核标记。
+
+```bash
+out="$base/positive-$(date +%Y%m%d-%H%M%S)"
+mkdir -m 700 "$out" || exit 1
+for t in 015 076 092; do
+  PYTHONPATH="$PWD/src" "$base/.venv/bin/python" scripts/check_osworld_v21_docker.py "$base" \
+    --disk /home/github/osworld-vm/v2.1/osworld-v2-ubuntu-x86.qcow2 \
+    --task "$t" --positive --output "$out/$t" || exit 1
+done
+```
+
+#### 判分期间文件变化（仅本地 WAIT 诊断）
+
+按上方 KVM 命令分两批追加 `--trace-grading --tasks 003 004 053 054` 与 `--trace-grading --offline-compat --tasks 061`，分别使用全新的 `--output` 目录。061 仍需已校验的 Darktable 安装包。此选项不与联网、站点或模型判分共用，不植入操作，不改官方判分逻辑。`grade_calls` 仅在 `finish_at_step_limit` 内记录官方评分、后处理、命令执行及特定导出函数的 Python 入口次数，不代表命令执行成功。未开启取样的历史批次相应字段留空。
+
+- 对固定目标分别在 WAIT 前、WAIT 后且判分前、判分返回后读取 SHA256，再比对官方本次实际取回的缓存副本。`grade_input_verified` 对 003、004 检查首份文件是否匹配已校验的原始 PPTX。`grade_effect` 比较判分前后两个时点，`absent` 仅表示两次均无目标，不排除曾产生临时文件。`grade_cache=matches` 表示判分后文件与评分缓存字节相同。
+- `grade_copy_check` 对缓存只做只读检查。`text_equal` 指按幻灯片 XML 成员名和段落次序拼接文字片段后相等，不能证明版式、图形、备注或其他元数据未变。`frame_decoded` 只证明视频第一帧可读，`image_decoded` 只证明 JPEG 能解码。结果不含文件内容。
+- 本地复核把判分期新建并取回的目标标 P1，把经输入核验、判分期改写并取回的原稿标 P2。保留官方分数；不能把文件存在归因给模型，也不能据此推断正例完成度。比较不同批次时，按尝试证据路径核对 `grade_trace`，不把未监测当作无副作用。
+
+- `slide_changes` 按 `presentation.xml` 及其关系文件中的播放顺序比较，不按压缩包顺序或部件名配对。只保留各类页数。`exact` 为同一页逐段拼接的文字相同，`empty_paragraphs` 仅增删空段，`normalized` 为 NFC 和空白归一后相同。其余分类用于区分重排、段落边界、符号等；`other_text` 不等于已经证实语义变化。004 可另记录 `locked_text_changes` 和 `mutable_text_changes`：在官方判分返回后用该版本的原生提取函数分别对原稿和缓存副本比较，不重跑评分。未检查时留空。
+
+#### 私有 Docker/KVM 单题冒烟（不签发验收）
+
+`PYTHONPATH="$PWD/src" "$base/.venv/bin/python" scripts/check_osworld_v21_docker.py "$base" --disk /home/github/osworld-vm/v2.1/osworld-v2-ubuntu-x86.qcow2 --output "$base/docker-smoke-new"`。默认 001，可用 `--task` 选择 `scripts/check_osworld_v21_docker.py` 的 `DESKTOP_TASKS`、`WEB_TASKS`、`APP_TASKS` 或 `HOSTED_PROFILES` 中的离线题；每次必须使用全新输出目录。003、004、053、054 启用判分期取样，076 使用原始任务要求的 60 GiB 虚拟根盘。实际挂载的根文件系统与虚拟盘分别计量：未请求扩容的 50 GiB 基盘不要求文件系统占满虚拟盘。需要本机 `$base/docker-v21/runtime.tar`，旁边的 `runtime.json` 记录发布镜像引用、linux/amd64 配置 ID、归档摘要与层数。此包使用只读本地镜像层及其 tar-split 元数据，逐层核验解压摘要后按固定顺序封装，非任意 `docker save` 包；探针同时固定归档 SHA256 和导入后的配置 ID。
+
+新建独立网络、PID 和挂载命名空间，守护进程仅在该网络内启用 Docker 网桥，无默认路由。容器只读挂载 Ubuntu 基盘、使用 `/dev/kvm`，仅向私有回环发布三个端口（082 额外发布 3000）；使用平台 `OsworldV21Runtime` 和官方 `DesktopEnv`，核验首帧、模型入口计数、终态、匿名卷和临时目录回收。证据独立于 `batch-*` 台账，不能作为完整 Worker、网站、联网或判分服务验收。
+
+- 视频组：`--task 015`、`050`、`056`、`058`、`060` 自动启用下文的按题视频及图片镜像。报告按题去重，`verified_ranges` 按每个视频首尾两段计，不按页面请求次数计。050 的文章站点只检查服务和下载响应头，不把未打开的文章标签当成缺失。015 的 `document` 独立比较评分器实际取回副本与原稿、判分后文件；即使分数相同也不能假设三个文件一致。
+- 离线安装组：`APP_TASKS` 共 16 题，私有 Docker 探针按题自动选用 `offline-setup-v15`，仅 064 使用独立的 `offline-libero-v3`。不改变生产 Worker。061、064、093 分别只额外挂载已校验的 Darktable SquashFS、LIBERO 依赖包、KDE Snap，容器挂载与来宾设备均只读。030、061、064 显式申请 50 GiB，047 申请 60 GiB，107 申请 80 GiB；093 原任务没有容量请求，仅离线安装阶段将根文件系统扩至现有 50 GiB 盘容量，`requested_gib` 仍为空。以上均核对扩容后的实际挂载容量。
+- 外层探针看门狗默认 900 秒，093、107 和托管组五题为 1800 秒，覆盖校验、启动、原有 setup 重试及销毁；不改变来宾命令时限、WAIT 步数或评分规则。外层超时只记录 `TimeoutExpired` 和时限，不保留分数，也不推断容器与卷已通过正常回收检查。
+- 002、022、024、029、089 检查来宾本地页面，不启用站点镜像。002 记录课程数，022 记录六站及本地、站点 PDF 数量，089 核对两个参考 PNG。029 核对已验证的初始清单摘要，分别比较 WAIT 前后、判分前后和评分缓存副本；保留失效外链及缺图复核，不用判分后文件补齐缓存。030 检查项目依赖及两个编辑器；其余图形应用按题核验版本或窗口，064 单独检查安装流程。报告同时列出 KVM 和 Docker 的配置名，不同版本只能对照观测；单步 WAIT 不验证正例。
+
+#### 私有 Docker 托管组（五题各用独立目录）
+
+- 026（GitLab、TeamChat）、057（Overleaf）、072（Overleaf、TeamChat、WandB）在每题私有命名空间内只启动一个守护进程，托管容器和来宾容器由它共同管理。MongoDB、Redis 只监听该命名空间的回环。来宾启动前和销毁后分别核对 `services_before`、`services_after` 中运行的服务名，再关闭站点，最后核对容器和卷是否清空。不同题不共用守护进程或数据库。057 要求 80 GiB 根盘。只有 026、072 启用官方图片镜像，缺图照常标记复核。
+- 081 使用独立的 Overleaf Collab 编译器；`compiler_pdf_verified` 仅说明独立样例成功生成 PDF，不是任务项目的编译结果。
+- 082 在 100 GiB 来宾中使用只读 `guest-082.tar`，核验四个来宾镜像及官方 Compose 启动后的健康状态。外层私有网桥指定 `10.82.0.1/24`，与内层 Docker 常用网段和官方 Compose 网络分开；仅本题在私有回环额外发布 `127.0.0.1:3000`，并验证 MailHub 与来宾 `localhost:3000` 模拟控制台两个页面。`aws_outer_gateway`、`aws_loopback_port`、`readonly_media`、`guest_aws_verified` 均为必需证据。不连接真实 AWS。
+
+#### 私有 Docker 联网题（与离线台账分开）
+
+26 个 `ONLINE_TASKS` 只能显式指定 `--online-setup` 或 `--online`，输出在 `$base/online-*/<三位题号>/`。不允许与离线模式、共享槽位或独立判分混用。以下两种模式均使用新的隔离来宾，保留官方 60 秒等待、首帧摘要和销毁检查。代理监听本次私有 Docker 网桥的实际网关地址，不使用裸 KVM 的 `10.0.2.2`。016、036、039 可指定 `--mirror-site-images`，只用于本地模拟站点。041 单独启动 GitLab，要求来宾前后服务名一致。023 请求 32 GiB，但不缩小 50 GiB 基盘，分别验证实际虚拟盘和挂载容量。
+
+- `--online-setup` 不建上游连接，来宾向本地拒绝服务发起 `probe.invalid` CONNECT 并核验 403。初始化后只检查已有页面和依赖，不执行 WAIT、模型调用或判分。`setup.json` 中 `setup_observed` 只说明已取得首帧并完成检查，公网标签页的缺失和超时照实保留，不表示联网成功。没有 `result.json` 或分数。
+- `--online` 仅用于已获准联网的独立诊断；须给父进程显式配置 `OW21_HTTP_PROXY`，不从全局代理自动回退。无认证代理可用 `http://host:port` 或 `https://host:port`。需要 Basic 认证时只接受 HTTPS 上游，由凭据管理器同时注入 `OW21_PROXY_USERNAME` 和 `OW21_PROXY_PASSWORD`；不要在 URL、命令行或日志中填写凭据。上游 TLS 校验证书链及主机名；未指定信任库且 Python 默认 CA 列表为空时尝试系统 CA 包。认证头仅由父进程在已验证的代理 TLS 连接内添加，子进程和来宾不继承认证配置。此功能仅适用于 Docker 入口，裸 KVM 的 `--online-proxy` 仍仅接受无认证 HTTP URL。父进程通过独立 Unix 套接字提供上文白名单 CONNECT，来宾核验真实 TLS/204 后才执行单步 WAIT。`result.json` 仅与同组 KVM 记录对照，不向离线台账补位。公网目标未就绪、缺图、页面打开超时仍为复核项。两种模式不得共用题目目录。
+
+075 的 Docker `--online` 诊断单独标记 `online-https-v12-figma-static`。只在该题对应的独立网关允许 `static.figma.com:443`，用于 Figma 动态脚本、字体和设计数据；不放开通配域名，不改变其他题、断网初始化或裸 KVM。新配置下，即使正文就绪，没有可见画布也保留复核。历史 `online-https-v11` 报告按原口径读取。正式 Worker 的出口需独立配置与验收，不能沿用诊断通过结论。
+
+```bash
+# 例：016 只做断网初始化。每题单独指定；批次目录事先建好。
+out="$base/online-setup-new"
+mkdir -m 700 "$out"
+PYTHONPATH="$PWD/src" "$base/.venv/bin/python" scripts/check_osworld_v21_docker.py "$base" \
+  --disk /home/github/osworld-vm/v2.1/osworld-v2-ubuntu-x86.qcow2 --output "$out/016" \
+  --task 016 --online-setup --mirror-site-images
+# 批次全部结束后，按模式读取；未运行的题为 not_probed，证据不足为 unverified。
+PYTHONPATH="$PWD/src" .venv/bin/python scripts/report_osworld_v21_online.py "$out" --online-setup
+```
+
+**26 题联网 WAIT 批次**：在项目根目录的交互终端使用以下命令；`--gap` 隐藏输入账号和密码。仅当当前终端已通过安全渠道注入指定 GAP HTTPS 入口的 `https_proxy` 时，可改用 `--gap-env`。两者均不传时只使用上述 `OW21_*` 专用配置。不要把密码写入命令或仓库。`no_proxy` 不改变来宾白名单或开启直连。
+
+```bash
+base="$PWD/var/osworld-v21"
+HOME="$base" TMPDIR="$base/tmp" TMP="$base/tmp" TEMP="$base/tmp" XDG_CACHE_HOME="$base/cache" \
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" "$base/.venv/bin/python" \
+  scripts/run_osworld_v21_online.py "$base" --gap --jobs 5
+```
+
+加 `--preflight-only` 只验证代理 CONNECT、目标 TLS 与 HTTP 204，不启动来宾。完整模式先预检，再单独运行 009；仅在其判分证据有效、公网页就绪且未出现页面打开超时后，才继续其余 25 题，016/036/039 自动启用模拟站图片镜像。报告写入全新 `$base/online-live-<时间>/report.json`，`review` 仅表示有分且待复核。此入口不运行离线组或模型判分组。
+
+复测使用全新的同级目录；汇总时按执行先后追加 `--retry "$base/online-setup-B"` 等目录。同题取最后一次尝试，早期记录列入 `previous`，不因最新记录失败而回退。`--online-setup` 报告的 `measured` 恒为 0，禁止将它当作联网 WAIT 成绩。
+
+#### 私有队列证据复算（仅诊断）
+
+在仓库根执行 `PYTHONPATH="$PWD/src" .venv/bin/python scripts/report_osworld_v21_queue.py <批次一-preflight.json> <批次二-preflight.json> ...`。显式选取在私有服务和真实来宾中执行固定 `ask_user`、`wait` 两步的多槽格式报告；不可传入单题旧格式、失败记录或模型评测结果。重试只选一份成功证据，失败原件另存。同题重复、跨联网分组、来宾/容器复用、未完成判分、队列或资源未正常回收会拒绝合并。仅核对记录，不重新连接对象存储或证明记录的来源。
+
+默认只接受离线 82 题的报告。加 `--online` 时仅接收同一出口、每份一个联网任务的队列报告，核对来宾 HTTPS、私有网桥、公开标签页、适配安装与模拟站点；`agent:8891` 与 `GAP:8893` 必须分开复算。网络受阻、未判分、仅初始化或 WAIT 报告不能用来补位。`not_probed` 表示所选报告中没有覆盖的本组题目（离线 82、联网 26），不是从未尝试的题目。`review_signals` 仅来自本次报告可见的非零诊断分、页面未就绪、缺图和播放器状态；不清除既有 WAIT 台账的判分副作用、文件传输等复核标记。严格、离线安装和网站组逐题保留 `profile`。结果不可作为正式验收清单、覆盖心跳或模型成绩。
+
+离线角色组（16 题 Judge、5 题模拟用户）每份报告只允许一个任务。`role_deliveries` 是实际交付次数，不是得分。模拟用户要求恰好交付一次且核对下一步问答回填；035、077、079、087、090 的固定两步探针必须有判分交付，且每份回复均通过格式检查。其他 Judge 题可能在调用前结束判分，交付 0 次只证明角色就绪与正常释放，不能作为模型判分实测。角色启动失败、请求异常或未回收均不能纳入成功批次。
+
+#### Docker 离线逐题台账（与 KVM 分开）
+
+从仓库根运行 `PYTHONPATH="$PWD/src" .venv/bin/python scripts/inventory_osworld_v21_docker.py "$base"`。输入为 `inventory/report.json` 和 `$base/docker-*/result.json` 或 `$base/docker-*/*/result.json`，只扫描这两层，不进入容器写层。生成独立的 `docker-inventory/tasks.csv` 和 `docker-inventory/report.json`，不写原 KVM 台账。请在批次全部销毁后汇总，迁移证据时保留结果文件时间戳。
+
+- 固定 82 道离线题，每题按主依赖归入普通桌面、模拟网站、专用托管站点、离线安装或独立判分服务。`needs_judge` 和 `not_probed` 都没有 Docker 分数。`review` 表示有判分但仍需复核，不能等同于任务或 Worker 通过。
+- 单题与共享守护进程分别复用各自的证据检查，保留 `scope`；按 `result.json` 修改时间取最近一次诊断，不挑最好分。故障演练中的预期中断单列 `interrupted`，不算 WAIT。失败尝试不补零；历史缺少磁盘证据、未完成的共享组及校验异常在 `rejected` 中列明。`status.json`、启动前失败日志及尚无最终结果的目录不作为判分证据。
+- `same_wait` 只比较同一题两端的 WAIT 数值；`same_profile` 仅标识配置名是否相同，`same_status` 单列复核状态。早期 `legacy`、`standalone` 和旧版兼容配置不能替代同协议复测。没有比较像素是否相同，也不由负例推断正例可评分。
+
+- 网站组 `checked_pages` 是核验的页面类别数，`site_images` 记录各页的缺图和镜像计数。`same_missing_images`、`same_missing_sources`、`same_missing_roles` 仅在两端均记录相应字段时比较，空白不等于一致。页面打开超时即使最终可见也保留复核；共享日志不能定位到单个槽位时整组标记。091 要求 60 GiB 根盘，098 必须同时有 VisaApplication 和本地教程页。`PLAIN_SITES` 的 9 题不启用镜像，仍使用官方图片索引做只读来源分类。
+- 005 默认沿用官方启动顺序。仅诊断时可指定 `--task 005 --claim-ready` 和新的输出目录：在官方唯一的 `google-chrome --new-tab` 命令前，等待本次来宾回环映射的 Chrome 就绪，不增加打开页面的动作、不更改命令参数。单列 `isolated-web-v3-images-chrome-ready` 及 `chrome_ready_ms`；兼容配置取得有效分数不能认定原配置已通过。旧失败记录保留在 `attempts`。
+
+#### 015 判分取件时序（仅私有 Docker）
+
+`--task 015` 在官方判分期间通过 Python 3.12 `sys.monitoring` 记录控制器执行和两次取件的入口、返回相对时间以及取件返回字节的 SHA256。探针不额外请求文件，不插入等待，不保存命令参数或文档正文。`document_evidence` 对新记录要求顺序为执行、结果取件、参考取件，返回摘要分别匹配实际评分缓存和已核验参考文档；旧记录没有时序字段时不推断。`command_return_to_fetch_ms` 是保存命令所在控制器函数返回至结果取件开始的时间，不是应用写盘完成时间；`fetch_duration_ms` 是结果取件函数耗时。评分缓存与判分后文件是否相同单独记录，不用后者替代实际取件证据。
+
+#### Docker 并发与隔离网站诊断
+
+- 同一宿主、同一次开机，在 `$base/docker-组名/题号` 分别并发执行上面的单题命令，同一组不混入之前的尝试。完成后运行 `.venv/bin/python scripts/report_osworld_v21_docker.py "$base/docker-组名" --tasks 076 053 054`。报告核对首帧摘要、官方终态、模型调用、只读基盘、运行条件及清理标记，比较同题本地 KVM 最近一次记录。`review` 表示诊断已判分但仍需复核，单题命令退出 1；失败、缺帧或未清理不得计为并发完成。
+- 并发区间从每个容器验证通过算到开始销毁，取所有区间的交集，不代表所有任务同时执行 WAIT。每个进程各用一个私有 Docker 守护进程；比对网络、PID、挂载命名空间、容器 ID、写入层路径摘要和来宾启动 ID 摘要，允许不同命名空间使用相同的三个回环端口。这不是单个共享守护进程多槽位验收。
+- 018、031、038 自动使用 `$base/isolated-web` 的本地构建和已核验官方图片。先在仅有回环的私有命名空间启动模拟站点并检查同会话身份保持和新会话隔离，再启动私有 Docker。仅将本次私有网桥网关的 80 端口转发至本次回环 HTTP 路由，路由按模拟站点 Host 白名单分发；来宾通过临时 hosts 和回环 DNS 访问。仅诊断进程使用 `ow21.test`，不设置正式站点后缀。按上例替换 `--tasks 018 031 038` 汇总。页面计数不能证明任务全流程可用。
+
+#### 单守护进程三槽位轮换（仅离线诊断）
+
+在上面的 Docker 单题命令中改用 `--shared-slots`（与 `--task` 互斥），输出选全新目录如 `$base/docker-shared-new`。复算：`.venv/bin/python scripts/report_osworld_v21_docker.py "$base/docker-shared-new" --shared-slots`。此模式与每题独立守护进程的 `--tasks` 报告不混用。
+
+同一个私有 Docker 守护进程、同一个容量为 3 的 `OsworldV21Runtime`，并发启动 001、053、054。001 完成 WAIT、判分并销毁后，076 复用释放的三端口，使用独立的扩容根盘。随后依次结束 076、053、054。每阶段核对存活容器、匿名卷、端口及绑定，要求数量依次为 3→2→3→2→1→0。对每个存活来宾重新请求截图而非复用观测帧，核验启动 ID、容器、写层及卷身份不变，并只读检查该题专属输入存在且其他三题所选输入不存在。截图不要求像素相同，输入抽查不代表所有文件或网络隔离验收。
+
+模型调用计数覆盖整个进程，任务判分串行进行。顶层 `complete` 只表示轮换和清理流程完成，逐题 `review` 与官方 WAIT 分数另列；不写入 `inventory/`，不作为 Worker 上线依据。
+
+#### 单槽位异常退出（仅私有离线 Docker）
+
+启动与复算命令均将 `--shared-slots` 换成 `--recovery`，使用独立新目录。只在本次探针的私有命名空间和 Docker 套接字内，对已验证 ID、只读盘、端口和自动回收设置的 001 容器模拟异常退出。故障发生在首帧就绪后、执行 WAIT 前；要求实时截图报错，不能用缓存帧证明存活。随后由探针显式调用运行时销毁，检查端口及环境映射已释放，再由 076 接替。001 只能记 `interrupted`、无分，不能与普通轮换结果混用。其他槽位照常执行输入抽查、实时截图、WAIT 和判分。该流程不验证生产调度器自动发现故障、自动重试或重新派单。
+
+#### 同一套模拟网站的三槽位轮换
+
+将启动与报告命令的 `--shared-slots` 都换为 `--shared-web`，使用全新目录（如 `$base/docker-shared-web-new`）。同一个守护进程、同一个运行时仅启动一套 MailHub、TeamChat、CloudCRM。先并发初始化 018、031、038，018 判分并销毁后由 028 复用端口，再依次完成 028、031、038。与桌面组一样核对容器、卷、端口、写层、实时截图和来宾启动身份；网站组不使用桌面组的文件抽查。
+
+- 每轮通过现有浏览器标签页检查对应站点的展示接口。比对官方输入中的邮件、频道或客户记录标识集合，要求初始记录全部存在、无重复、无额外记录。018 另允许该题 `time_data` 预置的定时邮件子集，不接受操作触发的邮件或其他题目记录。不修改任务或站点数据、不读取会话凭据、报告不保存标识或正文。
+- 实机阶段比对集合，报告只核对已记录的站点、每轮记录数及次数，不能仅靠计数重新证明集合相等。只证明所选集合在取样时未发现串扰，不代表任意写操作、全部状态字段或正式网站部署已验收。
+
+#### Docker 多阶段负例
+
+单题入口 `--task 069` 使用隔离 MailHub 和 Calendar。只执行一次 WAIT，按原始阶段规则在步数上限判分；`phase_probe` 要求 4 个阶段中仅第 1 个实际判分，且得分低于 0.35 后终止。不得通过改分或跳过门槛启动后续阶段。页面缺图仍归 `review`。独立正例 `phase-control-0101-190658/control.json` 在断网来宾的模拟站点使用正常日历和发信接口构造业务结果，通过平台 `ask_user`（本题无模拟器，使用官方默认回复）和 `terminate` 驱动四阶段，逐阶段核对指令、步数边界以及动作、问答重置。该夹具不验证模型 GUI 操作、外部模拟用户、前端自动刷新或消费者端工作记忆，不能计入 WAIT 或正式成绩。
+
+#### 模拟用户与判分服务检查
+
+声明判分角色的正式 Worker 在每次单题或分阶段评分时，分别核对当前执行上下文中官方同步 `generate_text`、`generate_chat` 的调用与有效返回次数。服务异常被上游捕获、空回复或 SDK 的 `[refusal]:` 回复会导致执行失败，不把数值返回当作成绩；未调用模型的正常零分仍保留。计数不保存提示或回复，不验证非空回复是否截断或符合各题格式，不能替代专用网关的交付与格式检查。
+
+正式 `worker_runtime` 在注册前按验收清单读取已校验的任务源文件，检查该子集所需的角色配置。固定版本中 20 题直接导入判分客户端（离线 16、联网 4），6 题声明 LLM 用户（离线 5、联网 1）；023 为脚本模拟，不要求模型。只看 WAIT 有五题调用模型会漏掉完成动作后才触发判分的任务。每种必需角色分别检查下述四个字段，拒绝全局凭据回退、内嵌认证信息的地址和 `synthetic-` 测试密钥。静态检查不证明服务可用或模型判分质量；仍需在对应节点验证真实端点与任务交互。单题冒烟不注册，不执行这项正式启动检查。
+
+从仓库根执行 `PYTHONPATH="$PWD/src" "$base/.venv/bin/python" scripts/check_osworld_v21_services.py "$base/release"`。默认只开临时回环 HTTP 服务，用合成问答和纯色 PNG 检查官方模拟器、重置历史、官方图文判分客户端的请求路由及响应解析。`mode=loopback` 不是模型成绩或真实服务可用证明。该检查不加载任务、截图或判分参考文件，不向实机探针提供任何回答。
+
+仅在准备好的独立服务环境显式加 `--live` 才发送合成请求。须由凭据管理器分别注入 `OSWORLD_USER_SIM_{PROVIDER,MODEL,BASE_URL,API_KEY}` 和 `OSWORLD_EVAL_MODEL_{PROVIDER,NAME,BASE_URL,API_KEY}`，使用 `openai` 或 `openai_compatible` 聊天补全接口、HTTPS 或回环 URL。不要复用其他实验的模型或全局密钥。此检查只测请求链路，不验证具体任务判分质量。
+
+**仅判分服务的预检**：`PYTHONPATH="$PWD/src" "$base/.venv/bin/python" scripts/check_osworld_v21_judge.py "$base/release"`。默认只连本地合成服务；经授权后加 `--live` 只需四项 `OSWORLD_EVAL_MODEL_*` 配置，不需要模拟用户。通过实际判分网关、官方 SDK 和计数器分别检查空匹配列表、红蓝双图编号回复及双图 YES/NO 回复，每类恰好一次有效交付。回环服务只接受固定自造文本及按红、蓝顺序编码的两张测试 PNG。仅使用自造输入，不导入题目，不写实机台账，不能用于补分。预检通过不证明真实任务的判分质量。
+
+**私有 Docker 判分输入检查（不计分）**：035、077、079、087、090 必须显式选择 `--judge-input` 或 `--live-judge`，其余题均禁用这两个选项。035、077、079 自动启用隔离网站和已校验的图片镜像，077 要求 60 GiB 根盘。087、090 不启动站点。输入检查不启动判分网关；官方评分器第一次进入 `generate_text` 后，检查非空文本及预期图像数量，解码图像后即中断，不构造模型请求、不返回答案、不验证后续调用。保留 `input.json`、首帧及诊断日志，不生成 `result.json`，不参与有效判分统计。
+
+```bash
+# 在专用本地环境运行，所有目录须为 /home 下的新目录；此处以 035 为例。
+out="$base/judge-input-new"
+mkdir -m 700 "$out"
+PYTHONPATH="$PWD/src" "$base/.venv/bin/python" scripts/check_osworld_v21_docker.py "$base" \
+  --disk /home/github/osworld-vm/v2.1/osworld-v2-ubuntu-x86.qcow2 --task 035 --judge-input --output "$out/035"
+# 仅当五题在同一批次并行运行、共同区间非空时可做下列联合核验：
+PYTHONPATH="$PWD/src" .venv/bin/python scripts/report_osworld_v21_docker.py "$out" --judge-inputs
+```
+
+**私有 Docker 实际判分**：仅在下述专用服务获授权、配置齐备且合成预检通过后，使用同一单题命令将 `--judge-input` 换成 `--live-judge`，输出改为全新的 `$base/docker-judge-live-<批次>/<题号>`。父进程持有配置，通过本题私有 Unix 套接字提供网关。子进程仅接收判分模型名和配置标识，不接收服务 URL 或密钥。父进程在子进程退出、临时目录清理和调用计数核对后写 `result.json`。全批次结束后用 `inventory_osworld_v21_docker.py` 汇总，只有独立的 `private-docker-live-judge-wait-only` 记录且证据齐备才可计分；KVM 未取得分数或 `judge_id` 不同则不生成 `same_wait`。
+
+仅对本机专用回环服务，可以给 `check_osworld_v21_docker.py --live-judge` 的父进程显式设 `OW21_SLOW_LOCAL_JUDGE=1`，将上游读取上限从 120 秒延至 600 秒，Unix 客户端从 140 秒延至 620 秒。非回环服务拒绝启用。整题仍限制 1800 秒，官方请求、输出 token 限制、回复格式、交付计数与失败判定不变。实际模型、精度及资源需随批次另记，探针的 `judge_id` 不能替代模型权重核验。
+
+**五道缺分题的独立判分复测**：仅在已授权接收官方判分材料的 V2.1 专用服务就绪后使用 `--live-judge`。由凭据管理器向父进程注入 `OSWORLD_EVAL_MODEL_{PROVIDER,NAME,BASE_URL,API_KEY}`，不需要用户模拟器配置。035 会发送表格判分材料；077、079、087、090 会发送官方对照图和待判图，需要支持双图输入及 `max_completion_tokens` 的聊天补全接口。未配置时启动前即拒绝，不能用合成服务补分。沿用 KVM 命令及独立目录，分两次执行：
+
+```bash
+# 附加参数，两个批次各自保留原始证据，不自动跳过已完成题。
+--live-judge --tasks 035 077 079 --sites-dir "$base/isolated-web" --mirror-images --output "$base/batch-judge-web-A"
+--live-judge --tasks 087 090 --output "$base/batch-judge-app-A"
+```
+
+仅在官方判分阶段通过本次尝试的 Unix 套接字请求父进程指定的服务，不向 VM 开公网，不传递真实服务密钥给子进程。父进程不跟随重定向，不继承系统代理。台账用 `offline-judge-v1-*` 和不含密钥的 `judge_id` 区分配置；官方 `generate_text` 次数、已交付数 `judge_delivered` 和格式通过数 `judge_valid` 须相等且非零，且不允许 `generate_chat`。缺失、拒答、截断和格式错误不补零。此模式不是正式模型评测。
+
+**默认模式**：离线 WAIT 子进程不继承以上配置。在 Python 3.12 下仅统计官方 `model_client.generate_chat` 和 `generate_text` 入口次数，不采集参数，不替换返回值。只要触发调用，即使评分器捕获异常返回 0，报告也标为 `model_service_required`，不保留分数。计数是函数调用数，不是发出的 HTTP 请求数；历史空值表示未监测，零次也不证明正例判分器或 `ask_user` 可用。若日志出现页面加载超时，台账另标 `page_open_timeout` 复核。007 核验实际引用的 `task_007_hitl/`；092 仅初始化目录并启动 Blender，无独立素材目录。
+
+#### 隔离网站诊断
+
+`--sites-dir` 仅支持 `scripts/osworld_v21_sites.py` 映射的离线题，不与 `--offline-compat` 混用。每个探针用独立网络、PID 和挂载命名空间，只有回环接口，站点进程及用户状态不跨题复用。仅在私有命名空间绑定站点路由和解析，来宾连接临时站点；不挂宿主 Docker Socket。先检查会话身份和前后端，再执行官方 setup 和只读浏览器检查；不把页面内容传给模型。`isolated-web-v2` 仅在一次性来宾中将站点写入 hosts、把 DNS 指向来宾回环并限制重试。没有外网路由时，这可避免 DNS 重试耗尽 QEMU 用户态网络的文件描述符。历史 `isolated-web-v1` 结果保留，不覆盖原始失败记录。
+
+准备目录：使用匹配发布版本的 OSWorld-web 子模块构建，`mailhub_web` 放 `mail/`，其他模块以站点名建目录。各 Vite 前端按锁文件安装，以 `VITE_API_BASE=/api` 构建 `frontend/dist`；FastAPI 使用各自的 `backend/app`，仅共用锁文件相同的 `mail/backend/.venv/bin/python`。Calendar、TravelHubPro、Trippza、DinoGame、SlidePuzzle、GLBViewer、ReviewSphere、AWSConsole、WandB、VisaApplication 需要各自的 `<站点名>/.next/standalone`（含 `public` 和 `.next/static`），Node 在 PATH 中。052、070、073、100 使用官方内置初始状态，只有这四题在隔离网站模式下可不含独立素材目录。098 的默认断网诊断不启用代理，同时检查 VisaApplication 和来宾本地教程标签页。005 的 `insurance_claim_web` 放 `insurance-claim/`，直接提供官方静态 `frontend/`，无需 npm；单独按其 `backend/uv.lock` 安装 `backend/.venv`。008 的 ExpenseFlow 与 MailHub 共用同锁运行环境。站点状态接口需支持 `/api/state`。从平台仓库根运行：
+
+```bash
+PYTHONPATH="$PWD/src" "$base/.venv/bin/python" scripts/check_osworld_v2_batch.py "$base/release" \
+  --disk /home/github/osworld-vm/v2.1/osworld-v2-ubuntu-x86.qcow2 --usr "$base/qemu/usr" \
+  --sites-dir "$base/isolated-web" --output "$base/check-web" --tasks 013 020 038 043 --jobs 2
+```
+
+Eventix 使用独立的 `eventix/backend/.venv/bin/python` 和与官方版本一致的 `eventix/data/`；每题复制一份数据，服务通过 `DATA_DIR` 指向临时副本。VaultBank 使用与 MailHub 一致的依赖锁。保留相同的默认内存和试题参数，先运行 `--tasks 021 038 046` 检查 DNS 隔离效果。
+
+可选的 `--mirror-images` 必须与 `--sites-dir` 同用，结果标记为 `isolated-web-v3-images`，请使用独立输出目录。只在 MailHub、TeamChat、CloudCRM、Eventix 的展示接口 GET 响应中，将 `avatar`、`icon`、`imageUrl` 字段精确匹配到已验证的官方 `shared/external_images` 原图。保留 Picsum 原始地址的字段按完整 URL 的 SHA256 前 20 位匹配同域唯一已验证文件；无匹配或多义时保持原样，不抓取外部图片。既不改 `/api/state` 和写请求，也不改附件、正文或非匹配外链。首帧检查的 `mirrored_images` 为成功显示的本地镜像图片数量，非文件去重数；缺图仍需复核。镜像是独立的环境诊断配置，不得替代原版验收。
+
+StreamView 使用独立的 `streamview/backend/.venv` 和本模块 `uv.lock`。在上述网站命令中改用 `--tasks 058 060 --mirror-streams --output "$base/check-stream-avatars"`。该选项只允许 015、050、056、058、060，隐含图片镜像。015 只映射 `shared/labplot.mp4`，不以同名题内文件代替；058、060 都引用 `task_058/` 下三份视频。仅在 GET 展示接口及前端自动更新历史后的展示响应中精确匹配已核验的 `videoUrl`、`watchUrl`、`thumbnail`、`channelAvatar` 和已有图片字段；探针不主动写历史，不代理外部视频。
+
+`local_videos` 按题去重。旧记录 `seekable_videos` 只确认前 16 字节的 HTTP 206 与长度；新探针额外要求首、尾各 16 字节的 HTTP 206、Content-Range（含文件总长）及响应字节均与本地素材一致，`verifiedRanges` 是每题通过的不同区间数。015、050、056 还在既有页面检查对应播放器元数据，050 要求两个不同目标；058、060 不要求初始页有播放器。不导航、不启动播放，不能据此证明全片可解码。
+
+#### 026 / 041 GitLab 与 057 / 072 标准 Overleaf（仅本地诊断）
+
+沿用上面的 KVM 命令，使用 `--sites-dir "$base/isolated-web" --jobs 1 --timeout 1500` 和全新的 `--output`。026（GitLab、TeamChat）、057（Overleaf）、072（Overleaf、TeamChat、WandB）离线执行；041 单独传 `--tasks 041 --online-proxy "$OW21_HTTP_PROXY"`，还须核验 GitHub 页面。026、072 可另开 `--mirror-images` 批次，保留未镜像结果。不要给这四题传入共享 GitLab 或 Overleaf 的地址和凭据。
+
+- 需要本机 `dockerd`、Docker CLI、overlay2、专用 Python 环境和私有 PID、挂载、网络命名空间。每次尝试将 `/run`、`/tmp`、`/var/tmp` 绑定到 `/home` 下的临时目录，启动专属守护进程与全新数据库。`--network=host` 只指该题的私有回环网络，SDK 仅连接其中的 `unix:///run/ow.sock`。镜像只从本地载入，容器不向宿主机发布端口。临时 GitLab API 令牌由新实例生成，不写入台账。
+- 本机 `$base/app8/` 保留四份 amd64 manifest、校验后的层和打包脚本。`$base/isolated-web/overleaf/` 是这组服务的本地输入目录。`gitlab-ce.tar` 使用 GitLab CE 19.7.0；`sharelatex.tar`、`mongo.tar`、`redis.tar` 分别对应官方 Compose 指定的 6.1.2、8.0.20、7.4.8-alpine。归档需使用 `ow21/<文件名去掉 .tar>:locked` 标签。标准 Overleaf 还需 `overleaf_web/web-compose.yml`、`tex.lock` 及官方 Dockerfile 指定的 14 个 TeX Live 2025 追加包；校验值见 `scripts/osworld_v21_hosted.py`。这不是 081 的协作版服务。
+- `hosted_service` 记录经登录页探活并在来宾中确认了所需标签页的站点。初始页缺图仍需复核。WAIT 不验证 GitLab Pages 发布、完整编辑或编译提交链路，不构成正式 Worker 验收。
+
+#### 082 来宾 Docker 与 MailHub（仅本地离线诊断）
+
+单独执行 `--tasks 082 --sites-dir "$base/isolated-web" --jobs 1 --timeout 1400`，使用全新输出目录，不加代理、`--offline-compat` 或镜像图片选项。MailHub 在隔离命名空间运行；模拟 AWS 控制台和三个 AMI 只在 100 GiB 一次性来宾内加载。官方控制器通过该命名空间的回环端口 3000 访问来宾；不连接真实 AWS。
+
+- 准备机 `$base/app9/` 保存官方任务指定标签的 linux/amd64 清单、镜像层和 `pack082.py`。`release/cache/guest-082.tar` 还包括基盘 APT 索引 `app6/docker.lock` 核验的 `docker.io`、`containerd`、`runc` 和 Compose v2.26.1 插件。该包独立于官方素材，宿主及来宾都核对 SHA256，仅只读挂载。Docker 29 在首次启动前选用经典镜像存储，导入后核对四个配置 ID。
+- 探针只替换安装和拉取，使用官方 Compose、初始化、动作和判分。`guest_aws_verified` 表示初始化后健康检查通过；台账还要求 AWS 控制台和 MailHub 两个标签页均已加载。缺图即使 WAIT 0 也保留复核，不计作正式验收。
+
+#### 081 协作编译与 047 Wine（仅本地离线诊断）
+
+- 081 单独使用 `--tasks 081 --sites-dir "$base/isolated-web" --jobs 1`。`overleaf-collab` 用固定 OSWorld-web 的 `overleaf_collab_web` 构建 Next standalone，复制 `public` 和 `.next/static`。`tex-root` 是独立运行树，包含官方 `compiler/server.mjs`、Node 24.4.1、TeX Live 2025 及其动态库。脚本检查 npm 锁和运行树指纹；每次在独立命名空间复制新树、仅绑定 `/dev/null`，以 UID/GID 12001 降权运行编译器。仅针对隔离的 HTTP 测试域使用 `COOKIE_SECURE=false`，验证同一会话稳定、新会话隔离。先用与任务无关的短文档实测 `/compile` 返回 PDF，再执行官方站点初始化；`compiler_pdf_verified` 不代表原工程可编译。081 不是 057/072 的 Overleaf 服务。
+- 047 单独使用 `--tasks 047 --offline-compat --jobs 1`。`cache/wine11-amd64.tar` 为按文件名字典序封装的 USTAR，来源见 `$base/app7/{wine,wineubuntu}.lock`：WineHQ Jammy `wine-stable`、`wine-stable-amd64` 11.0.0.0~jammy-1 和基盘 Ubuntu 的 `cabextract`、`fonts-wine`。验证 WineHQ InRelease 签名、索引和包摘要，仅解包 64 位运行时，不安装完整多架构环境。原任务负责初始化 Wine 前缀、启动、关闭和判分；探针检查 Wine 版本、前缀、输入和窗口。不是模型通过游戏的证据。
+- 两题分别使用新的 `--output` 目录。上述依赖不在官方 1,084 个素材之内；本地构建及锁保留在 `$base/app7/` 和 `$base/isolated-web/overleaf-collab/`，不随代码发布。
+
+#### 057 宿主 LPIPS 自检
+
+`PYTHONPATH="$PWD/src:$base/app3/vision" unshare --net -- "$base/.venv/bin/python" scripts/check_osworld_v21_lpips.py "$base/release" --torch-home "$base/app3/torch"`。独立依赖目录使用 `torch==2.6.0+cpu`、`torchvision==0.21.0+cpu`、`lpips==0.1.4`、`sympy==1.13.1` 和 `mpmath==1.3.0`。先准备官方 `alexnet-owt-7be5be79.pth` 至 `hub/checkpoints/`，脚本在加载前检查它和 LPIPS 包内 `weights/v0.1/alex.pth` 的 SHA256。使用同图、异图检查官方 057 配对风格函数，距离缺失、退回边缘指标或无法区分时失败。只验证本进程的 CPU 判分依赖，不计入 057 实机覆盖，不影响 055 官方关闭 LPIPS 的配置。
+
+#### 002 / 022 / 024 / 029 / 061 / 089 / 093 / 094 / 103–107 离线兼容诊断
+
+原版严格诊断不变。仅批量探针显式传 `--offline-compat` 时使用 `offline-setup-v15`；默认 Worker、单题 `--smoke` 和其他题不启用。保留原版失败证据，兼容结果按实际 `setup_profile` 单独存放，不能补位原版成绩。`v1` 仅覆盖 022/029，`v2` 增加 002/107，`v3` 增加 002 课程列表检查，`v4` 增加 089，`v5` 增加 FreeCAD 和 3D Slicer；`v6` 增加 024/093/094，`v7` 和 `v8` 分别补齐 093 的 KDE、LXQt 运行时。061 的 `v9` 是单文件包实验，`v10` 换用本地 OSTree 仓库，`v11` 按完整分支名校验提交，避免与预装运行时混淆。旧批次仍使用各自历史标签。
+
+```bash
+# 联网准备机：002/022/089 用的来宾 wheel 和 002 的网页依赖，核验后将两个缓存目录同步给隔离验收机。
+.venv/bin/python scripts/check_osworld_v2.py "$base/release" --fetch-guest-wheels
+.venv/bin/python scripts/check_osworld_v2.py "$base/release" --fetch-planner-web
+PYTHONPATH="$PWD/src" "$base/.venv/bin/python" scripts/check_osworld_v2_batch.py "$base/release" \
+  --disk /home/github/osworld-vm/v2.1/osworld-v2-ubuntu-x86.qcow2 --usr "$base/qemu/usr" \
+  --output "$base/check-compat-v15" --tasks 002 022 029 089 107 --offline-compat --jobs 2 --timeout 1200
+```
+
+仅匹配固定发布版的初始化命令指纹。先核验 `cache/guest-wheels`、`cache/planner-web` 中本题所需的文件。探针在 WAIT 前只读检查浏览器或窗口，记录数量而非页面文本。缺图或页面尚未加载完成标记 `review`，前置检查失败不进入判分。兼容层不修改官方任务类、原始素材快照、模型动作或 evaluator。
+
+- 002：在一次性来宾离线安装表格依赖，复用预装 Flask。核验来宾解压后的 HTML 摘要，仅将四个外部脚本/样式引用改为同版本本地静态资源，保持字体相对路径。独立启动 Flask 后检查两份 PDF、jQuery、Bootstrap 和动态课程卡片；不能仅凭页面有控件就算成功。
+- 022：在来宾离线安装 PDF 依赖并检查六个站点和两类 PDF。
+- 024：`cache/guest-react-024.tar.gz` 仅含 `node_modules/`。取该题已校验 ZIP 内的 package.json 与 package-lock.json，执行 `npm ci --ignore-scripts --no-audit --no-fund`，将已验证的官方 Linux x64 Node 22.16.0 放在 `node_modules/.bin/node`（基盘 Node 12 不满足版本要求），保留原版 `npm start`。检查 localhost:3000 及实际渲染的控件与本地脚本。此归档、下列 Snap 和 deb 均需另备，不能通过 `--fetch-guest-wheels` 获取；缓存根目录为 `$base/release/cache`，文件名和摘要见 `osworld_v2_compat.APP_FILES`。
+- 029：用来宾启动接口运行原目录的 HTTP 服务，确认首页和清单文件可用。`v15` 仅在该一次性来宾中将 DNS 指向回环并限制重试，避免外链解析阻塞导航；不替换网页引用的外部图片。原站有刻意失效的图片域名，不能用其他图片补齐，仍计缺图并保留复核。
+- 061：使用 `--tasks 061 --offline-compat --jobs 1` 和独立输出目录。`cache/darktable-ostree.squashfs` 包含已核对的 Ubuntu `ostree` 工具和 `repo/`（bare-user-only）。准备机按 `DARKTABLE_REFS` 固定的三个 Flathub 签名提交导入，执行 `ostree fsck --verify-bindings`；本机清单及校验日志见 `var/osworld-v21/app3/flat/{refs.json,fsck-final.log}`。仅隔离探针挂载该只读盘，校验整包摘要后通过基盘已有的 Flathub 公钥执行 `pull-local --gpg-verify --untrusted` 和 `flatpak install --no-pull`。检查三个完整分支、官方 `darktable-cli`、GIMP 窗口、原图和初始输出不存在；不更改官方自动导出逻辑。
+- 089：以发布锁中的 `websocket-client==1.8.0` 来宾 wheel 替代联网 pip 安装，核验模块版本及两个本地 PNG 标签页。保留官方原有的文件校验、定时任务和评分流程。
+- 093：`openboard-27/`、`kf6-69/`、`lxqt-21/` 存放 Snap Store 的 amd64 发布包和签名断言。仅本地兼容探针将 KDE 运行时作为只读块设备挂入，启用上游根文件系统扩展检查（沿用 50 GiB 一次性盘）。来宾再校验摘要，按顺序 `snap ack` 和本地安装，不跳过签名验证。官方流程会启动再关闭 OpenBoard，最后检查 Impress 窗口。
+- 094：`cache/solvespace-jammy.tar` 按下文 FreeCAD 同一规则打包基盘 `solvespace mpv` 的 9 个依赖包（本机清单 `var/osworld-v21/app2/solvespace/lock.json`）。离线安装后检查 SolveSpace、CLI、mpv 和实际应用窗口。
+- 107：仅复用 `task_108` 的官方 KiCad 10.0.6 离线安装包，不复用项目文件。主机和来宾都校验包摘要，安装后检查版本、107 的项目文件及应用窗口。此方式替代原来的在线 PPA 安装，不视为原版环境。
+
+#### 103–106 大型应用与宿主 CAD 自检
+
+- 103/104 使用 `release/cache/freecad-jammy.tar`。从同版本全新基盘的 `apt-get --print-uris --no-install-recommends -y install freecad` 取 73 个依赖包，按 `apt-cache show` 中相同 Filename 的大小、SHA256 验证。按包在 Ubuntu 仓库的完整相对路径字典序，以文件名为成员名用 `tarfile.USTAR_FORMAT` 和默认 `TarInfo`（只填文件名与大小）打包。本机准备清单与脚本在 `var/osworld-v21/cad/{freecad.json,fetch.py}`。来宾核对包摘要后执行 `dpkg -i`，检查版本与窗口，不去在线源补包。
+- 105/106 使用官方指定的 `release/cache/Slicer-5.6.2-linux-amd64.tar.gz`，Kitware 文件 ID `660f92f530e435b0e355f1b0`。按官方 SHA512 校验后预装到来宾用户目录，再原样执行上游启动命令，检查窗口；不向来宾发送隐藏评分素材。
+- 上述两份包不属于官方题目素材，需另备。`.venv/bin/python` 运行批量诊断时沿用本节前文 V2.1 专用环境及参数，换为 `--output "$base/check-apps-v5" --tasks 103 104 105 106 --offline-compat --jobs 2 --timeout 1200`。WAIT 无提交文件，不能证明几何判分能执行。
+- 在独立 Linux 验收机另跑 `PYTHONPATH="$PWD/src" unshare --net -- "$base/.venv/bin/python" scripts/check_osworld_v21_cad.py "$base/release" --freecad-python "$base/cad/host/freecad-python"`。该解释器入口是本机独立环境，需能在官方精简环境下导入 FreeCAD、Part、Import、NumPy、SciPy；其他机器换成本机已验证的绝对路径。自检进程限两核，保持官方提取器资源上限，仅模拟 VM 文件传输，用独立长方体 STEP 检查非空分项和表面距离。不要将参考件当提交件；自检不计入实机台账，也不证明满分正确性或生产 Worker 已配置。
+
+### V2.1 实机验收注意事项
+
+- **初始化异常**：专用 V2.1 进程开启上游 `OSWORLD_STRICT_SETUP_TRANSPORT=1`。`SetupController.execute` 的 HTTP 失败（含来宾命令超时）触发官方重置重试，不再直接进入判分。它不覆盖所有应用启动或命令返回值错误，仍须核对窗口和任务前置状态。旧报告若出现初始化传输错误，不得使用对应的 WAIT 分。
+- **系统盘扩容**：固定 Ubuntu 基盘虚拟容量为 50 GiB。该 Docker 镜像里的 `DISK_SIZE` 设置的是 `/storage` 附加盘，不是根分区。任务请求超过 50 GiB 时，Worker 把只读基盘挂到 `/base.qcow2`，按任务大小创建一次性 `/boot.qcow2`，再进入镜像自带的启动脚本。未指定容量或请求不超过基盘大小时沿用默认启动，不缩盘。每次启动和 setup 重试后，对显式指定容量的任务在官方扩容完成后调用 `verify_linux_guest_volume`，要求 `/` 实测容量至少达到请求的 95%；失败按环境错误处理，不记模型零分。
+- **069 联调**：Worker 和来宾都必须能解析并访问同一部署的 `mailhub` 和 `calendar`。除检查首页、独立用户状态和附件上传外，检查来宾 Chrome 中两个页面均已渲染。若 Playwright 自带 Node 不兼容宿主 glibc，可给专用 Worker 设置 `PLAYWRIGHT_NODEJS_PATH` 指向经验证的 Node 可执行文件。第一阶段 WAIT 负例应按官方门槛停止；单独调用后续 setup 只能诊断环境，不能认作阶段通过或计入成绩。
+
+## OSWorld V1
+
 本文对应 OSWorld `824274da89357f35f0be3d2dcb5c1f568c0ebf80`、Ubuntu x86_64 qcow2 和 `happysixd/osworld-docker`。只使用可信的固定版本 checkout：题目包含来宾命令，worker 还会导入 checkout 的 Python 代码。
 
 **首次接入顺序**：[Worker 示例](sandbox.md#osworld) → [配置](#配置) → [静态检查和单题冒烟](#校验与冒烟) → [队列评测](#提交一次桌面评测) → [时序与判分](#评测时序与判分)。部署模板、常驻 Desktop Agent 和并发基准都是可选项，验收前不要同时改镜像、时序和模型。
@@ -111,7 +469,9 @@ V1 的 `vlc-speed` 原本未收满，不在并集内；V3 `complete` 仅表示�
 
 控制面与 worker 的 `ALVAREZ_OSWORLD_TASKS_DIR` 均指向同一版本 `<checkout>/evaluation_examples/examples`。worker 设置 `ALVAREZ_OSWORLD_IMAGE`、`ALVAREZ_OSWORLD_VM_IMAGE`、`ALVAREZ_OSWORLD_KVM`。从 `ALVAREZ_OSWORLD_PORT_BASE` 开始，按控制台计划使用的最大并发数预留连续 `3 × 最大并发` 个本机端口。槽位 `i` 从 `base + 3*i` 起连续使用 guest HTTP、Chrome CDP、VLC 三个端口，仅绑定 `127.0.0.1`。`SANDBOX_CAPACITY` 是默认值，控制台调节经心跳同时更新消费者与端口池；缩容时在途任务继续使用原端口，直到活跃数低于新上限才接新任务。`ALVAREZ_OSWORLD_DOWNLOAD_PROXY` 仅代理素材下载，不代理模型服务、CDP 或来宾浏览器。外网站点可能超时、拒绝访问或返回验证页。
 
-如需对比直连和代理，单独指定 `ALVAREZ_OSWORLD_GUEST_PROXY=http://主机:端口`，默认关闭，不能含凭据。仅给任务以参数列表启动的 Chrome、VS Code，以及 apt、pip 和 VS Code 扩展安装命令传参，不设置宿主进程的 `HTTP_PROXY` / `HTTPS_PROXY`。两个桌面应用的本地地址和私网 IP 直连，H800、guest HTTP 和 CDP 仍由宿主直接访问。代理不保证网站可用；尤其是 VS Code 等待 Marketplace 请求超时后也能画出设置页，首帧通过不能证明能搜索或安装扩展。
+如需对比直连和代理，单独指定 `ALVAREZ_OSWORLD_GUEST_PROXY=http://主机:端口`，默认关闭。`GUEST_PROXY` 和 `GRADING_PROXY` 均支持 `https://用户名:密码@主机:端口` 或 `http://用户名:密码@主机:端口` 的 Basic 认证，特殊字符需按 URL 编码，用户名不能含冒号。优先使用 HTTPS（校验证书），HTTP 到代理的认证信息不加密。通过 Worker 的受保护环境注入，不写入启动命令或仓库。
+
+带凭据时，在一次性来宾内按需启动仅监听 `127.0.0.1` 的 HTTP 转发器，由它向上游认证；凭据通过来宾私有内存目录短暂传递，读取后即删除。应用命令行和 GNOME 设置只含回环地址。转发器在虚拟机销毁时退出，来宾内其他进程也能访问该端口，仅在可信内网来宾使用。无凭据时仍直接使用原代理。仅给任务以参数列表启动的 Chrome、VS Code，以及 apt、pip 和 VS Code 扩展安装命令传参，不设置宿主进程的 `HTTP_PROXY` / `HTTPS_PROXY`。两个桌面应用的本地地址和私网 IP 直连，H800、guest HTTP 和 CDP 仍由宿主直接访问。代理不保证网站可用；尤其是 VS Code 等待 Marketplace 请求超时后也能画出设置页，首帧通过不能证明能搜索或安装扩展。
 
 `ALVAREZ_OSWORLD_FIXTURE_DIR` 可将 Worker 的 `_fetch` 切换到本机只读素材包，默认不设置。格式与 `check_osworld_trajectories.py` 的 `assets/` 一致：`manifest.json` 将原始 URL（含查询串）的 SHA256 映射到文件内容的 SHA256，文件名为前者，均用小写十六进制。仅从可信来源生成、校验和发布目录，和沙箱可写缓存分开存放。Worker 启动时加载清单，取件时复制并校验内容及题目声明的摘要，成功后原子替换。缺失或损坏按环境错误处理，不回退到直连或素材代理；更新清单需重新加载 Worker。该设置不覆盖来宾联网、上游自带下载器或 Drive。
 
@@ -119,7 +479,7 @@ V1 的 `vlc-speed` 原本未收满，不在并集内；V3 `complete` 仅表示�
 
 **严格分流（控制面可选）**：将 `ALVAREZ_OSWORLD_STRICT_OFFLINE_INDEX` 指向版本固定的 `assets/tasks.json`。调度器启动时读取并校验该文件，按题目 `app_image` 固定分组，不按模型名分组。离线节点只能接自己上报清单与固定清单的交集；普通流从 SQL 领取阶段排除固定清单中的 OSWorld 题。任一组缺席、满载或缩容到零，都不向另一组补位；重排与重试重新按相同规则入队。未列入清单的其他 OSWorld 任务仍走普通流。此规则约束环境类型，不绑定某一台离线机器。不设置该变量时保留原先的离线优先、普通流补位逻辑。变更清单前先排空任务、租约和队列，同步控制面和 Worker 的版本后再恢复派发。
 
-`ALVAREZ_OSWORLD_DESKTOP_PROXY=true` 是普通流可选项，须搭配 `http://` 形式的 `GUEST_PROXY`，默认关闭。在任务初始化前设置一次性来宾的 GNOME HTTP/HTTPS 代理，供新打开的 GNOME Terminal 等桌面应用继承。不改宿主、基础盘或现有模板。仅配置 `GUEST_PROXY` 不会让交互终端自动继承；也不能假设每个客户端都支持 GNOME 的私网排除规则。验收须用新终端实际取文件、验证扩展 ID 和浏览器正文，不以代理端口通或网页标题为通过。
+`ALVAREZ_OSWORLD_DESKTOP_PROXY=true` 是普通流可选项，须搭配 `http://` 形式或带认证的 `https://` 形式的 `GUEST_PROXY`，默认关闭。在任务初始化前设置一次性来宾的 GNOME HTTP/HTTPS 代理，供新打开的 GNOME Terminal 等桌面应用继承。不改宿主、基础盘或现有模板。仅配置 `GUEST_PROXY` 不会让交互终端自动继承；也不能假设每个客户端都支持 GNOME 的私网排除规则。验收须用新终端实际取文件、验证扩展 ID 和浏览器正文，不以代理端口通或网页标题为通过。
 
 `ALVAREZ_OSWORLD_OFFLINE_VSCODE=true` 仅允许使用 `FIXTURE_DIR` 且未设 `GUEST_PROXY` 的离线节点，默认关闭。只对初始化阶段以参数列表启动的 `code` 进程让 `marketplace.visualstudio.com` 解析立即失败，避免离线时恢复 Settings 正文卡在网络超时。不改来宾 DNS、用户设置、Reference 的 60 秒等待或首帧探针。需要搜索、下载扩展的题仍须留在联网节点，不能因设置页可见而放行。配置开关不会自动扩充 `tasks.json`。
 

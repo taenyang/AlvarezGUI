@@ -538,6 +538,41 @@ class H800LauncherTest(unittest.TestCase):
             self.assertEqual(launcher.deleted_pods,
                              ["gpu-be-label=alvarez-train-abc-w"] * (MAX_CONTAINER_RESTARTS + 3))
 
+    def test_external_sft_relays_and_publishes_without_touching_the_selected_cluster(self) -> None:
+        for state in ('running', 'complete', 'failed', 'canceled', 'timeout'):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                work = root / 'alvarez-runs/run_abc'
+                work.mkdir(parents=True)
+                run = dict(run_id=work.name, algorithm='sft', external_deployment=dict(cluster='other', uid='u'))
+                (work / 'run.json').write_text(json.dumps(run))
+                (work / 'metrics.jsonl').write_text('[{"step":1,"name":"train/loss","value":1}]\n')
+                (work / 'run.log').write_text('first step\n')
+                cp = MagicMock()
+                cp.call.return_value = {'status': 'CANCELED' if state == 'canceled' else 'RUNNING'}
+                launcher = FakeLauncher(root, root, cp)
+                launcher.kube = MagicMock(side_effect=AssertionError('wrong cluster'))
+                launcher.pool = MagicMock(spec=[])
+                if state == 'complete':
+                    (work / 'COMPLETE').touch()
+                    (work / 'spec.json').write_text(json.dumps({'output_dir': str(root)}))
+                    (root / 'metrics.json').write_text('{}')
+                elif state == 'failed':
+                    (work / 'FAILED').write_text('OOM')
+                elif state == 'timeout':
+                    (work / 'CANCEL').touch()
+                launcher.advance(work)
+                if state == 'running':
+                    launcher.advance(work)
+                    self.assertEqual([c.args[1].split('/')[-1] for c in cp.call.call_args_list if c.args[0] == 'POST'],
+                                     ['metrics', 'logs'])
+                self.assertEqual((work / 'DONE').exists(), state != 'running')
+                self.assertEqual((work / 'CANCEL').exists(), state in ('timeout', 'canceled'))
+                self.assertEqual(launcher.agent.publish.called, state == 'complete')
+                self.assertEqual(launcher.agent.finish.called, state in ('complete', 'failed', 'timeout'))
+                if launcher.agent.finish.called:
+                    self.assertEqual(launcher.agent.finish.call_args.args[1], state == 'complete')
+
     def test_canceled_run_deletes_deployment(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

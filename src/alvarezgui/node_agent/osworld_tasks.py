@@ -22,6 +22,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+from alvarezgui.node_agent import osworld_v2_tasks as v21
+
 DEFAULT_TASKS_DIR = Path("var/osworld/evaluation_examples/examples")
 _SETS_FILE = Path(__file__).with_name("osworld_task_sets.json")
 
@@ -35,6 +37,8 @@ def tasks_dir() -> Path:
 
 
 def parse_app_image(app_image: str) -> tuple[str, str] | None:
+    if app_image.startswith(v21.PREFIX) and app_image not in v21.IMAGES:
+        return None
     match = re.fullmatch(r"osworld:([A-Za-z0-9_-]+)/([A-Za-z0-9_.-]+)", app_image)
     return None if match is None else (match.group(1), match.group(2))
 
@@ -53,6 +57,9 @@ def load_task(directory: str, domain: str, example_id: str) -> dict[str, Any]:
 
 
 def instruction(domain: str, example_id: str, directory: Path | None = None) -> str:
+    if f'osworld:{domain}/{example_id}' in v21.IMAGES:
+        # Only a label until mark_running_env stores the worker's actual task instruction.
+        return f'OSWorld V2.1 · {example_id}'
     return format_instruction(load_task(str(directory or tasks_dir()), domain, example_id)["instruction"])
 
 
@@ -280,4 +287,4 @@ def _task_sets() -> dict[str, dict[str, Any]]:
     return sets
 
 
-TASK_SETS = _task_sets()
+TASK_SETS = {**_task_sets(), v21.SET_NAME: v21.TASK_SET}

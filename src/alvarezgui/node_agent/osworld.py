@@ -20,7 +20,8 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -29,7 +30,7 @@ from urllib.parse import urlsplit
 import requests
 
 from alvarezgui.action import scale_action_to_screen, validate_action
-from alvarezgui.node_agent import osworld_desktop, osworld_ready, osworld_tasks, osworld_template
+from alvarezgui.node_agent import osworld_desktop, osworld_proxy, osworld_ready, osworld_tasks, osworld_template
 from alvarezgui.node_agent.android import _now, _png_dimensions, _validate_id
 from alvarezgui.node_agent.runtime import (
     Capabilities,
@@ -145,8 +146,8 @@ class OsworldConfig:
     # The image boots the desktop as a QEMU guest; without this disk it has nothing to boot.
     vm_image: Path | None = None
     disk_size: str = "32G"
-    download_proxy: str = ""
-    guest_proxy: str = ""
+    download_proxy: str = field(default='', repr=False)
+    guest_proxy: str = field(default='', repr=False)
     template_dir: Path | None = None
     disable_thp: bool = False
     keep_base_cache: bool = False
@@ -157,40 +158,45 @@ class OsworldConfig:
     qmp_pause: bool = False
     tmpfs_overlay: bool = False
     fixture_cache_dir: Path | None = None
-    grading_proxy: str = ""
+    grading_proxy: str = field(default='', repr=False)
     offline_vscode: bool = False
     desktop_proxy: bool = False
 
     def __post_init__(self) -> None:
-        if self.desktop_proxy and (not self.guest_proxy.startswith('http://') or self.fixture_dir is not None):
-            raise ValueError('desktop proxy requires an HTTP guest proxy on a general worker')
+        # GNOME expects an HTTP endpoint. Authenticated upstreams always use a
+        # loopback HTTP adapter, including when the upstream itself uses TLS.
+        if self.desktop_proxy and (self.fixture_dir is not None or not (
+                self.guest_proxy.startswith('http://') or '@' in self.guest_proxy)):
+            raise ValueError('desktop proxy requires an HTTP or authenticated guest proxy on a general worker')
         if self.offline_vscode and (self.fixture_dir is None or self.guest_proxy):
             raise ValueError('offline VS Code requires an offline fixture directory and no guest proxy')
-        # Visible to guest processes and upstream command logs. Never accept credentials.
+        userinfo = r"(?:[a-zA-Z0-9._~!$&'()*+,;=-]|%[0-9a-fA-F]{2})+"
         for proxy in (self.guest_proxy, self.grading_proxy):
-            if proxy and not (
-                re.fullmatch(r"https?://[a-zA-Z0-9.-]+:[0-9]{1,5}", proxy)
-                and urlsplit(proxy).port
-            ):
-                raise ValueError("guest proxy must be an HTTP(S) host:port URL without credentials")
+            if not proxy:
+                continue
+            match = re.fullmatch(rf'https?://(?:({userinfo}):{userinfo}@)?[a-zA-Z0-9.-]+:([0-9]{{1,5}})', proxy)
+            if not match or not 0 < int(match[2]) <= 65535 or '%3a' in (match[1] or '').lower():
+                raise ValueError('expected HTTP(S) proxy host:port with optional URL-encoded username:password')
 
 
-def _guest_install_command(command: str | list[str], proxy: str) -> str | list[str]:
-    """Proxy the pinned setup's package installs without changing the guest session or host."""
-    if not proxy:
-        return command
+def _guest_install_command(command: str | list[str], endpoint: Callable[[], str]) -> str | list[str]:
+    """Resolve the proxy only for actual installs, never for unrelated postconfig commands."""
     if isinstance(command, list):
         if command[:2] in (["pip", "install"], ["pip3", "install"]):
-            return [*command[:2], "--proxy", proxy, *command[2:]]
+            return [*command[:2], "--proxy", endpoint(), *command[2:]]
         if command[:2] == ["code", "--install-extension"]:
+            proxy = endpoint()
             return ["env", f"http_proxy={proxy}", f"https_proxy={proxy}", f"HTTP_PROXY={proxy}",
                     f"HTTPS_PROXY={proxy}", "NO_PROXY=localhost,127.0.0.1,::1", *command]
         return command
     # sudo strips environment variables; pass apt/pip options to the installer itself.
-    apt = f"-o Acquire::http::Proxy={proxy} -o Acquire::https::Proxy={proxy}"
-    command = re.sub(r"(^|sudo -S )(apt(?:-get)?) (update|install)\b( -y\b)?",
-                     lambda m: f"{m[1]}{m[2]} {apt} {m[3]}" + (" -y" if m[3] == "install" else ""), command)
-    return re.sub(r"(^|sudo -S )(pip3? install)\b", lambda m: f"{m[0]} --proxy {proxy}", command)
+    def apt_options(m: re.Match) -> str:
+        proxy = endpoint()
+        apt = f"-o Acquire::http::Proxy={proxy} -o Acquire::https::Proxy={proxy}"
+        return f"{m[1]}{m[2]} {apt} {m[3]}" + (" -y" if m[3] == "install" else "")
+
+    command = re.sub(r"(^|sudo -S )(apt(?:-get)?) (update|install)\b( -y\b)?", apt_options, command)
+    return re.sub(r"(^|sudo -S )(pip3? install)\b", lambda m: f"{m[0]} --proxy {endpoint()}", command)
 
 
 class _DesktopClient:
@@ -255,6 +261,7 @@ class OsworldRuntime:
         # Pending first observation only. A bare `code` restores Settings on the pinned template.
         self._vscode_first_frame: dict[str, bool] = {}
         self._environments: dict[str, SimpleNamespace] = {}
+        self._proxy_endpoints: dict[str, dict[str, str]] = {}
         self._screen_sizes: dict[str, tuple[int, int]] = {}
         self._desktops: dict[str, _DesktopClient] = {}
         self._port_for: dict[str, int] = {}
@@ -497,6 +504,7 @@ class OsworldRuntime:
         return result
 
     def _release_clone(self, sid: str) -> None:
+        self._proxy_endpoints.pop(sid, None)
         self.restored.discard(sid)
         self._reference_timing.discard(sid)
         self._vscode_first_frame.pop(sid, None)
@@ -658,10 +666,46 @@ class OsworldRuntime:
             "instruction": osworld_tasks.format_instruction(task["instruction"]),
         }
 
+    def _proxy_endpoint(self, sid: str, proxy: str) -> str:
+        # Chromium ignores credentials in --proxy-server. Give all guest clients
+        # the same credential-free endpoint, scoped to this VM and upstream.
+        if '@' not in proxy:
+            return proxy
+        endpoints = self._proxy_endpoints.setdefault(sid, {})
+        if proxy in endpoints:
+            return endpoints[proxy]
+        directory = f'/dev/shm/osworld-proxy-{uuid.uuid4().hex}'
+        path = directory + '/url'
+        result = self._post(sid, '/execute', {'command': ['mkdir', '-m', '700', directory], 'shell': False})
+        if not result or result.get('returncode') != 0:
+            raise RuntimeOperationError('cannot prepare private guest proxy directory')
+        try:
+            # Never send the credential through a host environment proxy, a
+            # redirect, or the upstream setup controller's command log.
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.post(
+                    self._base_url(sid) + '/setup/upload', data={'file_path': path},
+                    files={'file_data': ('url', proxy.encode('ascii'))},
+                    timeout=self.config.api_timeout, allow_redirects=False)
+            if response.status_code != 200:
+                raise RuntimeOperationError('cannot configure guest proxy')
+            script = Path(osworld_proxy.__file__).read_text(encoding='utf-8')
+            result = self._post(sid, '/execute', {'command': ['python3', '-I', '-c', script, path], 'shell': False})
+            port = str((result or {}).get('output', '')).strip()
+            if (not result or result.get('returncode') != 0 or not re.fullmatch(r'[0-9]{1,5}', port)
+                    or not 0 < int(port) <= 65535):
+                raise RuntimeOperationError('cannot start guest proxy')
+        except (OSError, RuntimeOperationError) as exc:
+            self._post(sid, '/execute', {'command': ['rm', '-f', path], 'shell': False})
+            raise RuntimeOperationError('guest proxy initialization failed') from exc
+        endpoints[proxy] = f'http://127.0.0.1:{port}'
+        return endpoints[proxy]
+
     def _configure_desktop_proxy(self, sid: str) -> None:
         # GNOME Terminal derives new shells' proxy environment from the guest's
         # session settings, not from the process launching the terminal.
-        proxy = urlsplit(self.config.guest_proxy)
+        proxy = urlsplit(self._proxy_endpoint(sid, self.config.guest_proxy))
         script = '''
         gsettings set org.gnome.system.proxy ignore-hosts "['localhost','127.0.0.0/8','::1','10.0.0.0/8','172.16.0.0/12','192.168.0.0/16']"
         for protocol in http https; do
@@ -752,7 +796,8 @@ print(json.dumps([persisted, bool(re.search(r'auto repeat:\\s*off\\b', run('xset
                 if kind == "launch" and self.config.guest_proxy:
                     cmd = params["command"]
                     if isinstance(cmd, list) and cmd[:1] in (['google-chrome'], ['code']):
-                        params = {**params, "command": [cmd[0], f"--proxy-server={self.config.guest_proxy}",
+                        proxy = self._proxy_endpoint(sandbox_id, self.config.guest_proxy)
+                        params = {**params, "command": [cmd[0], f"--proxy-server={proxy}",
                                   "--proxy-bypass-list=localhost;127.0.0.1;[::1];10.0.0.0/8;172.16.0.0/12;192.168.0.0/16",
                                   *cmd[1:]]}
                 elif (kind == 'launch' and initializing and self.config.offline_vscode
@@ -814,7 +859,8 @@ print(json.dumps([persisted, bool(re.search(r'auto repeat:\\s*off\\b', run('xset
         # /setup/execute kills processes after 120s. The official CLI can take longer while
         # downloading and verifying dependencies. Keep the install entirely in the guest.
         marker = f"/tmp/osworld-extension-{uuid.uuid4().hex}"
-        installer = _guest_install_command(command, self.config.guest_proxy)
+        proxy = self.config.guest_proxy
+        installer = _guest_install_command(command, lambda: self._proxy_endpoint(sandbox_id, proxy)) if proxy else command
         script = (f"timeout -k 5s 400s {shlex.join(installer)} >/dev/null 2>&1; "
                   f"printf '%s' $? > {marker}.tmp && mv {marker}.tmp {marker}")
         self._post(sandbox_id, "/setup/launch", {"command": ["bash", "-c", script], "shell": False})
@@ -864,7 +910,8 @@ print(json.dumps([persisted, bool(re.search(r'auto repeat:\\s*off\\b', run('xset
         proxy = self.config.guest_proxy
         if not initializing and self.config.grading_proxy:
             proxy = self.config.grading_proxy
-        command = _guest_install_command(command, proxy)
+        if proxy:
+            command = _guest_install_command(command, lambda: self._proxy_endpoint(sandbox_id, proxy))
         result = self._post(sandbox_id, "/setup/execute", {
             "command": self._substitute(command), "shell": bool(params.get("shell", False)),
         })
@@ -969,6 +1016,10 @@ print(json.dumps([persisted, bool(re.search(r'auto repeat:\\s*off\\b', run('xset
             else:
                 payload = self._screenshot(sandbox_id)
             width, height = _png_dimensions(payload)
+        return self._save_frame(sandbox, payload, width, height)
+
+    def _save_frame(self, sandbox: Sandbox, payload: bytes, width: int, height: int) -> dict[str, Any]:
+        sandbox_id = sandbox.sandbox_id
         self._screen_sizes[sandbox_id] = (width, height)
         output_dir = self.config.state_dir / "runs" / sandbox_id
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -1270,6 +1321,10 @@ print(json.dumps([persisted, bool(re.search(r'auto repeat:\\s*off\\b', run('xset
 
     # -- transport ----------------------------------------------------------------------------
 
+    def _cold_boot_args(self, sandbox_id: str) -> list[str]:
+        # Read-only base: the container entrypoint creates its own writable overlay.
+        return ['-v', f'{self.config.vm_image}:/System.qcow2:ro', self.config.image]
+
     def _docker_run(self, sandbox_id: str, port: int, *, template: Path | None = None,
                     control: Path | None = None, image_id: str = "") -> None:
         if self.config.vm_image is None or not Path(self.config.vm_image).is_file():
@@ -1285,8 +1340,6 @@ print(json.dumps([persisted, bool(re.search(r'auto repeat:\\s*off\\b', run('xset
                 "-e", f"CPU_CORES={self.config.cpus}",
                 "-e", f"RAM_SIZE={self.config.memory.upper()}",
                 "-e", f"DISK_SIZE={self.config.disk_size}",
-                # Read-only mount: the entrypoint boots a sparse overlay, leaving the template clean.
-                "-v", f"{self.config.vm_image}:/System.qcow2:ro",
                 "-p", f"127.0.0.1:{port}:{GUEST_PORT}",
                 "-p", f"127.0.0.1:{port + 1}:{CHROME_PORT}",
                 "-p", f"127.0.0.1:{port + 2}:{VLC_PORT}"]
@@ -1300,8 +1353,9 @@ print(json.dumps([persisted, bool(re.search(r'auto repeat:\\s*off\\b', run('xset
         if self.config.kvm:
             args += ["--device", "/dev/kvm"]
         if template is None:
-            self._docker(*args, self.config.image)
+            self._docker(*args, *self._cold_boot_args(sandbox_id))
         else:
+            args.extend(['-v', f'{self.config.vm_image}:/System.qcow2:ro'])
             self._docker(*args, *osworld_template.launch(template, image_id, control=control,
                                                         cpus=self.config.cpus, memory=self.config.memory,
                                                         disable_thp=self.config.disable_thp, desktop_agent=desktop_agent,

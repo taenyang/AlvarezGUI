@@ -173,9 +173,9 @@ RSI 将 `teacher-rsi-<轮次标识前8位>` 的四张源表、清单、`train.js
 | `android-tool-v7` | AndroidWorld 视觉历史 + Patch + 反馈 + 单次原生工具调用 | 512 |
 | `desktop-tool-v7` | OSWorld 视觉历史 + Patch + 反馈 + 单次原生工具调用 | 512 |
 
-### 双端 V7 原生工具调用全功能基线（本地候选）
+### 双端 V7 原生工具调用全功能基线
 
-新双端候选直接使用 V7。V6 是冻结标注输入和历史兼容协议，不修改已审核轨迹或权重的协议名。仅接入已核对的 Qwen3.6 `qwen3_5_moe` 模板（关闭 thinking）。数据和权重必须声明 `tool_revision=decision-v1`，拒绝旧 V7 预览。训练和服务仅删除 AndroidWorld 框架追加的精确旧 JSON 示例后缀，保留目标中的原文。训练行的 `assistant.content` 是按 `observation`、`memory`、`thought` 和条件字段排列的紧凑 JSON；`assistant.tool_calls` 只含一次 `function` 调用，参数为对象。工具来自设备动作定义，`open_app` 仅在 Android 显式启用。HF 与 SGLang 注入同一份工具定义，基座实际生成 `<tool_call>` 内的 `<function=...>` 和 `<parameter=...>`，文本保留空格与换行。每步一次推理，下一步沿用已执行动作与截图历史，不引入额外工具轮次。
+双端直接录制 V7 原生调用，不使用转换或补标数据。仅接入已核对的 Qwen3.6 `qwen3_5_moe` 模板（关闭 thinking）。数据和权重必须声明 `tool_revision=decision-v1`，拒绝旧 V7 预览。训练和服务仅删除 AndroidWorld 框架追加的精确旧 JSON 示例后缀，保留目标中的原文。训练行的 `assistant.content` 是按 `observation`、`memory`、`thought` 和条件字段排列的紧凑 JSON；`assistant.tool_calls` 只含一次 `function` 调用，参数为对象。工具来自设备动作定义，`open_app` 仅在 Android 显式启用。HF 与 SGLang 注入同一份工具定义，基座实际生成 `<tool_call>` 内的 `<function=...>` 和 `<parameter=...>`，文本保留空格与换行。每步一次推理，下一步沿用已执行动作与截图历史，不引入额外工具轮次。
 
 SGLang 0.5.23 使用整轮 `ebnf`、`tool_choice=auto`、禁并行、保留 Token ID；不要额外开启服务端工具解析器或使用会强制纯 JSON 的 `required`。HF 需安装兼容的 `xgrammar`，使用相同语法。两端均用原始回复复核完整调用、记忆、首步结果和设备参数，格式错误不修补；语法不代替语义校验。工具调用计入 512 回复 tokens，工具声明是额外输入开销。保留全量原始输出用于审计。
 
@@ -192,27 +192,9 @@ SGLang 0.5.23 使用整轮 `ebnf`、`tool_choice=auto`、禁并行、保留 Toke
 
 终态不预测未来效果。`finish` 必须清空计划槽，Android 问答按现有教师规则（目标首行出现独立单词 `answer` 或 `respond`）要求非空回答。`recovery`、`verification` 只写审计记录；现有历史存储继续用内部 `transition` 投影。不得将系统元数据、后续帧、奖励或判分结果当作证据。解码只能验证结构，证据真实性需独立审核，最终结果以官方判分为准。训练损失分配为观察 10%、记忆 20%、说明 15%、意图及纠错或核验 10%、动作 45%。仅支持 SFT 和推理，不开启在线 RL。
 
-```sh
-.venv/bin/python scripts/build_v6_dataset.py --platform android --dest var/v6-android-preview
-.venv/bin/python scripts/build_v6_dataset.py --platform desktop --dest var/v6-desktop-preview
-# 已有完整冻结标注时，跳过上两条，直接指定已有的 V6 目录；不调用教师。
-.venv/bin/python scripts/build_v7_dataset.py --source var/v6-android-preview --dest var/v7-android-preview
-.venv/bin/python scripts/build_v7_dataset.py --source var/v6-desktop-preview --dest var/v7-desktop-preview
-# 以下仅在获得完整视觉标签和独立复审的决策标签后执行，不能用前两份弱预览代替。
-.venv/bin/python scripts/build_v7_dataset.py --source var/v6-android-reviewed --annotations var/android-decisions.jsonl --dest var/v7-android-reviewed
-.venv/bin/python scripts/build_v7_dataset.py --source var/v6-desktop-reviewed --annotations var/desktop-decisions.jsonl --dest var/v7-desktop-reviewed
-.venv/bin/python scripts/v6_baseline.py --android var/v7-android-reviewed --desktop var/v7-desktop-reviewed --dest var/v7-preflight
-```
+`scripts/record_v7_native.py` 提供双端原生录制。`scripts/v7_native_export.py` 只接受已经逐步审查通过的原生轨迹，验证历史、图像、动作和记忆链，不请求新审核，不把上下文专用步骤作为监督标签。禁止从旧协议补标或弱预览构建正式训练集。
 
-`pending.jsonl` 只列出缺少核验或纠错证据的源行索引，不是训练目标。使用已审核的 V6 数据重新生成索引，不能直接沿用弱预览的 request。决策补标文件每行含 `request`、`model`、`field`（`recovery` 或 `verification`）、`value`、`review`（`model`、`prompt`、`keep=true`）与 `checksum`，计算方式见 `src/alvarezgui/tool_review.py`。拒绝不匹配、重复、负面裁决或被修改的记录。未补齐时仅输出带 `pending_decisions` 标记的部分预览；正式入口要求每条轨迹有且仅有一个通过审核的终态。
-
-默认仅离线回放，`weak-preview` 不能送训，`offline.json` 不是成功率。经授权后才能使用 `--mode teacher` 向已配置的视觉网关发送历史训练帧和动作做补标、独立审核。新目录按源清单和提示冻结；同一条负面裁决不会被覆盖。正式发布还需重定位所有当前和历史图到可分发目录，核验图像摘要及标签，依次应用迁移 033、034，逐节点验证版本、工具模板、约束解码与真实推理。评测草案含占位权重名，不能直接提交。AndroidWorld 为 116 题 × 4、统一桌面起点和 OpenApp、官方预算；OSWorld 为 347 题 × 1、Reference、50 步。各平台分别同日同请求对比，旧权重不强制切 V7。视觉历史、提示和输出预算不同，结果按系统对照解释，不能归因为单一组件或纯权重收益。
-
-### OSWorld 工作记忆（本地候选，不改变旧权重）
-
-`.venv/bin/python scripts/preview_osworld_memory.py var/tmp/<新预览目录>` 复验 CFS 的 V4 原始发行集、训练动作与教师记忆转换，在本地生成 `targets.jsonl` 和 `report.json`。这是 SFT 预览，不是注册入口，不会更改现有数据集。每步只输入执行前记忆、当前截图、任务和最近 16 个动作（最近 8 个保留说明）；模型预测增量，解析后随成功执行的动作记录下一步记忆，状态预算 512 tokens。桌面不可行动作与终止动作均保留，禁止手机动作。新格式与 Android 及桌面 V1 分离，不支持直接切换旧权重配置。
-
-上线前需另行核准数据版本、迁移 032 和逐节点验收控制面、训练/推理服务及 Consumer；未部署时不可直接提交。此处的生成预算不是教师网关推理档位，当前 V5 录制和审核请求均未显式指定 `reasoning_effort`。
+`.venv/bin/python scripts/v7_baseline.py` 仅输出成对请求草案，不会调度。正式评测经 Console 提交，先校验运行模块、推理服务和节点。两端仅比较 Qwen3.6 基座与各自的合并权重，同场、同起点、同协议、同预算。具体流程见 [RSI](rsi.md)。
 
 ### Android 增量记忆协议
 

@@ -29,6 +29,7 @@ from urllib.request import Request, urlopen
 from alvarezgui.h800_launcher import H800_PYTHON, SGLANG_MEMORY
 from alvarezgui.model_service import (PolicyModelService, _read_image, _static_resolver, check_coordinate_space,
                                       legacy_memory_marker, parse_served_action, serve, serving_input)
+from alvarezgui.v7_audit import DecisionAudit
 from alvarezgui.model import (InferenceRequest, InferenceResponse, InvalidActionOutputError,
                               ModelVersionNotFoundError, RolloutTrace, rollout_input_digest)
 from alvarezgui.model_families import model_family
@@ -144,9 +145,9 @@ class SglangService:
             # required would force a JSON-only response in SGLang without a tool parser.
             # The whole-turn grammar, not the server's optional parser, requires ONE call.
             answer_required = nt.needs_answer(output_format, request.instruction)
-            body.update(tools=nt.definitions(output_format, request.allow_open_app, answer_required), tool_choice='auto',
+            body.update(tools=nt.definitions(output_format, request.allow_open_app, answer_required, request.allow_ask_user), tool_choice='auto',
                         parallel_tool_calls=False, return_token_ids=True, skip_special_tokens=False,
-                        ebnf=grammar(output_format, request.allow_open_app, not request.history, answer_required))
+                        ebnf=grammar(output_format, request.allow_open_app, not request.history, answer_required, request.allow_ask_user))
         if request.temperature > 0:  # Sampling knobs mean nothing under greedy decoding.
             if self.top_p is not None:
                 body["top_p"] = self.top_p
@@ -205,16 +206,21 @@ class SglangService:
                 save_trace(self.trace_dir, self.version, request.request_id, raw_output, trace)
             except OSError as exc:
                 raise RuntimeError('failed to save rollout trace') from exc
+        audit = None
+        if self.evaluation and output_format in nt.SPACES:
+            reason = choice.get('finish_reason')
+            audit = DecisionAudit(truncated=reason == 'length' if reason else None)
         try:
             if output_format in nt.SPACES:
-                raw_output = nt.response_text(choice, self.memory_tokenizer, output_format, request.allow_open_app)
+                raw_output = nt.response_text(choice, self.memory_tokenizer, output_format, request.allow_open_app, request.allow_ask_user, audit=audit)
             action, normalized = parse_served_action(raw_output, output_format, request, self.memory_profile,
-                                                     getattr(self, 'memory_tokenizer', None), evaluation=self.evaluation)
+                                                     getattr(self, 'memory_tokenizer', None), evaluation=self.evaluation, audit=audit)
         except (InvalidActionOutputError, ValueError, TypeError) as exc:
             self.rejected += 1
             raise InvalidActionOutputError(
                 f"invalid {output_format} output; raw_output_preview={raw_output[:160]!r}",
                 raw_output=raw_output[:16000], output_format=output_format,
+                v7_audit=audit.report(rejected=True) if audit else None,
                 rollout_trace=trace if self.route_dir is not None else None,
             ) from exc
         latency_ms = max(0, round((time.monotonic() - started) * 1000))
@@ -222,7 +228,7 @@ class SglangService:
         return InferenceResponse(request_id=request.request_id, action=action, raw_output=raw_output,
                                  model_version=self.version, latency_ms=latency_ms,
                                  output_format=output_format, entropy=entropy, rollout_trace=trace,
-                                 memory_normalized=normalized)
+                                 memory_normalized=normalized, v7_audit=audit.report() if audit else None)
 
 
 def _reserved_ports() -> set[int]:
